@@ -70,22 +70,34 @@ needs no `allow unsafe`.
   as in tsrs: source text is a `str`, and the front end's stores are freed
   when the program is.
 
-## Open questions
+## What Egg lacks
 
-Go constructs that Egg does not have yet. Each one is settled here, and
-in Egg first where Egg needs a change, before the code that needs it is
-ported.
+Go constructs that Egg does not have yet, and how each is settled. Where
+Egg needs a change, it lands in Egg first, before the code that needs it
+is ported.
 
-- **Closures.** The checker passes about 700 function literals that
-  capture locals (`someType(t, func(t *Type) bool { ... })`). Egg's
-  function values capture nothing.
-- **switch on integers.** Go switches on `ast.Kind`, flags and characters
-  (about 400 switches in the checker); Egg's `switch` takes an enum or a
-  union.
-- **Methods across files.** `*Checker` has methods in dozens of files;
-  Egg methods live inside their type's declaration.
-- **Distinct id types.** `NodeId` and `TypeId` must not mix, and must
-  compare with `==`; an alias of `u32` mixes, and a struct does not
-  compare.
+- **switch on integers** (about 400 switches in the checker, on
+  `ast.Kind`, flags and characters). Egg gets a `switch` on integers whose
+  arms are constants, several of them or an inclusive range
+  (`'a'...'z'`), with an `else`. Go's `switch` is that `switch`; a Go
+  `switch` with no subject is an `if` chain.
+- **Distinct id types.** Egg gets distinct types,
+  `const NodeId = distinct u32`: an id does not mix with a `u32` or with
+  another id type, compares with `==` and is a map key.
+- **Closures** (about 700 function literals in the checker, nearly all
+  passed straight to a call, as in `someType(t, func(t *Type) bool { ...
+  })`). Egg gets second-class closures: a function literal that borrows
+  the locals it uses, passed as an argument and never stored, as a slice
+  is. A Go closure that is stored is ported as a struct of what it
+  captures and a function.
+- **Methods across files.** `*Checker` has methods in dozens of files,
+  and Egg methods live inside their type's declaration. A method is a
+  method in the Go file that declares the type; one in any other file is a
+  function of that file whose first parameter is the receiver:
+  `func (c *Checker) getTypeOfSymbol(symbol *ast.Symbol) *Type` in
+  `checker.go` and the same in `relater.go` become
+  `c.get_type_of_symbol(s)` and `relater.get_type_of_symbol(&c, s)`,
+  with `inout c: Checker`.
 - **Interfaces and `...any`.** Go interfaces (node data, the file system,
-  hosts) and the variadic arguments of diagnostics.
+  hosts) and the variadic arguments of diagnostics are settled when the
+  first code that needs them is ported.

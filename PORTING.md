@@ -70,26 +70,28 @@ needs no `allow unsafe`.
   as in tsrs: source text is a `str`, and the front end's stores are freed
   when the program is.
 
-## What Egg lacks
+## Go constructs Egg needed
 
-Go constructs that Egg does not have yet, and how each is settled. Where
-Egg needs a change, it lands in Egg first, before the code that needs it
-is ported.
+Go constructs Egg did not have, and how each is settled. Where Egg needed
+a change, it landed in Egg first, before the code that needs it is ported.
 
 - **switch on integers** (about 400 switches in the checker, on
-  `ast.Kind`, flags and characters). Egg gets a `switch` on integers whose
-  arms are constants, several of them or an inclusive range
-  (`'a'...'z'`), with an `else`. Go's `switch` is that `switch`; a Go
-  `switch` with no subject is an `if` chain.
-- **Distinct id types.** Egg gets distinct types,
-  `const NodeId = distinct u32`: an id does not mix with a `u32` or with
-  another id type, compares with `==` and is a map key.
-- **Closures** (about 700 function literals in the checker, nearly all
-  passed straight to a call, as in `someType(t, func(t *Type) bool { ...
-  })`). Egg gets second-class closures: a function literal that borrows
-  the locals it uses, passed as an argument and never stored, as a slice
-  is. A Go closure that is stored is ported as a struct of what it
-  captures and a function.
+  `ast.Kind`, flags and characters): Egg's `switch` on an integer
+  (femto/egg#157). Its arms are constants, several of them or an inclusive
+  range (`'a'...'z'`), and it ends with an `else`. Go's `switch x` is that
+  `switch`; a Go `switch` with no subject is an `if` chain.
+- **Named types** (242 over integers, such as ids, `Kind` and flags; 55
+  over strings, such as `tspath.Path`): Egg's distinct types
+  (femto/egg#159), `const NodeId = distinct u32`. One has its base's
+  operators (`flags & f != 0`), mixes with nothing else but through `@as`,
+  may have methods, and is a map key when its base is.
+- **Closures** (about 700 function literals in the checker, 436 passed
+  straight to a call, as in `c.mapType(t, func(t *Type) *Type { ... })`, 69
+  bound to a local): Egg's closures (femto/egg#162), `fn(t: TypeId) TypeId
+  { ... }`. A closure reads and assigns the variables around it, as Go's
+  does, and is second-class: called, passed to a function parameter (which
+  borrows it), or named by a local `const`. A Go closure that is stored or
+  returned is ported as a struct of what it captures and a function.
 - **Methods across files.** `*Checker` has methods in dozens of files,
   and Egg methods live inside their type's declaration. A method is a
   method in the Go file that declares the type; one in any other file is a

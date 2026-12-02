@@ -1,0 +1,343 @@
+// Port of tsc/internal/stringutil/util.go: common rune and JS-string
+// utilities for scanning, parsing and emitting JavaScript/TypeScript.
+uses alloc
+
+const RUNE_ERROR: i32 = 0xFFFD
+const MAX_RUNE: i32 = 0x10FFFF
+
+const DecodedRune = struct {
+    r: i32
+    size: i64
+}
+
+const SurrogatePair = struct {
+    high: i32
+    low: i32
+}
+
+fn is_white_space_like(ch: i32) bool {
+    return is_white_space_single_line(ch) or is_line_break(ch)
+}
+
+fn is_white_space_single_line(ch: i32) bool {
+    // Note: nextLine is in the Zs space, and should be considered to be a whitespace.
+    // It is explicitly not a line-break as it isn't in the exact set specified by EcmaScript.
+    switch (ch) {
+        ' ',    // space
+        '\t',   // tab
+        0x000B, // verticalTab (\v)
+        0x000C, // formFeed (\f)
+        0x0085, // nextLine
+        0x00A0, // nonBreakingSpace
+        0x1680, // ogham
+        0x2000...0x200B, // enQuad..zeroWidthSpace
+        0x202F, // narrowNoBreakSpace
+        0x205F, // mathematicalSpace
+        0x3000, // ideographicSpace
+        0xFEFF => { // byteOrderMark
+            return true
+        }
+        else => {
+            return false
+        }
+    }
+}
+
+fn is_line_break(ch: i32) bool {
+    switch (ch) {
+        '\n',   // lineFeed
+        '\r',   // carriageReturn
+        0x2028, // lineSeparator
+        0x2029 => { // paragraphSeparator
+            return true
+        }
+        else => {
+            return false
+        }
+    }
+}
+
+fn is_digit(ch: i32) bool {
+    return ch >= '0' and ch <= '9'
+}
+
+fn is_octal_digit(ch: i32) bool {
+    return ch >= '0' and ch <= '7'
+}
+
+fn is_hex_digit(ch: i32) bool {
+    return (ch >= '0' and ch <= '9') or (ch >= 'A' and ch <= 'F') or (ch >= 'a' and ch <= 'f')
+}
+
+fn is_ascii_letter(ch: i32) bool {
+    return (ch >= 'A' and ch <= 'Z') or (ch >= 'a' and ch <= 'z')
+}
+
+const UPPERHEX = "0123456789ABCDEF"
+
+fn should_escape_for_encode_uri(b: u8) bool {
+    if ((b >= 'A' and b <= 'Z') or (b >= 'a' and b <= 'z') or (b >= '0' and b <= '9')) {
+        return false
+    }
+    switch (b) {
+        ';', '/', '?', ':', '@', '&', '=', '+', '$', ',', '#', '-', '_', '.', '!', '~', '*', '\'', '(', ')' => {
+            return false
+        }
+        else => {
+            return true
+        }
+    }
+}
+
+// https://tc39.es/ecma262/multipage/global-object.html#sec-encodeuri-uri
+fn encode_uri(a: Allocator, s: []u8) Buf(u8) {
+    var out: Buf(u8) = .empty
+    var i: i64 = 0
+    while (i < @len(s)) {
+        const b = s[i]
+        if (!should_escape_for_encode_uri(b)) {
+            a.push(&out, b)
+        } else {
+            a.push(&out, '%')
+            a.push(&out, UPPERHEX[@as(i64, b >> 4)])
+            a.push(&out, UPPERHEX[@as(i64, b & 0x0F)])
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn get_byte_order_mark_length(text: []u8) i64 {
+    if (@len(text) >= 1) {
+        const ch0 = text[0]
+        if (ch0 == 0xFE) {
+            if (@len(text) >= 2 and text[1] == 0xFF) {
+                return 2 // utf16be
+            }
+            return 0
+        }
+        if (ch0 == 0xFF) {
+            if (@len(text) >= 2 and text[1] == 0xFE) {
+                return 2 // utf16le
+            }
+            return 0
+        }
+        if (ch0 == 0xEF) {
+            if (@len(text) >= 3 and text[1] == 0xBB and text[2] == 0xBF) {
+                return 3 // utf8
+            }
+            return 0
+        }
+    }
+    return 0
+}
+
+fn remove_byte_order_mark(text: str) str {
+    const length = get_byte_order_mark_length(text)
+    if (length > 0) {
+        return text[length..]
+    }
+    return text
+}
+
+fn add_utf8_byte_order_mark(a: Allocator, text: []u8) Buf(u8) {
+    var out: Buf(u8) = .empty
+    if (get_byte_order_mark_length(text) == 0) {
+        a.append_str(&out, "\xEF\xBB\xBF")
+    }
+    a.append_str(&out, text)
+    return out
+}
+
+fn strip_quotes(name: str) str {
+    const n = @len(name)
+    if (n < 2) {
+        return name
+    }
+    const first = name[0]
+    const last = name[n - 1]
+    if (first == last and (first == '\'' or first == '"' or first == '`')) {
+        return name[1..n - 1]
+    }
+    return name
+}
+
+// Go's utf8.DecodeRuneInString: returns (RUNE_ERROR, 0) for empty string,
+// (RUNE_ERROR, 1) for invalid UTF-8, or (cp, size) for valid UTF-8.
+fn decode_rune(s: []u8) DecodedRune {
+    const n = @len(s)
+    if (n == 0) {
+        return DecodedRune{ .r = RUNE_ERROR, .size = 0 }
+    }
+    const b0 = @as(i32, s[0])
+    if (b0 < 0x80) {
+        return DecodedRune{ .r = b0, .size = 1 }
+    }
+    var size: i64 = 0
+    var min: i32 = 0
+    var cp: i32 = 0
+    if (b0 >= 0xC2 and b0 <= 0xDF) {
+        size = 2
+        min = 0x80
+        cp = b0 & 0x1F
+    } else if (b0 >= 0xE0 and b0 <= 0xEF) {
+        size = 3
+        min = 0x800
+        cp = b0 & 0x0F
+    } else if (b0 >= 0xF0 and b0 <= 0xF4) {
+        size = 4
+        min = 0x10000
+        cp = b0 & 0x07
+    } else {
+        return DecodedRune{ .r = RUNE_ERROR, .size = 1 }
+    }
+    if (n < size) {
+        return DecodedRune{ .r = RUNE_ERROR, .size = 1 }
+    }
+    var k: i64 = 1
+    while (k < size) {
+        const b = @as(i32, s[k])
+        if ((b & 0xC0) != 0x80) {
+            return DecodedRune{ .r = RUNE_ERROR, .size = 1 }
+        }
+        cp = (cp << 6) | (b & 0x3F)
+        k = k + 1
+    }
+    if (cp < min or cp > MAX_RUNE or (cp >= 0xD800 and cp <= 0xDFFF)) {
+        return DecodedRune{ .r = RUNE_ERROR, .size = 1 }
+    }
+    return DecodedRune{ .r = cp, .size = size }
+}
+
+// Appends the UTF-8 encoding of r, matching Go's utf8.EncodeRune / string(r):
+// out-of-range and surrogate runes are encoded as U+FFFD.
+fn append_utf8_rune(a: Allocator, inout out: Buf(u8), r: i32) void {
+    var cp = r
+    if (cp < 0 or cp > MAX_RUNE or (cp >= 0xD800 and cp <= 0xDFFF)) {
+        cp = RUNE_ERROR
+    }
+    if (cp < 0x80) {
+        a.push(&out, @as(u8, cp))
+    } else if (cp < 0x800) {
+        a.push(&out, @as(u8, 0xC0 | (cp >> 6)))
+        a.push(&out, @as(u8, 0x80 | (cp & 0x3F)))
+    } else if (cp < 0x10000) {
+        a.push(&out, @as(u8, 0xE0 | (cp >> 12)))
+        a.push(&out, @as(u8, 0x80 | ((cp >> 6) & 0x3F)))
+        a.push(&out, @as(u8, 0x80 | (cp & 0x3F)))
+    } else {
+        a.push(&out, @as(u8, 0xF0 | (cp >> 18)))
+        a.push(&out, @as(u8, 0x80 | ((cp >> 12) & 0x3F)))
+        a.push(&out, @as(u8, 0x80 | ((cp >> 6) & 0x3F)))
+        a.push(&out, @as(u8, 0x80 | (cp & 0x3F)))
+    }
+}
+
+fn truncate_by_runes(s: str, max_length: i64) str {
+    if (@len(s) < max_length) {
+        return s
+    }
+    if (max_length <= 0) {
+        return ""
+    }
+    var rune_count: i64 = 0
+    var i: i64 = 0
+    while (i < @len(s)) {
+        rune_count = rune_count + 1
+        if (rune_count > max_length) {
+            return s[0..i]
+        }
+        const d = decode_rune(s[i..])
+        i = i + d.size
+    }
+    return s
+}
+
+const SURROGATE_HIGH_START: i32 = 0xD800
+const SURROGATE_LOW_START: i32 = 0xDC00
+const SURROGATE_END: i32 = 0xE000
+const SURROGATE_SELF: i32 = 0x10000
+
+fn is_high_surrogate(ch: i32) bool {
+    return ch >= SURROGATE_HIGH_START and ch < SURROGATE_LOW_START
+}
+
+fn is_low_surrogate(ch: i32) bool {
+    return ch >= SURROGATE_LOW_START and ch < SURROGATE_END
+}
+
+fn is_surrogate(ch: i32) bool {
+    return ch >= SURROGATE_HIGH_START and ch < SURROGATE_END
+}
+
+fn surrogate_pair_to_code_point(high: i32, low: i32) i32 {
+    if (is_high_surrogate(high) and is_low_surrogate(low)) {
+        return (((high - SURROGATE_HIGH_START) << 10) | (low - SURROGATE_LOW_START)) + SURROGATE_SELF
+    }
+    return RUNE_ERROR
+}
+
+fn code_point_to_surrogate_pair(ch: i32) SurrogatePair {
+    if (ch < SURROGATE_SELF or ch > MAX_RUNE) {
+        return SurrogatePair{ .high = RUNE_ERROR, .low = RUNE_ERROR }
+    }
+    const r = ch - SURROGATE_SELF
+    return SurrogatePair{
+        .high = SURROGATE_HIGH_START + ((r >> 10) & 0x3FF),
+        .low = SURROGATE_LOW_START + (r & 0x3FF),
+    }
+}
+
+const SURROGATE_UTF8_LEAD: u8 = 0xED
+const SURROGATE_UTF8_LEAD_BITS: i32 = 0xD000
+const UTF8_CONT_MARKER: u8 = 0x80
+const UTF8_CONT_MAX: u8 = 0xBF
+const UTF8_CONT_MASK: i32 = 0x3F
+const SURROGATE_UTF8_BYTE1_MIN: u8 = 0xA0
+const SURROGATE_UTF8_BYTE1_MAX: u8 = 0xBF
+
+fn append_js_string_rune(a: Allocator, inout out: Buf(u8), ch: i32) void {
+    if (is_surrogate(ch)) {
+        a.push(&out, SURROGATE_UTF8_LEAD)
+        a.push(&out, @as(u8, @as(i32, UTF8_CONT_MARKER) | ((ch >> 6) & UTF8_CONT_MASK)))
+        a.push(&out, @as(u8, @as(i32, UTF8_CONT_MARKER) | (ch & UTF8_CONT_MASK)))
+        return
+    }
+    append_utf8_rune(a, &out, ch)
+}
+
+fn encode_js_string_rune(a: Allocator, ch: i32) Buf(u8) {
+    var out: Buf(u8) = .empty
+    append_js_string_rune(a, &out, ch)
+    return out
+}
+
+fn decode_js_string_rune(s: []u8) DecodedRune {
+    if (@len(s) >= 3 and
+        s[0] == SURROGATE_UTF8_LEAD and
+        s[1] >= SURROGATE_UTF8_BYTE1_MIN and s[1] <= SURROGATE_UTF8_BYTE1_MAX and
+        s[2] >= UTF8_CONT_MARKER and s[2] <= UTF8_CONT_MAX) {
+        const r = SURROGATE_UTF8_LEAD_BITS | ((@as(i32, s[1]) & UTF8_CONT_MASK) << 6) | (@as(i32, s[2]) & UTF8_CONT_MASK)
+        return DecodedRune{ .r = r, .size = 3 }
+    }
+    return decode_rune(s)
+}
+
+fn combine_surrogate_pairs(a: Allocator, s: []u8) Buf(u8) {
+    var out: Buf(u8) = .empty
+    var i: i64 = 0
+    while (i < @len(s)) {
+        const d = decode_js_string_rune(s[i..])
+        if (is_high_surrogate(d.r)) {
+            const low = decode_js_string_rune(s[i + d.size..])
+            if (is_low_surrogate(low.r)) {
+                append_utf8_rune(a, &out, surrogate_pair_to_code_point(d.r, low.r))
+                i = i + d.size + low.size
+                continue
+            }
+        }
+        a.append_str(&out, s[i..i + d.size])
+        i = i + d.size
+    }
+    return out
+}

@@ -3,6 +3,7 @@ package main
 
 import (
 	"fmt"
+	"unicode/utf8"
 
 	"github.com/microsoft/TypeScript/tsc/internal/stringutil"
 )
@@ -58,6 +59,12 @@ func main() {
 		showHex(fmt.Sprintf("enc %d dec=%d sz=%d", r, dec, sz), enc)
 	}
 
+	for _, raw := range []string{"", "\x80", "\xC2", "\xE2\x82", "\xF0\x9F\x98", "\xC0\xAF", "\xE0\x80\xAF", "\xF4\x90\x80\x80", "\xED\xA0\x80"} {
+		r1, sz1 := utf8.DecodeRuneInString(raw)
+		r2, sz2 := stringutil.DecodeJSStringRune(raw)
+		fmt.Printf("invalid utf8=%d,%d js=%d,%d\n", r1, sz1, r2, sz2)
+	}
+
 	hi := stringutil.EncodeJSStringRune(0xD83D)
 	lo := stringutil.EncodeJSStringRune(0xDE00)
 	showHex("combine pair", stringutil.CombineSurrogatePairs("a"+hi+lo+"b"))
@@ -68,6 +75,11 @@ func main() {
 
 	fmt.Printf("uri: %s\n", stringutil.EncodeURI("https://example.com/a b?x=1&y=中文#z"))
 	fmt.Printf("bom_utf8: %q\n", stringutil.RemoveByteOrderMark("\xEF\xBB\xBFhello"))
+	fmt.Printf("bom_utf16be: %q\n", stringutil.RemoveByteOrderMark("\xFE\xFFhello"))
+	fmt.Printf("bom_utf16le: %q\n", stringutil.RemoveByteOrderMark("\xFF\xFEhello"))
+	showHex("bom_trunc_fe", stringutil.RemoveByteOrderMark("\xFE"))
+	showHex("bom_trunc_ff", stringutil.RemoveByteOrderMark("\xFF"))
+	showHex("bom_trunc_ef", stringutil.RemoveByteOrderMark("\xEF\xBB"))
 	fmt.Printf("bom_none: %q\n", stringutil.RemoveByteOrderMark("hello"))
 	showHex("add_bom", stringutil.AddUTF8ByteOrderMark("hi"))
 	showHex("add_bom_dup", stringutil.AddUTF8ByteOrderMark("\xEF\xBB\xBFhi"))

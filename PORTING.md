@@ -138,7 +138,8 @@ again.
 - `internal/diagnostics/diagnostics_generated.go`, from
   `diagnosticMessages.json`: `tools/gen_diagnostics.rb`.
 - `internal/stringutil/identifier_parts_generated.go` (Unicode 15.1.0
-  identifier start/part range tables): `tools/gen_unicode.rb`.
+  identifier start/part range tables) is read by `tools/gen_unicode.rb`,
+  which writes `src/stringutil/identifier_parts_generated.egg`.
 
 ## Interfaces
 

@@ -82,6 +82,16 @@ fn main(io: Io, a: Allocator) void {
         i = i + 1
     }
 
+    const bad_utf8 = [_]str{ "", "\x80", "\xC2", "\xE2\x82", "\xF0\x9F\x98", "\xC0\xAF", "\xE0\x80\xAF", "\xF4\x90\x80\x80", "\xED\xA0\x80" }
+    i = 0
+    while (i < @len(bad_utf8)) {
+        const raw = bad_utf8[i]
+        const d1 = su.decode_rune(raw)
+        const d2 = su.decode_js_string_rune(raw)
+        io.print("invalid utf8=", d1.r, ",", d1.size, " js=", d2.r, ",", d2.size)
+        i = i + 1
+    }
+
     const hi = su.encode_js_string_rune(a, 0xD83D)
     defer a.free(hi)
     const lo = su.encode_js_string_rune(a, 0xDE00)
@@ -132,6 +142,11 @@ fn main(io: Io, a: Allocator) void {
     defer a.free(uri)
     io.print("uri: ", uri)
     io.print("bom_utf8: \"", su.remove_byte_order_mark("\xEF\xBB\xBFhello"), "\"")
+    io.print("bom_utf16be: \"", su.remove_byte_order_mark("\xFE\xFFhello"), "\"")
+    io.print("bom_utf16le: \"", su.remove_byte_order_mark("\xFF\xFEhello"), "\"")
+    show_hex(io, a, "bom_trunc_fe", su.remove_byte_order_mark("\xFE"))
+    show_hex(io, a, "bom_trunc_ff", su.remove_byte_order_mark("\xFF"))
+    show_hex(io, a, "bom_trunc_ef", su.remove_byte_order_mark("\xEF\xBB"))
     io.print("bom_none: \"", su.remove_byte_order_mark("hello"), "\"")
     const b1 = su.add_utf8_byte_order_mark(a, "hi")
     defer a.free(b1)

@@ -1,0 +1,47 @@
+// Every kind and marker; test/ast_kind.expected is what the Go code
+// prints (tools/goref.sh ast_kind).
+uses io, alloc
+
+const ast = @import("tsegg/ast/kind_generated")
+
+fn main(io: Io, a: Allocator) void {
+    var k: ast.Kind = ast.KIND_UNKNOWN
+    while (k <= ast.KIND_COUNT) {
+        io.print(@as(i64, k), " ", k.string(a))
+        k = k + 1
+    }
+    io.print("FirstAssignment ", @as(i64, ast.KIND_FIRST_ASSIGNMENT))
+    io.print("LastAssignment ", @as(i64, ast.KIND_LAST_ASSIGNMENT))
+    io.print("FirstCompoundAssignment ", @as(i64, ast.KIND_FIRST_COMPOUND_ASSIGNMENT))
+    io.print("LastCompoundAssignment ", @as(i64, ast.KIND_LAST_COMPOUND_ASSIGNMENT))
+    io.print("FirstReservedWord ", @as(i64, ast.KIND_FIRST_RESERVED_WORD))
+    io.print("LastReservedWord ", @as(i64, ast.KIND_LAST_RESERVED_WORD))
+    io.print("FirstKeyword ", @as(i64, ast.KIND_FIRST_KEYWORD))
+    io.print("LastKeyword ", @as(i64, ast.KIND_LAST_KEYWORD))
+    io.print("FirstFutureReservedWord ", @as(i64, ast.KIND_FIRST_FUTURE_RESERVED_WORD))
+    io.print("LastFutureReservedWord ", @as(i64, ast.KIND_LAST_FUTURE_RESERVED_WORD))
+    io.print("FirstTypeNode ", @as(i64, ast.KIND_FIRST_TYPE_NODE))
+    io.print("LastTypeNode ", @as(i64, ast.KIND_LAST_TYPE_NODE))
+    io.print("FirstPunctuation ", @as(i64, ast.KIND_FIRST_PUNCTUATION))
+    io.print("LastPunctuation ", @as(i64, ast.KIND_LAST_PUNCTUATION))
+    io.print("FirstToken ", @as(i64, ast.KIND_FIRST_TOKEN))
+    io.print("LastToken ", @as(i64, ast.KIND_LAST_TOKEN))
+    io.print("FirstLiteralToken ", @as(i64, ast.KIND_FIRST_LITERAL_TOKEN))
+    io.print("LastLiteralToken ", @as(i64, ast.KIND_LAST_LITERAL_TOKEN))
+    io.print("FirstTemplateToken ", @as(i64, ast.KIND_FIRST_TEMPLATE_TOKEN))
+    io.print("LastTemplateToken ", @as(i64, ast.KIND_LAST_TEMPLATE_TOKEN))
+    io.print("FirstBinaryOperator ", @as(i64, ast.KIND_FIRST_BINARY_OPERATOR))
+    io.print("LastBinaryOperator ", @as(i64, ast.KIND_LAST_BINARY_OPERATOR))
+    io.print("FirstStatement ", @as(i64, ast.KIND_FIRST_STATEMENT))
+    io.print("LastStatement ", @as(i64, ast.KIND_LAST_STATEMENT))
+    io.print("FirstNode ", @as(i64, ast.KIND_FIRST_NODE))
+    io.print("FirstJSDocNode ", @as(i64, ast.KIND_FIRST_JSDOC_NODE))
+    io.print("LastJSDocNode ", @as(i64, ast.KIND_LAST_JSDOC_NODE))
+    io.print("FirstJSDocTagNode ", @as(i64, ast.KIND_FIRST_JSDOC_TAG_NODE))
+    io.print("LastJSDocTagNode ", @as(i64, ast.KIND_LAST_JSDOC_TAG_NODE))
+    io.print("FirstContextualKeyword ", @as(i64, ast.KIND_FIRST_CONTEXTUAL_KEYWORD))
+    io.print("LastContextualKeyword ", @as(i64, ast.KIND_LAST_CONTEXTUAL_KEYWORD))
+    io.print("LastUnaryOperator ", @as(i64, ast.KIND_LAST_UNARY_OPERATOR))
+    io.print("FirstTriviaToken ", @as(i64, ast.KIND_FIRST_TRIVIA_TOKEN))
+    io.print("LastTriviaToken ", @as(i64, ast.KIND_LAST_TRIVIA_TOKEN))
+}

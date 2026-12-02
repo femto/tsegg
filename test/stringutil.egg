@@ -1,0 +1,154 @@
+// stringutil tests; test/stringutil.expected is what the Go code prints
+// (tools/goref.sh stringutil).
+uses io, alloc
+
+const su = @import("tsegg/stringutil/util")
+const id = @import("tsegg/stringutil/identifier")
+
+const HEX_LOWER = "0123456789abcdef"
+
+fn check_range(io: Io, name: str, pred: fn(i32) bool) void {
+    var count: i64 = 0
+    var hash: u64 = 14695981039346656037
+    var r: i32 = 0
+    while (r <= 0x10FFFF) {
+        if (pred(r)) {
+            count = count + 1
+            hash = hash ^ @as(u64, r)
+            hash = hash *% 1099511628211
+        }
+        r = r + 1
+    }
+    io.print(name, ": count=", count, " hash=", hash)
+}
+
+fn show_hex(io: Io, a: Allocator, label: []u8, s: []u8) void {
+    var out: Buf(u8) = .empty
+    defer a.free(out)
+    a.append_str(&out, label)
+    a.push(&out, ':')
+    var i: i64 = 0
+    while (i < @len(s)) {
+        const b = s[i]
+        a.push(&out, ' ')
+        a.push(&out, HEX_LOWER[@as(i64, b >> 4)])
+        a.push(&out, HEX_LOWER[@as(i64, b & 0x0F)])
+        i = i + 1
+    }
+    io.print(out)
+}
+
+fn main(io: Io, a: Allocator) void {
+    check_range(io, "id_start", fn(r: i32) bool { return id.is_unicode_identifier_start(r) })
+    check_range(io, "id_part", fn(r: i32) bool { return id.is_unicode_identifier_part(r) })
+    check_range(io, "ws_like", fn(r: i32) bool { return su.is_white_space_like(r) })
+    check_range(io, "ws_single", fn(r: i32) bool { return su.is_white_space_single_line(r) })
+    check_range(io, "line_break", fn(r: i32) bool { return su.is_line_break(r) })
+    check_range(io, "digit", fn(r: i32) bool { return su.is_digit(r) })
+    check_range(io, "octal", fn(r: i32) bool { return su.is_octal_digit(r) })
+    check_range(io, "hex", fn(r: i32) bool { return su.is_hex_digit(r) })
+    check_range(io, "ascii_letter", fn(r: i32) bool { return su.is_ascii_letter(r) })
+    check_range(io, "high_surr", fn(r: i32) bool { return su.is_high_surrogate(r) })
+    check_range(io, "low_surr", fn(r: i32) bool { return su.is_low_surrogate(r) })
+    check_range(io, "surr", fn(r: i32) bool { return su.is_surrogate(r) })
+
+    const cps = [_]i32{ 0, 0xFFFF, 0x10000, 0x1F600, 0x2A6D6, 0x10FFFF, 0x110000 }
+    var i: i64 = 0
+    while (i < @len(cps)) {
+        const cp = cps[i]
+        const p = su.code_point_to_surrogate_pair(cp)
+        const back = su.surrogate_pair_to_code_point(p.high, p.low)
+        io.print("pair ", cp, " -> ", p.high, " ", p.low, " -> ", back)
+        i = i + 1
+    }
+    io.print("bad_pair ", su.surrogate_pair_to_code_point(0xDC00, 0xD800), " ", su.surrogate_pair_to_code_point(0xD800, 0xD800))
+
+    const runes = [_]i32{ 'A', 0x00E9, 0x2028, 0xD83D, 0xDE00, 0x1F600, -1, 0x110000 }
+    i = 0
+    while (i < @len(runes)) {
+        const r = runes[i]
+        const enc = su.encode_js_string_rune(a, r)
+        defer a.free(enc)
+        const dec = su.decode_js_string_rune(enc)
+        var lbl: Buf(u8) = .empty
+        defer a.free(lbl)
+        a.append_str(&lbl, "enc ")
+        a.append_int(&lbl, @as(i64, r))
+        a.append_str(&lbl, " dec=")
+        a.append_int(&lbl, @as(i64, dec.r))
+        a.append_str(&lbl, " sz=")
+        a.append_int(&lbl, dec.size)
+        show_hex(io, a, lbl, enc)
+        i = i + 1
+    }
+
+    const hi = su.encode_js_string_rune(a, 0xD83D)
+    defer a.free(hi)
+    const lo = su.encode_js_string_rune(a, 0xDE00)
+    defer a.free(lo)
+
+    var s1: Buf(u8) = .empty
+    defer a.free(s1)
+    a.append_str(&s1, "a")
+    a.append_str(&s1, hi)
+    a.append_str(&s1, lo)
+    a.append_str(&s1, "b")
+    const c1 = su.combine_surrogate_pairs(a, s1)
+    defer a.free(c1)
+    show_hex(io, a, "combine pair", c1)
+
+    var s2: Buf(u8) = .empty
+    defer a.free(s2)
+    a.append_str(&s2, "a")
+    a.append_str(&s2, hi)
+    a.append_str(&s2, "b")
+    const c2 = su.combine_surrogate_pairs(a, s2)
+    defer a.free(c2)
+    show_hex(io, a, "combine lone_hi", c2)
+
+    var s3: Buf(u8) = .empty
+    defer a.free(s3)
+    a.append_str(&s3, "a")
+    a.append_str(&s3, lo)
+    a.append_str(&s3, "b")
+    const c3 = su.combine_surrogate_pairs(a, s3)
+    defer a.free(c3)
+    show_hex(io, a, "combine lone_lo", c3)
+
+    var s4: Buf(u8) = .empty
+    defer a.free(s4)
+    a.append_str(&s4, hi)
+    a.append_str(&s4, hi)
+    a.append_str(&s4, lo)
+    const c4 = su.combine_surrogate_pairs(a, s4)
+    defer a.free(c4)
+    show_hex(io, a, "combine hi_hi_lo", c4)
+
+    const c5 = su.combine_surrogate_pairs(a, "hello")
+    defer a.free(c5)
+    show_hex(io, a, "combine plain", c5)
+
+    const uri = su.encode_uri(a, "https://example.com/a b?x=1&y=中文#z")
+    defer a.free(uri)
+    io.print("uri: ", uri)
+    io.print("bom_utf8: \"", su.remove_byte_order_mark("\xEF\xBB\xBFhello"), "\"")
+    io.print("bom_none: \"", su.remove_byte_order_mark("hello"), "\"")
+    const b1 = su.add_utf8_byte_order_mark(a, "hi")
+    defer a.free(b1)
+    show_hex(io, a, "add_bom", b1)
+    const b2 = su.add_utf8_byte_order_mark(a, "\xEF\xBB\xBFhi")
+    defer a.free(b2)
+    show_hex(io, a, "add_bom_dup", b2)
+    io.print("strip: ",
+        su.strip_quotes("\"abc\""), "|",
+        su.strip_quotes("'abc'"), "|",
+        su.strip_quotes("`abc`"), "|",
+        su.strip_quotes("\"abc'"), "|",
+        su.strip_quotes("\""),
+    )
+    io.print("trunc: ",
+        su.truncate_by_runes("a中文b", 2), "|",
+        su.truncate_by_runes("a中文b", 4), "|",
+        su.truncate_by_runes("a中文b", 0),
+    )
+}

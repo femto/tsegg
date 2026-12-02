@@ -1,0 +1,40 @@
+id_start: count=136967 hash=12789199815377783358
+id_part: count=140108 hash=14346549949826977643
+ws_like: count=27 hash=13718208921644097639
+ws_single: count=23 hash=16381730657075365363
+line_break: count=4 hash=12638077824275292563
+digit: count=10 hash=5818838724502565042
+octal: count=8 hash=6430060881669262333
+hex: count=22 hash=2327316422139559010
+ascii_letter: count=52 hash=537936778822867793
+high_surr: count=1024 hash=4890728232383491877
+low_surr: count=1024 hash=1617870994390638373
+surr: count=2048 hash=3496295040045099813
+pair 0 -> 65533 65533 -> 65533
+pair 65535 -> 65533 65533 -> 65533
+pair 65536 -> 55296 56320 -> 65536
+pair 128512 -> 55357 56832 -> 128512
+pair 173782 -> 55401 57046 -> 173782
+pair 1114111 -> 56319 57343 -> 1114111
+pair 1114112 -> 65533 65533 -> 65533
+bad_pair 65533 65533
+enc 65 dec=65 sz=1: 41
+enc 233 dec=233 sz=2: c3 a9
+enc 8232 dec=8232 sz=3: e2 80 a8
+enc 55357 dec=55357 sz=3: ed a0 bd
+enc 56832 dec=56832 sz=3: ed b8 80
+enc 128512 dec=128512 sz=4: f0 9f 98 80
+enc -1 dec=65533 sz=3: ef bf bd
+enc 1114112 dec=65533 sz=3: ef bf bd
+combine pair: 61 f0 9f 98 80 62
+combine lone_hi: 61 ed a0 bd 62
+combine lone_lo: 61 ed b8 80 62
+combine hi_hi_lo: ed a0 bd f0 9f 98 80
+combine plain: 68 65 6c 6c 6f
+uri: https://example.com/a%20b?x=1&y=%E4%B8%AD%E6%96%87#z
+bom_utf8: "hello"
+bom_none: "hello"
+add_bom: ef bb bf 68 69
+add_bom_dup: ef bb bf 68 69
+strip: abc|abc|abc|"abc'|"
+trunc: a中|a中文b|

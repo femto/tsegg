@@ -137,6 +137,8 @@ again.
   of each kind of node is a store of its own, which the header indexes.
 - `internal/diagnostics/diagnostics_generated.go`, from
   `diagnosticMessages.json`: `tools/gen_diagnostics.rb`.
+- `internal/stringutil/identifier_parts_generated.go` (Unicode 15.1.0
+  identifier start/part range tables): `tools/gen_unicode.rb`.
 
 ## Interfaces
 

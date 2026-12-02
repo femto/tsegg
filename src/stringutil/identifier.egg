@@ -1,0 +1,38 @@
+// Port of tsc/internal/stringutil/identifier.go: Unicode identifier start
+// and part checks using the generated Unicode 15.1.0 range tables.
+const parts = @import("identifier_parts_generated.egg")
+
+fn in_ranges(ranges: []parts.Range, ch: i32) bool {
+    if (ch < 0) {
+        return false
+    }
+    const u = @as(u32, ch)
+    var lo: i64 = 0
+    var hi: i64 = @len(ranges)
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2
+        const r = ranges[mid]
+        if (u < r.lo) {
+            hi = mid
+        } else if (u > r.hi) {
+            lo = mid + 1
+        } else {
+            return r.stride == 1 or (u - r.lo) % r.stride == 0
+        }
+    }
+    return false
+}
+
+// IsUnicodeIdentifierStart reports whether ch may begin an ECMAScript
+// identifier, i.e. whether it has the Unicode ID_Start (or Other_ID_Start)
+// property.
+fn is_unicode_identifier_start(ch: i32) bool {
+    return in_ranges(parts.UNICODE_ESNEXT_IDENTIFIER_START[0..], ch)
+}
+
+// IsUnicodeIdentifierPart reports whether ch may appear after the first
+// character of an ECMAScript identifier, i.e. whether it has the Unicode
+// ID_Continue (or Other_ID_Continue) property, which also includes ID_Start.
+fn is_unicode_identifier_part(ch: i32) bool {
+    return in_ranges(parts.UNICODE_ESNEXT_IDENTIFIER_PART[0..], ch)
+}

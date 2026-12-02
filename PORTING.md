@@ -25,6 +25,12 @@ difference from a baseline is a bug in tsegg. Before the checker exists,
 each stage is compared on what it produces: the scanner's tokens, the
 parser's tree.
 
+A test `test/NAME.egg` prints what its part of the port gives, and
+`test/NAME.expected` is what the Go code gives: `tools/goref/NAME.go`, a
+small Go program that `tools/goref.sh NAME` runs inside `ts-ref/`, where it
+may import `tsc/internal` packages. CI makes every `.expected` file and
+generated file again and fails if one changed.
+
 ## Layout
 
 One directory per Go package, one Egg file per Go file, with the same base
@@ -41,7 +47,9 @@ and qualifies their names. Imports may form cycles.
 
 - Functions, methods and fields: the snake_case of the Go name, always.
   An acronym run is one word: `getJSXElementType` is `get_jsx_element_type`,
-  `isESSymbol` is `is_es_symbol`, `ID` is `id`.
+  `isESSymbol` is `is_es_symbol`, `ID` is `id`; so is `JSDoc`, as in tsrs:
+  `getTypeOfJSDoc` is `get_type_of_jsdoc`. `tools/names.rb` does this for
+  the generators.
 - Types: UpperCamelCase, including unexported Go types
   (`configFileEntry` is `ConfigFileEntry`).
 - Constants: SCREAMING_SNAKE_CASE. Flag constants keep their Go names
@@ -122,7 +130,9 @@ again.
 
 - `internal/ast/ast_generated.go` and `kind_generated.go`, from
   `tools/scripts/tsc/ast.json` by `generate-go-ast.ts`: `tools/gen_ast.rb`
-  writes `src/ast/ast_generated.egg`. A node is a `NodeId`. Its header (kind,
+  currently writes `src/ast/kind_generated.egg` (a `Kind` is a
+  `distinct i16`; `KindIdentifier` is `KIND_IDENTIFIER`), and will also write
+  `src/ast/ast_generated.egg` once AST node storage is ported. A node is a `NodeId`. Its header (kind,
   flags, position, end, parent) is a row of a `MultiArrayList`, and the data
   of each kind of node is a store of its own, which the header indexes.
 - `internal/diagnostics/diagnostics_generated.go`, from

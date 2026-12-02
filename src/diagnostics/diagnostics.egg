@@ -1,0 +1,180 @@
+// Port of tsc/internal/diagnostics/diagnostics.go: localizable diagnostic
+// messages. English only, as in tsrs: Localize formats the message's own
+// text, and the locale tables are not ported.
+uses alloc
+
+const generated = @import("diagnostics_generated.egg")
+
+const Category = enum { warning, error_, suggestion, message }
+
+fn category_name(category: Category) str {
+    switch (category) {
+        .warning => {
+            return "warning"
+        }
+        .error_ => {
+            return "error"
+        }
+        .suggestion => {
+            return "suggestion"
+        }
+        .message => {
+            return "message"
+        }
+    }
+}
+
+// Go's Message struct: a row of generated.ALL_MESSAGES.
+const MessageData = struct {
+    code: i32
+    category: Category
+    key: str
+    text: str
+    reports_unnecessary: bool
+    elided_in_compatibility_pyramid: bool
+    reports_deprecated: bool
+}
+
+// Go's *Message: an index into generated.ALL_MESSAGES. 0 is nil.
+const Message = distinct u16 {
+    fn code(self: Message) i32 {
+        return generated.ALL_MESSAGES[@as(i64, self)].code
+    }
+
+    fn category(self: Message) Category {
+        return generated.ALL_MESSAGES[@as(i64, self)].category
+    }
+
+    fn key(self: Message) str {
+        return generated.ALL_MESSAGES[@as(i64, self)].key
+    }
+
+    fn reports_unnecessary(self: Message) bool {
+        return generated.ALL_MESSAGES[@as(i64, self)].reports_unnecessary
+    }
+
+    fn elided_in_compatibility_pyramid(self: Message) bool {
+        return generated.ALL_MESSAGES[@as(i64, self)].elided_in_compatibility_pyramid
+    }
+
+    fn reports_deprecated(self: Message) bool {
+        return generated.ALL_MESSAGES[@as(i64, self)].reports_deprecated
+    }
+
+    // For debugging only.
+    fn string(self: Message) str {
+        return generated.ALL_MESSAGES[@as(i64, self)].text
+    }
+}
+
+fn localize(a: Allocator, message: Message, args: []str) Buf(u8) {
+    return format(a, message.string(), args)
+}
+
+// The message whose key is key, or 0.
+fn key_to_message(key: str) Message {
+    var i: i64 = 1
+    while (i < @len(generated.ALL_MESSAGES)) {
+        if (generated.ALL_MESSAGES[i].key == key) {
+            return @as(Message, @as(u16, i))
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+// text with each {N} replaced by args[N]; an argument's invalid UTF-8 is
+// replaced by U+FFFD. A placeholder past the arguments panics.
+fn format(a: Allocator, text: str, args: []str) Buf(u8) {
+    var out: Buf(u8) = .empty
+    if (@len(args) == 0) {
+        a.append_str(&out, text)
+        return out
+    }
+    var i: i64 = 0
+    while (i < @len(text)) {
+        const c = text[i]
+        if (c == '{') {
+            var j = i + 1
+            var index: i64 = 0
+            while (j < @len(text) and text[j] >= '0' and text[j] <= '9') {
+                index = index * 10 + @as(i64, text[j] - '0')
+                j = j + 1
+            }
+            if (j > i + 1 and j < @len(text) and text[j] == '}') {
+                if (index >= @len(args)) {
+                    @panic("Invalid formatting placeholder")
+                }
+                append_valid_utf8(a, &out, args[index])
+                i = j + 1
+                continue
+            }
+        }
+        a.push(&out, c)
+        i = i + 1
+    }
+    return out
+}
+
+// Go's strings.ToValidUTF8(s, "�"), appended: each run of bytes that
+// are not UTF-8 becomes one U+FFFD.
+fn append_valid_utf8(a: Allocator, inout out: Buf(u8), s: str) void {
+    var i: i64 = 0
+    var bad = false
+    while (i < @len(s)) {
+        const n = utf8_len(s, i)
+        if (n == 0) {
+            if (!bad) {
+                a.append_str(&out, "\u{fffd}")
+            }
+            bad = true
+            i = i + 1
+            continue
+        }
+        bad = false
+        a.append_str(&out, s[i..i + n])
+        i = i + n
+    }
+}
+
+// The length of the UTF-8 sequence at s[i], or 0 if there is none.
+fn utf8_len(s: str, i: i64) i64 {
+    const b0 = @as(i64, s[i])
+    if (b0 < 128) {
+        return 1
+    }
+    var n: i64 = 0
+    var min: i64 = 0
+    var cp: i64 = 0
+    if (b0 >= 194 and b0 <= 223) {
+        n = 2
+        min = 128
+        cp = b0 & 31
+    } else if (b0 >= 224 and b0 <= 239) {
+        n = 3
+        min = 2048
+        cp = b0 & 15
+    } else if (b0 >= 240 and b0 <= 244) {
+        n = 4
+        min = 65536
+        cp = b0 & 7
+    } else {
+        return 0
+    }
+    if (i + n > @len(s)) {
+        return 0
+    }
+    var k: i64 = 1
+    while (k < n) {
+        const b = @as(i64, s[i + k])
+        if ((b & 192) != 128) {
+            return 0
+        }
+        cp = (cp << 6) | (b & 63)
+        k = k + 1
+    }
+    if (cp < min or cp > 1114111 or (cp >= 55296 and cp <= 57343)) {
+        return 0
+    }
+    return n
+}

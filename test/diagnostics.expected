@@ -1,0 +1,7 @@
+1002 error Unterminated_string_literal_1002: Unterminated string literal.
+1005 error _0_expected_1005: ';' expected.
+1007 error The_parser_expected_to_find_a_1_to_match_the_0_token_here_1007: The parser expected to find a '}' to match the '{' token here.
+1010 error Asterisk_Slash_expected_1010: '*/' expected.
+1005 error _0_expected_1005: 'a�b�c' expected.
+6133 error _0_is_declared_but_its_value_is_never_read_6133: 'x' is declared but its value is never read.
+2304 error Cannot_find_name_0_2304: Cannot find name 'z'.

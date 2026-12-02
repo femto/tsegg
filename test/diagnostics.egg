@@ -1,0 +1,25 @@
+// The generated messages and Format; test/diagnostics.expected is what
+// the Go code prints (tools/goref.sh diagnostics).
+uses io, alloc
+
+const diagnostics = @import("tsegg/diagnostics/diagnostics")
+const msg = @import("tsegg/diagnostics/diagnostics_generated")
+
+fn show(io: Io, a: Allocator, m: diagnostics.Message, args: []str) void {
+    const text = diagnostics.localize(a, m, args)
+    defer a.free(text)
+    io.print(m.code(), " ", diagnostics.category_name(m.category()), " ", m.key(), ": ", text)
+}
+
+fn main(io: Io, a: Allocator) void {
+    show(io, a, msg.UNTERMINATED_STRING_LITERAL, [_]str{ "x" }[0..0])
+    show(io, a, msg.X_0_EXPECTED, [_]str{ ";" }[0..])
+    show(io, a, msg.THE_PARSER_EXPECTED_TO_FIND_A_1_TO_MATCH_THE_0_TOKEN_HERE, [_]str{ "{", "}" }[0..])
+    show(io, a, msg.ASTERISK_SLASH_EXPECTED, [_]str{ "x" }[0..0])
+    show(io, a, msg.X_0_EXPECTED, [_]str{ "a\xffb\xfe\xfdc" }[0..])
+    show(io, a, msg.X_0_IS_DECLARED_BUT_ITS_VALUE_IS_NEVER_READ, [_]str{ "x" }[0..])
+    show(io, a, msg.CANNOT_FIND_NAME_0, [_]str{ "z" }[0..])
+    if (diagnostics.key_to_message("Identifier_expected_1003") != msg.IDENTIFIER_EXPECTED) {
+        @panic("key_to_message")
+    }
+}

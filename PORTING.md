@@ -25,6 +25,12 @@ difference from a baseline is a bug in tsegg. Before the checker exists,
 each stage is compared on what it produces: the scanner's tokens, the
 parser's tree.
 
+A test `test/NAME.egg` prints what its part of the port gives, and
+`test/NAME.expected` is what the Go code gives: `tools/goref/NAME.go`, a
+small Go program that `tools/goref.sh NAME` runs inside `ts-ref/`, where it
+may import `tsc/internal` packages. CI makes every `.expected` file and
+generated file again and fails if one changed.
+
 ## Layout
 
 One directory per Go package, one Egg file per Go file, with the same base

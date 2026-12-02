@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  # The Egg tsegg is built with: main at a commit with everything the port
+  # uses (noreturn and @panic, femto/egg#168).
+  EGG_REPO: femto/egg
+  EGG_REF: EGG_COMMIT
+
+jobs:
+  test:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    env:
+      CC: ${{ matrix.os == 'windows-latest' && 'gcc' || 'cc' }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          repository: ${{ env.EGG_REPO }}
+          ref: ${{ env.EGG_REF }}
+          path: .egg
+          persist-credentials: false
+      # Egg's eggc and clutch run on Ruby; on Windows, setup-ruby's MSYS2
+      # gcc compiles the C.
+      - uses: ruby/setup-ruby@7f797815d8adceb1c412e7abefdd1ab4abc47a5f # v1
+        with:
+          ruby-version: "3.3"
+      - name: clutch test
+        run: ruby .egg/bin/clutch test
+
+  # What is generated from TypeScript's schemas, and the expected output of
+  # the tests, which the Go code prints: made again here, neither may have
+  # changed.
+  reference:
+    name: against TypeScript's Go code
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: ruby/setup-ruby@7f797815d8adceb1c412e7abefdd1ab4abc47a5f # v1
+        with:
+          ruby-version: "3.3"
+      - run: tools/ref.sh
+      - uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00 # v6.0.0
+        with:
+          go-version-file: ts-ref/tsc/go.mod
+          cache: false
+      - name: generated code and expected output are current
+        run: |
+          ruby tools/gen_diagnostics.rb
+          for f in tools/goref/*.go; do tools/goref.sh "$(basename "$f" .go)"; done
+          git diff --exit-code

@@ -1,0 +1,189 @@
+// Port of tsc/internal/jsnum/pseudobigint.go: arbitrary-precision base-10
+// bigint representation used by the scanner and type checker.
+uses alloc
+
+// PseudoBigInt represents a JS-like bigint. The zero state of the struct
+// represents the value 0 (negative = false, base10_value = "").
+const PseudoBigInt = struct {
+    negative: bool
+    base10_value: str
+
+    fn sign(self: PseudoBigInt) i64 {
+        if (@len(self.base10_value) == 0) {
+            return 0
+        }
+        if (self.negative) {
+            return -1
+        }
+        return 1
+    }
+
+    fn string(self: PseudoBigInt, a: Allocator) Buf(u8) {
+        var out: Buf(u8) = .empty
+        if (@len(self.base10_value) == 0) {
+            a.push(&out, '0')
+            return out
+        }
+        if (self.negative) {
+            a.push(&out, '-')
+        }
+        a.append_str(&out, self.base10_value)
+        return out
+    }
+
+    fn compare(self: PseudoBigInt, other: PseudoBigInt) i64 {
+        const s1 = self.sign()
+        const s2 = other.sign()
+        if (s1 < s2) {
+            return -1
+        }
+        if (s1 > s2) {
+            return 1
+        }
+        var c: i64 = 0
+        if (@len(self.base10_value) < @len(other.base10_value)) {
+            c = -1
+        } else if (@len(self.base10_value) > @len(other.base10_value)) {
+            c = 1
+        } else if (self.base10_value < other.base10_value) {
+            c = -1
+        } else if (self.base10_value > other.base10_value) {
+            c = 1
+        }
+        if (self.negative) {
+            return -c
+        }
+        return c
+    }
+}
+
+fn trim_left_zeros(s: str) str {
+    var i: i64 = 0
+    while (i < @len(s) and s[i] == '0') {
+        i = i + 1
+    }
+    return s[i..]
+}
+
+fn new_pseudo_big_int(value: str, negative: bool) PseudoBigInt {
+    const trimmed = trim_left_zeros(value)
+    return PseudoBigInt{
+        .negative = negative and @len(trimmed) != 0,
+        .base10_value = trimmed,
+    }
+}
+
+fn digit_value(b: u8, base: u64) i64 {
+    var v: i64 = -1
+    if (b >= '0' and b <= '9') {
+        v = @as(i64, b - '0')
+    } else if (b >= 'a' and b <= 'f') {
+        v = @as(i64, b - 'a') + 10
+    } else if (b >= 'A' and b <= 'F') {
+        v = @as(i64, b - 'A') + 10
+    }
+    if (v >= 0 and @as(u64, v) < base) {
+        return v
+    }
+    return -1
+}
+
+// Converts non-empty unsigned digits in base 2, 8, 10 or 16 to a base-10
+// string with no leading zeros (or "0"). Returns null on invalid input.
+fn radix_digits_to_decimal(a: Allocator, digits: []u8, base: u64) ?Buf(u8) {
+    if (@len(digits) == 0) {
+        return null
+    }
+    // Base-10^9 limbs, least-significant limb first.
+    const limb_base: u64 = 1000000000
+    var limbs: Buf(u32) = .empty
+    defer a.free(limbs)
+
+    var i: i64 = 0
+    while (i < @len(digits)) {
+        const dv = digit_value(digits[i], base)
+        if (dv < 0) {
+            return null
+        }
+        var carry: u64 = @as(u64, dv)
+        var j: i64 = 0
+        while (j < @len(limbs)) {
+            const v = @as(u64, limbs[j]) * base + carry
+            limbs[j] = @as(u32, v % limb_base)
+            carry = v / limb_base
+            j = j + 1
+        }
+        if (carry > 0) {
+            a.push(&limbs, @as(u32, carry))
+        }
+        i = i + 1
+    }
+
+    var out: Buf(u8) = .empty
+    if (@len(limbs) == 0) {
+        a.push(&out, '0')
+        return out
+    }
+    var k = @len(limbs) - 1
+    a.append_int(&out, @as(i64, limbs[k]))
+    while (k > 0) {
+        k = k - 1
+        const v = @as(i64, limbs[k])
+        var div: i64 = 100000000
+        while (div > 0) {
+            a.push(&out, @as(u8, '0' + (v / div) % 10))
+            div = div / 10
+        }
+    }
+    return out
+}
+
+fn parse_pseudo_big_int(a: Allocator, string_value: []u8) Buf(u8) {
+    var end = @len(string_value)
+    if (end > 0 and string_value[end - 1] == 'n') {
+        end = end - 1
+    }
+    const s = string_value[0..end]
+    var base: u64 = 0
+    if (@len(s) > 1 and s[0] == '0') {
+        switch (s[1]) {
+            'b', 'B' => {
+                base = 2
+            }
+            'o', 'O' => {
+                base = 8
+            }
+            'x', 'X' => {
+                base = 16
+            }
+            else => {}
+        }
+    }
+    if (base == 0) {
+        var i: i64 = 0
+        while (i < @len(s) and s[i] == '0') {
+            i = i + 1
+        }
+        var out: Buf(u8) = .empty
+        if (i == @len(s)) {
+            a.push(&out, '0')
+        } else {
+            a.append_str(&out, s[i..])
+        }
+        return out
+    }
+    return radix_digits_to_decimal(a, s[2..], base) orelse @panic("Failed to parse big int")
+}
+
+fn parse_valid_big_int(a: Allocator, text: str) PseudoBigInt {
+    var negative = false
+    var s = text
+    if (@len(s) > 0 and s[0] == '-') {
+        negative = true
+        s = s[1..]
+    }
+    const parsed = parse_pseudo_big_int(a, s)
+    const leaked = a.leak(parsed)
+    a.free(parsed)
+    return new_pseudo_big_int(leaked, negative)
+}

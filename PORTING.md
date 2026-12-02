@@ -100,6 +100,34 @@ a change, it landed in Egg first, before the code that needs it is ported.
   `checker.go` and the same in `relater.go` become
   `c.get_type_of_symbol(s)` and `relater.get_type_of_symbol(&c, s)`,
   with `inout c: Checker`.
-- **Interfaces and `...any`.** Go interfaces (node data, the file system,
-  hosts) and the variadic arguments of diagnostics are settled when the
-  first code that needs them is ported.
+- **Diagnostic arguments** (`args ...any`, 523 calls in the checker):
+  `diagnostics.StringifyArgs` turns them into `[]string` at once, so they
+  are a `[]str`, written as an array literal at the call:
+  `c.error(node, d.CANNOT_FIND_NAME_0, [_]str{ name }[0..])`. Text built for
+  one (a type printed, a number) is kept with `a.leak`: diagnostics live
+  until the program ends, as in Go.
+- **Interfaces** (about 25, almost all hosts and plug-in points): settled
+  one by one, and each is listed below. One whose implementations are a
+  closed set is a `union(enum)` of them. An open one (a host, `vfs.FS`, a
+  resolver) is a struct of function values, each taking the implementation's
+  context as its first parameter, since an Egg function value captures
+  nothing.
+
+## Generated code
+
+Go files generated from a schema are not ported: their generator is, as a
+Ruby script under `tools/` that reads the same schema from `ts-ref/` and
+writes the Egg file. Following a new TypeScript commit is then running it
+again.
+
+- `internal/ast/ast_generated.go` and `kind_generated.go`, from
+  `tools/scripts/tsc/ast.json` by `generate-go-ast.ts`: `tools/gen_ast.rb`
+  writes `src/ast/ast_generated.egg`. A node is a `NodeId`. Its header (kind,
+  flags, position, end, parent) is a row of a `MultiArrayList`, and the data
+  of each kind of node is a store of its own, which the header indexes.
+- `internal/diagnostics/diagnostics_generated.go`, from
+  `diagnosticMessages.json`: `tools/gen_diagnostics.rb`.
+
+## Interfaces
+
+None is ported yet.

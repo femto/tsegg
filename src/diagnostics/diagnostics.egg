@@ -65,10 +65,24 @@ const Message = distinct u16 {
     fn string(self: Message) str {
         return generated.ALL_MESSAGES[@as(i64, self)].text
     }
+
+    fn localize(self: Message, a: Allocator, args: []str) Buf(u8) {
+        return localize(a, self, "", args)
+    }
 }
 
-fn localize(a: Allocator, message: Message, args: []str) Buf(u8) {
-    return format(a, message.string(), args)
+fn localize(a: Allocator, message: Message, key: str, args: []str) Buf(u8) {
+    var m = message
+    if (m == 0) {
+        m = key_to_message(key)
+    }
+    if (m == 0) {
+        var err: Buf(u8) = .empty
+        a.append_str(&err, "Unknown diagnostic message: ")
+        a.append_str(&err, key)
+        @panic(err)
+    }
+    return format(a, m.string(), args)
 }
 
 // The message whose key is key, or 0.

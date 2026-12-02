@@ -130,8 +130,9 @@ again.
 
 - `internal/ast/ast_generated.go` and `kind_generated.go`, from
   `tools/scripts/tsc/ast.json` by `generate-go-ast.ts`: `tools/gen_ast.rb`
-  writes `src/ast/ast_generated.egg` and `src/ast/kind_generated.egg` (a
-  `Kind` is a `distinct i16`; `KindIdentifier` is `KIND_IDENTIFIER`). A node is a `NodeId`. Its header (kind,
+  currently writes `src/ast/kind_generated.egg` (a `Kind` is a
+  `distinct i16`; `KindIdentifier` is `KIND_IDENTIFIER`), and will also write
+  `src/ast/ast_generated.egg` once AST node storage is ported. A node is a `NodeId`. Its header (kind,
   flags, position, end, parent) is a row of a `MultiArrayList`, and the data
   of each kind of node is a store of its own, which the header indexes.
 - `internal/diagnostics/diagnostics_generated.go`, from

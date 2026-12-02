@@ -6,7 +6,7 @@ const diagnostics = @import("tsegg/diagnostics/diagnostics")
 const msg = @import("tsegg/diagnostics/diagnostics_generated")
 
 fn show(io: Io, a: Allocator, m: diagnostics.Message, args: []str) void {
-    const text = diagnostics.localize(a, m, args)
+    const text = m.localize(a, args)
     defer a.free(text)
     io.print(m.code(), " ", diagnostics.category_name(m.category()), " ", m.key(), ": ", text)
 }
@@ -21,5 +21,10 @@ fn main(io: Io, a: Allocator) void {
     show(io, a, msg.CANNOT_FIND_NAME_0, [_]str{ "z" }[0..])
     if (diagnostics.key_to_message("Identifier_expected_1003") != msg.IDENTIFIER_EXPECTED) {
         @panic("key_to_message")
+    }
+    const by_key = diagnostics.localize(a, 0, "Identifier_expected_1003", [_]str{ "x" }[0..0])
+    defer a.free(by_key)
+    if (by_key != "Identifier expected.") {
+        @panic("localize by key")
     }
 }

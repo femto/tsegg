@@ -1,0 +1,229 @@
+// Port of tsc/internal/jsnum/jsnum.go: JS-like IEEE-754 float64 number
+// operations (ECMA-262).
+const MAX_SAFE_INTEGER: Number = 9007199254740991.0
+const MIN_SAFE_INTEGER: Number = -9007199254740991.0
+
+const EXP_MASK: u64 = 0x7FF0000000000000
+const ABS_MASK: u64 = 0x7FFFFFFFFFFFFFFF
+const SIGN_BIT: u64 = 0x8000000000000000
+
+fn f64_is_nan(x: f64) bool {
+    return x != x
+}
+
+fn f64_is_non_finite(x: f64) bool {
+    return (@floatBits(x) & EXP_MASK) == EXP_MASK
+}
+
+fn f64_is_inf(x: f64) bool {
+    return (@floatBits(x) & ABS_MASK) == EXP_MASK
+}
+
+fn f64_trunc(x: f64) f64 {
+    if (f64_is_non_finite(x) or x == 0.0) {
+        return x
+    }
+    // Doubles >= 2^52 have no fractional part.
+    const ax = if (x < 0.0) -x else x
+    if (ax >= 4503599627370496.0) {
+        return x
+    }
+    const i = @as(i64, x)
+    const t = @as(f64, i)
+    if (t == 0.0 and (@floatBits(x) & SIGN_BIT) != 0) {
+        return -0.0
+    }
+    return t
+}
+
+fn f64_floor(x: f64) f64 {
+    const t = f64_trunc(x)
+    if (x < t) {
+        return t - 1.0
+    }
+    return t
+}
+
+fn f64_abs(x: f64) f64 {
+    if (x == 0.0) {
+        return 0.0
+    }
+    if (x < 0.0) {
+        return -x
+    }
+    return x
+}
+
+// IEEE-754 fmod(x, y) for finite x and finite non-zero y.
+fn f64_mod(x: f64, y: f64) f64 {
+    const neg = (@floatBits(x) & SIGN_BIT) != 0
+    const ax = f64_abs(x)
+    const ay = f64_abs(y)
+    if (ax < ay) {
+        return x
+    }
+    if (ax == ay) {
+        return if (neg) -0.0 else 0.0
+    }
+    // Extract binary exponents and do exact bit-by-bit reduction.
+    const bx = @floatBits(ax)
+    const by = @floatBits(ay)
+    var ex = @as(i64, (bx >> 52) & 0x7FF) - 1023
+    var ey = @as(i64, (by >> 52) & 0x7FF) - 1023
+    var mx: u64 = bx & 0x000FFFFFFFFFFFFF
+    var my: u64 = by & 0x000FFFFFFFFFFFFF
+    if (ex == -1023) {
+        ex = -1022
+        while (mx < 0x0010000000000000) {
+            mx = mx << 1
+            ex = ex - 1
+        }
+    } else {
+        mx = mx | 0x0010000000000000
+    }
+    if (ey == -1023) {
+        ey = -1022
+        while (my < 0x0010000000000000) {
+            my = my << 1
+            ey = ey - 1
+        }
+    } else {
+        my = my | 0x0010000000000000
+    }
+
+    var n = ex - ey
+    while (n > 0) {
+        if (mx >= my) {
+            mx = mx - my
+        }
+        mx = mx << 1
+        n = n - 1
+    }
+    if (mx >= my) {
+        mx = mx - my
+    }
+    if (mx == 0) {
+        return if (neg) -0.0 else 0.0
+    }
+    // Reconstruct float from mx * 2^(ey - 52).
+    var res = @as(f64, mx)
+    var shift = ey - 52
+    while (shift > 0) {
+        res = res * 2.0
+        shift = shift - 1
+    }
+    while (shift < 0) {
+        res = res * 0.5
+        shift = shift + 1
+    }
+    return if (neg) -res else res
+}
+
+const Number = distinct f64 {
+    fn is_nan(self: Number) bool {
+        return f64_is_nan(@as(f64, self))
+    }
+
+    fn is_inf(self: Number) bool {
+        return f64_is_inf(@as(f64, self))
+    }
+
+    fn to_int32(self: Number) i32 {
+        const x = @as(f64, self)
+        if (f64_is_non_finite(x) or x == 0.0) {
+            return 0
+        }
+        // Fast path for numbers already in [-2^31, 2^31 - 1].
+        if (x >= -2147483648.0 and x <= 2147483647.0) {
+            return @as(i32, @as(i64, x))
+        }
+        const t = f64_trunc(x)
+        const m = f64_mod(t, 4294967296.0)
+        var iv = @as(i64, m)
+        if (iv >= 2147483648) {
+            iv = iv - 4294967296
+        } else if (iv < -2147483648) {
+            iv = iv + 4294967296
+        }
+        return @as(i32, iv)
+    }
+
+    fn to_uint32(self: Number) u32 {
+        const s = self.to_int32()
+        if (s < 0) {
+            return @as(u32, @as(i64, s) + 4294967296)
+        }
+        return @as(u32, s)
+    }
+
+    fn to_shift_count(self: Number) u32 {
+        return self.to_uint32() & 31
+    }
+
+    fn signed_right_shift(self: Number, y: Number) Number {
+        return @as(Number, @as(f64, self.to_int32() >> y.to_shift_count()))
+    }
+
+    fn unsigned_right_shift(self: Number, y: Number) Number {
+        return @as(Number, @as(f64, self.to_uint32() >> y.to_shift_count()))
+    }
+
+    fn left_shift(self: Number, y: Number) Number {
+        const shifted: u32 = self.to_uint32() << y.to_shift_count()
+        const iv: i64 = if (shifted >= 2147483648) @as(i64, shifted) - 4294967296 else @as(i64, shifted)
+        return @as(Number, @as(f64, iv))
+    }
+
+    fn bitwise_not(self: Number) Number {
+        return @as(Number, @as(f64, ~self.to_int32()))
+    }
+
+    fn bitwise_or(self: Number, y: Number) Number {
+        return @as(Number, @as(f64, self.to_int32() | y.to_int32()))
+    }
+
+    fn bitwise_and(self: Number, y: Number) Number {
+        return @as(Number, @as(f64, self.to_int32() & y.to_int32()))
+    }
+
+    fn bitwise_xor(self: Number, y: Number) Number {
+        return @as(Number, @as(f64, self.to_int32() ^ y.to_int32()))
+    }
+
+    fn floor(self: Number) Number {
+        return @as(Number, f64_floor(@as(f64, self)))
+    }
+
+    fn abs(self: Number) Number {
+        return @as(Number, f64_abs(@as(f64, self)))
+    }
+
+    fn remainder(self: Number, d: Number) Number {
+        if (self.is_nan() or d.is_nan() or self.is_inf()) {
+            return nan()
+        }
+        if (d.is_inf()) {
+            return self
+        }
+        if (@as(f64, d) == 0.0) {
+            return nan()
+        }
+        if (@as(f64, self) == 0.0) {
+            return self
+        }
+        return @as(Number, f64_mod(@as(f64, self), @as(f64, d)))
+    }
+}
+
+fn nan() Number {
+    const z: f64 = 0.0
+    return @as(Number, z / z)
+}
+
+fn inf(sign: i64) Number {
+    const z: f64 = 0.0
+    if (sign < 0) {
+        return @as(Number, -1.0 / z)
+    }
+    return @as(Number, 1.0 / z)
+}

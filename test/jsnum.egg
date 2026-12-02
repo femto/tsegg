@@ -1,0 +1,112 @@
+// jsnum tests; test/jsnum.expected is what the Go code prints
+// (tools/goref.sh jsnum).
+uses io, alloc
+
+const jsnum = @import("tsegg/jsnum/jsnum")
+const jsstr = @import("tsegg/jsnum/string")
+const pbi = @import("tsegg/jsnum/pseudobigint")
+
+fn show_from(io: Io, a: Allocator, label: str, s: str) void {
+    const n = jsstr.from_string(a, s)
+    const out = jsstr.to_string(a, n)
+    defer a.free(out)
+    io.print("from ", label, " -> ", out)
+}
+
+fn main(io: Io, a: Allocator) void {
+    show_from(io, a, "\"\"", "")
+    show_from(io, a, "\"   \"", "   ")
+    show_from(io, a, "\"\\t\\n\\r\\u2028\\u2029\\ufeff\\u300042\\u00a0\"", "\t\n\r\u{2028}\u{2029}\u{feff}\u{3000}42\u{00a0}")
+    show_from(io, a, "\"\\u008542\"", "\u{0085}42")
+    show_from(io, a, "\"\\u200b42\"", "\u{200b}42")
+
+    const plain = [_]str{
+        "0", "-0", "+0", "000", "007", "42", "-42", "+42",
+        "9007199254740991", "-9007199254740991", "9007199254740992", "9007199254740993",
+        "0.1", "0.2", "0.30000000000000004", ".5", "5.", "-.5", "+5.", "0.000001", "0.0000001",
+        "1e-6", "1e-7", "1e20", "1e21", "1e+21", "1e23", "1.5e+20", "1.5e+21",
+        "1.7976931348623157e+308", "5e-324", "1e309", "-1e309", "1e-400", "-1e-400",
+        "Infinity", "+Infinity", "-Infinity", "NaN",
+        "0b0", "0b1010", "0B11111111", "0b10000000000000000000000000000000000000000000000000000000000000000",
+        "0o0", "0o755", "0O77777777777777777777777",
+        "0x0", "0xFF", "0X1fffffffffffff", "0x100000000000000000000",
+        "0b2", "0o8", "0xG", "0x", "-0x1", "+0x1", ".", "1e", "1e+", "1e-", "1.2.3", "1_0", "abc",
+    }
+    var i: i64 = 0
+    while (i < @len(plain)) {
+        const s = plain[i]
+        const n = jsstr.from_string(a, s)
+        const out = jsstr.to_string(a, n)
+        defer a.free(out)
+        io.print("from \"", s, "\" -> ", out)
+        i = i + 1
+    }
+
+    const bigs = [_]str{
+        "0n", "000n", "42n", "00042n", "123456789012345678901234567890n",
+        "0b0n", "0b101010n", "0B111111111111111111111111111111111111111111111111111111111111111111111111n",
+        "0o0n", "0o755n", "0O777777777777777777777777777777n",
+        "0x0n", "0xdeadbeefn", "0Xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffn",
+    }
+    i = 0
+    while (i < @len(bigs)) {
+        const s = bigs[i]
+        const out = pbi.parse_pseudo_big_int(a, s)
+        defer a.free(out)
+        io.print("pbi ", s, " -> ", out)
+        i = i + 1
+    }
+
+    const p0 = pbi.parse_valid_big_int(a, "0n")
+    const pm0 = pbi.parse_valid_big_int(a, "-0n")
+    const p1 = pbi.parse_valid_big_int(a, "42n")
+    const pm1 = pbi.parse_valid_big_int(a, "-42n")
+    const p2 = pbi.parse_valid_big_int(a, "100n")
+    const pm2 = pbi.parse_valid_big_int(a, "-100n")
+    const s_p0 = p0.string(a)
+    defer a.free(s_p0)
+    const s_pm0 = pm0.string(a)
+    defer a.free(s_pm0)
+    const s_p1 = p1.string(a)
+    defer a.free(s_p1)
+    const s_pm1 = pm1.string(a)
+    defer a.free(s_pm1)
+    io.print("pbi_str: ", s_p0, " ", s_pm0, " ", s_p1, " ", s_pm1)
+    io.print("pbi_cmp: ",
+        p0.compare(pm0), " ", p1.compare(p2), " ", p2.compare(p1), " ",
+        pm1.compare(pm2), " ", pm1.compare(p1), " ", p0.compare(pm1),
+    )
+
+    const na: jsnum.Number = 4294967297.5
+    const nb: jsnum.Number = -1.0
+    const nc: jsnum.Number = 3.0
+    const b0 = jsstr.to_string(a, nb.unsigned_right_shift(0.0))
+    defer a.free(b0)
+    const b1 = jsstr.to_string(a, nb.signed_right_shift(1.0))
+    defer a.free(b1)
+    const b2 = jsstr.to_string(a, na.left_shift(nc))
+    defer a.free(b2)
+    const b3 = jsstr.to_string(a, @as(jsnum.Number, 0.0).bitwise_not())
+    defer a.free(b3)
+    const b4 = jsstr.to_string(a, @as(jsnum.Number, 240.0).bitwise_or(15.0))
+    defer a.free(b4)
+    const b5 = jsstr.to_string(a, @as(jsnum.Number, 240.0).bitwise_and(60.0))
+    defer a.free(b5)
+    const b6 = jsstr.to_string(a, @as(jsnum.Number, 240.0).bitwise_xor(60.0))
+    defer a.free(b6)
+    io.print("bit: ", b0, " ", b1, " ", b2, " ", b3, " ", b4, " ", b5, " ", b6)
+
+    const m0 = jsstr.to_string(a, @as(jsnum.Number, -1.2).floor())
+    defer a.free(m0)
+    const m1 = jsstr.to_string(a, @as(jsnum.Number, 1.9).floor())
+    defer a.free(m1)
+    const m2 = jsstr.to_string(a, @as(jsnum.Number, -3.5).abs())
+    defer a.free(m2)
+    const m3 = jsstr.to_string(a, @as(jsnum.Number, 5.5).remainder(2.0))
+    defer a.free(m3)
+    const m4 = jsstr.to_string(a, @as(jsnum.Number, -5.5).remainder(2.0))
+    defer a.free(m4)
+    const m5 = jsstr.to_string(a, @as(jsnum.Number, 5.0).remainder(0.0))
+    defer a.free(m5)
+    io.print("math: ", m0, " ", m1, " ", m2, " ", m3, " ", m4, " ", m5)
+}

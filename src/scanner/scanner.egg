@@ -16,6 +16,7 @@ const jsstr = @import("../jsnum/string.egg")
 const pbi = @import("../jsnum/pseudobigint.egg")
 const su = @import("../stringutil/util.egg")
 const tok = @import("tokens.egg")
+const rx = @import("regexp.egg")
 
 const IdentifierVariant = distinct i32
 const IDENTIFIER_VARIANT_STANDARD: IdentifierVariant = 0
@@ -1004,11 +1005,12 @@ const Scanner = struct {
         return self.state.token
     }
 
-    fn re_scan_slash_token(inout self: Scanner, a: Allocator) ast.Kind {
+    fn re_scan_slash_token(inout self: Scanner, a: Allocator, report_errors: bool) ast.Kind {
         if (self.state.token == ast.KIND_SLASH_TOKEN or self.state.token == ast.KIND_SLASH_EQUALS_TOKEN) {
             const start_of_body = self.state.token_start + 1
             var p = start_of_body
             var in_escape = false
+            var named_capture_groups = false
             var in_char_class = false
             while (true) {
                 if (p >= self.end) {
@@ -1029,6 +1031,11 @@ const Scanner = struct {
                     in_escape = true
                 } else if (ch == ']') {
                     in_char_class = false
+                } else if (!in_char_class and ch == '(' and
+                    p + 1 < self.end and self.text[p + 1] == '?' and
+                    p + 2 < self.end and self.text[p + 2] == '<' and
+                    (p + 3 >= self.end or (self.text[p + 3] != '=' and self.text[p + 3] != '!'))) {
+                    named_capture_groups = true
                 }
                 p = p + 1
             }
@@ -1077,12 +1084,40 @@ const Scanner = struct {
                 self.error_at(a, dmsg.UNTERMINATED_REGULAR_EXPRESSION_LITERAL, self.state.token_start, p - self.state.token_start)
             } else {
                 p = p + 1
+                var regexp_flags = rx.REGEXP_FLAGS_NONE
                 while (p < self.end) {
                     const d = su.decode_rune(self.text[p..self.end])
                     if (d.r == su.RUNE_ERROR or !tok.is_identifier_part(d.r)) {
                         break
                     }
+                    if (report_errors) {
+                        const flag = rx.char_code_to_regexp_flag(d.r)
+                        if (flag == rx.REGEXP_FLAGS_NONE) {
+                            self.error_at(a, dmsg.UNKNOWN_REGULAR_EXPRESSION_FLAG, p, d.size)
+                        } else if ((regexp_flags & flag) != 0) {
+                            self.error_at(a, dmsg.DUPLICATE_REGULAR_EXPRESSION_FLAG, p, d.size)
+                        } else if (((regexp_flags | flag) & rx.REGEXP_FLAGS_ANY_UNICODE_MODE) == rx.REGEXP_FLAGS_ANY_UNICODE_MODE) {
+                            self.error_at(a, dmsg.THE_UNICODE_U_FLAG_AND_THE_UNICODE_SETS_V_FLAG_CANNOT_BE_SET_SIMULTANEOUSLY, p, d.size)
+                        } else {
+                            regexp_flags = regexp_flags | flag
+                            rx.check_flag_availability(&self, a, flag, p, d.size)
+                        }
+                    }
                     p = p + d.size
+                }
+                if (report_errors) {
+                    const save_end = self.end
+                    const save_token_pos = self.state.token_start
+                    const save_token_flags = self.state.token_flags
+                    self.state.pos = start_of_body
+                    self.end = end_of_body
+                    rx.validate_regexp(&self, a, end_of_body, regexp_flags, named_capture_groups)
+                    self.end = save_end
+                    self.state.pos = p
+                    self.state.token_start = save_token_pos
+                    self.state.token_flags = save_token_flags
+                } else {
+                    self.state.pos = p
                 }
             }
             self.state.pos = p

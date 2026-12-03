@@ -138,7 +138,7 @@ fn main(io: Io, a: Allocator) void {
     defer a.free(qt3)
     io.print("tpl3: ", t3.string(a), " val=", qt3)
     _ = s.scan(a)
-    const rx = s.re_scan_slash_token(a)
+    const rx = s.re_scan_slash_token(a, false)
     const qrx = go_quote(a, s.token_value())
     defer a.free(qrx)
     io.print("rx: ", rx.string(a), " val=", qrx)

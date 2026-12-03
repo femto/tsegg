@@ -1,5 +1,26 @@
 // Port of ScriptTarget from tsc/internal/core/options_generated.go.
-const ScriptTarget = distinct i32
+const ScriptTarget = distinct i32 {
+    fn lower_string(self: ScriptTarget) str {
+        switch (self) {
+            SCRIPT_TARGET_ES5 => { return "es5" }
+            SCRIPT_TARGET_ES2015 => { return "es2015" }
+            SCRIPT_TARGET_ES2016 => { return "es2016" }
+            SCRIPT_TARGET_ES2017 => { return "es2017" }
+            SCRIPT_TARGET_ES2018 => { return "es2018" }
+            SCRIPT_TARGET_ES2019 => { return "es2019" }
+            SCRIPT_TARGET_ES2020 => { return "es2020" }
+            SCRIPT_TARGET_ES2021 => { return "es2021" }
+            SCRIPT_TARGET_ES2022 => { return "es2022" }
+            SCRIPT_TARGET_ES2023 => { return "es2023" }
+            SCRIPT_TARGET_ES2024 => { return "es2024" }
+            SCRIPT_TARGET_ES2025 => { return "es2025" }
+            SCRIPT_TARGET_ES2026 => { return "es2026" }
+            SCRIPT_TARGET_ESNEXT => { return "esnext" }
+            SCRIPT_TARGET_JSON => { return "json" }
+            else => { return "none" }
+        }
+    }
+}
 
 const SCRIPT_TARGET_NONE: ScriptTarget = 0
 const SCRIPT_TARGET_ES5: ScriptTarget = 1

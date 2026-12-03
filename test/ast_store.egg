@@ -1,0 +1,64 @@
+// Tests for generated AST node storage (AstStore, MultiArrayList headers,
+// NodeList, per-kind data stores).
+uses io, alloc
+
+const kind_gen = @import("tsegg/ast/kind_generated")
+const ast = @import("tsegg/ast/ast_generated")
+const nf = @import("tsegg/ast/nodeflags")
+const tf = @import("tsegg/ast/tokenflags")
+
+fn main(io: Io, a: Allocator) void {
+    var store = ast.new_ast_store(a)
+    defer store.free(a)
+
+    const id_x = store.new_identifier(a, ast.IdentifierData{
+        .flow_node = 0,
+        .text = "x",
+    }, nf.NODE_FLAGS_NONE, 0, 1)
+
+    const num_42 = store.new_numeric_literal(a, ast.NumericLiteralData{
+        .text = "42",
+        .token_flags = tf.TOKEN_FLAGS_NONE,
+    }, nf.NODE_FLAGS_NONE, 4, 6)
+
+    const plus_tok = store.new_token(a, kind_gen.KIND_PLUS_TOKEN, nf.NODE_FLAGS_NONE, 2, 3)
+
+    const bin = store.new_binary_expression(a, ast.BinaryExpressionData{
+        .symbol = 0,
+        .modifiers = ast.NODE_LIST_ID_NONE,
+        .modifier_flags = 0,
+        .facts = 0,
+        .left = id_x,
+        .type_ = ast.NODE_ID_NONE,
+        .operator_token = plus_tok,
+        .right = num_42,
+    }, nf.NODE_FLAGS_NONE, 0, 6)
+
+    store.set_parent(id_x, bin)
+    store.set_parent(plus_tok, bin)
+    store.set_parent(num_42, bin)
+
+    const expr_stmt = store.new_expression_statement(a, ast.ExpressionStatementData{
+        .flow_node = 0,
+        .expression = bin,
+    }, nf.NODE_FLAGS_NONE, 0, 7)
+    store.set_parent(bin, expr_stmt)
+
+    const stmts = store.new_node_list(a, [_]ast.NodeId{ expr_stmt }[0..], 0, 7, false)
+    const blk = store.new_block(a, ast.BlockData{
+        .flow_node = 0,
+        .next_container = ast.NODE_ID_NONE,
+        .facts = 0,
+        .statements = stmts,
+        .multi_line = true,
+    }, nf.NODE_FLAGS_NONE, 0, 9)
+    store.set_parent(expr_stmt, blk)
+
+    io.print("nodes: ", store.node_count())
+    io.print("id_x: ", store.kind(id_x).string(a), " text=", store.identifier(id_x).text, " parent=", @as(u32, store.parent(id_x)))
+    io.print("num_42: ", store.kind(num_42).string(a), " text=", store.numeric_literal(num_42).text, " loc=", store.pos(num_42), "..", store.end(num_42))
+    const bd = store.binary_expression(bin)
+    io.print("bin: ", store.kind(bin).string(a), " op=", store.kind(bd.operator_token).string(a), " left=", store.identifier(bd.left).text, " right=", store.numeric_literal(bd.right).text)
+    const blkd = store.block(blk)
+    io.print("block: ", store.kind(blk).string(a), " multi_line=", blkd.multi_line, " stmts=", store.node_list_len(blkd.statements), " first_kind=", store.kind(store.node_list_items(blkd.statements)[0]).string(a))
+}

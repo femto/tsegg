@@ -1,0 +1,5 @@
+nodes: 6
+id_x: KindIdentifier text=x parent=4
+num_42: KindNumericLiteral text=42 loc=4..6
+bin: KindBinaryExpression op=KindPlusToken left=x right=42
+block: KindBlock multi_line=true stmts=1 first_kind=KindExpressionStatement

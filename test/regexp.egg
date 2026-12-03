@@ -1,0 +1,84 @@
+// RegExp validation tests; test/regexp.expected is what the Go code prints
+// (tools/goref.sh regexp).
+uses io, alloc
+
+const core_st = @import("tsegg/core/scripttarget")
+const sc = @import("tsegg/scanner/scanner")
+
+fn check(io: Io, a: Allocator, target: core_st.ScriptTarget, pattern: str) void {
+    var s = sc.new_scanner()
+    defer s.free(a)
+    s.set_script_target(target)
+    s.set_record_errors(true)
+    io.print("RE [", @as(i32, target), "] ", pattern)
+    s.set_text(a, pattern)
+    _ = s.scan(a)
+    const tok = s.re_scan_slash_token(a, true)
+    var i: i64 = 0
+    while (i < @len(s.errors)) {
+        const e = s.errors[i]
+        const msg_text = if (e.has_arg)
+            e.message.localize(a, [_]str{ e.arg }[0..])
+        else
+            e.message.localize(a, [_]str{ "" }[0..0])
+        defer a.free(msg_text)
+        io.print("  ERR ", e.message.code(), " @", e.pos, "+", e.length, ": ", msg_text)
+        i = i + 1
+    }
+    io.print("  ", tok.string(a), " val=", s.token_value())
+}
+
+fn main(io: Io, a: Allocator) void {
+    const latest = core_st.SCRIPT_TARGET_LATEST
+    // Valid & invalid flags + version gating
+    check(io, a, latest, "/abc/gimsuyd")
+    check(io, a, latest, "/abc/z")
+    check(io, a, latest, "/abc/gg")
+    check(io, a, latest, "/abc/uv")
+    check(io, a, core_st.SCRIPT_TARGET_ES2017, "/abc/s")
+    check(io, a, core_st.SCRIPT_TARGET_ES2021, "/abc/d")
+    check(io, a, core_st.SCRIPT_TARGET_ES2023, "/abc/v")
+
+    // Quantifiers, groups, backreferences
+    check(io, a, latest, "/+a/")
+    check(io, a, latest, "/a{3,1}/")
+    check(io, a, latest, "/a{,2}/u")
+    check(io, a, latest, "/(?<a>x)(?<a>y)/")
+    check(io, a, latest, "/(?:(?<a>x)|(?<a>y))/")
+    check(io, a, core_st.SCRIPT_TARGET_ES2024, "/(?:(?<a>x)|(?<a>y))/")
+    check(io, a, core_st.SCRIPT_TARGET_ES2017, "/(?<a>x)/")
+    check(io, a, latest, "/(?<foo>x)\\k<fo>/")
+    check(io, a, latest, "/\\2/")
+    check(io, a, latest, "/(a)\\2/")
+
+    // Pattern modifiers (ES2025)
+    check(io, a, latest, "/(?i-m:abc)/")
+    check(io, a, latest, "/(?-:abc)/")
+    check(io, a, latest, "/(?g:abc)/")
+    check(io, a, core_st.SCRIPT_TARGET_ES2024, "/(?i:abc)/")
+
+    // Character classes & ranges
+    check(io, a, latest, "/[z-a]/")
+    check(io, a, latest, "/[\\d-a]/u")
+    check(io, a, latest, "/[a-z]/")
+
+    // Unicode property escapes & spelling suggestions
+    check(io, a, latest, "/\\p{Letter}/u")
+    check(io, a, latest, "/\\p{Script=Greek}/u")
+    check(io, a, latest, "/\\p{Leter}/u")
+    check(io, a, latest, "/\\p{Scipt=Greek}/u")
+    check(io, a, latest, "/\\p{Script=Grek1}/u")
+    check(io, a, latest, "/\\p{Letter}/")
+    check(io, a, latest, "/\\p{Basic_Emoji}/u")
+    check(io, a, latest, "/\\p{Basic_Emoji}/v")
+    check(io, a, latest, "/\\P{Basic_Emoji}/v")
+
+    // Unicode Sets (v-mode)
+    check(io, a, latest, "/[\\p{ASCII}--[0-9]]/v")
+    check(io, a, latest, "/[\\p{ASCII}&&\\p{Decimal_Number}]/v")
+    check(io, a, latest, "/[a--b&&c]/v")
+    check(io, a, latest, "/[&&]/v")
+    check(io, a, latest, "/[\\q{ab|cd}]/v")
+    check(io, a, latest, "/[^\\q{ab|cd}]/v")
+    check(io, a, latest, "/[!!]/v")
+}

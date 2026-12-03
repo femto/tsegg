@@ -1,0 +1,114 @@
+RE [99] /abc/gimsuyd
+  KindRegularExpressionLiteral val=/abc/gimsuyd
+RE [99] /abc/z
+  ERR 1499 @5+1: Unknown regular expression flag.
+  KindRegularExpressionLiteral val=/abc/z
+RE [99] /abc/gg
+  ERR 1500 @6+1: Duplicate regular expression flag.
+  KindRegularExpressionLiteral val=/abc/gg
+RE [99] /abc/uv
+  ERR 1502 @6+1: The Unicode (u) flag and the Unicode Sets (v) flag cannot be set simultaneously.
+  KindRegularExpressionLiteral val=/abc/uv
+RE [4] /abc/s
+  ERR 1501 @5+1: This regular expression flag is only available when targeting 'es2018' or later.
+  KindRegularExpressionLiteral val=/abc/s
+RE [8] /abc/d
+  ERR 1501 @5+1: This regular expression flag is only available when targeting 'es2022' or later.
+  KindRegularExpressionLiteral val=/abc/d
+RE [10] /abc/v
+  ERR 1501 @5+1: This regular expression flag is only available when targeting 'es2024' or later.
+  KindRegularExpressionLiteral val=/abc/v
+RE [99] /+a/
+  ERR 1507 @1+1: There is nothing available for repetition.
+  KindRegularExpressionLiteral val=/+a/
+RE [99] /a{3,1}/
+  ERR 1506 @3+3: Numbers out of order in quantifier.
+  KindRegularExpressionLiteral val=/a{3,1}/
+RE [99] /a{,2}/u
+  ERR 1505 @3+0: Incomplete quantifier. Digit expected.
+  KindRegularExpressionLiteral val=/a{,2}/u
+RE [99] /(?<a>x)(?<a>y)/
+  ERR 1515 @11+1: Named capturing groups with the same name must be mutually exclusive to each other.
+  KindRegularExpressionLiteral val=/(?<a>x)(?<a>y)/
+RE [99] /(?:(?<a>x)|(?<a>y))/
+  KindRegularExpressionLiteral val=/(?:(?<a>x)|(?<a>y))/
+RE [11] /(?:(?<a>x)|(?<a>y))/
+  ERR 18063 @15+1: Duplicate named capturing groups are only available when targeting 'es2025' or later.
+  KindRegularExpressionLiteral val=/(?:(?<a>x)|(?<a>y))/
+RE [4] /(?<a>x)/
+  ERR 1503 @3+3: Named capturing groups are only available when targeting 'ES2018' or later.
+  KindRegularExpressionLiteral val=/(?<a>x)/
+RE [99] /(?<foo>x)\k<fo>/
+  ERR 1532 @13+2: There is no capturing group named 'fo' in this regular expression.
+  KindRegularExpressionLiteral val=/(?<foo>x)\k<fo>/
+RE [99] /\2/
+  ERR 1534 @2+1: This backreference refers to a group that does not exist. There are no capturing groups in this regular expression.
+  KindRegularExpressionLiteral val=/\2/
+RE [99] /(a)\2/
+  ERR 1533 @5+1: This backreference refers to a group that does not exist. There are only 1 capturing groups in this regular expression.
+  KindRegularExpressionLiteral val=/(a)\2/
+RE [99] /(?i-m:abc)/
+  KindRegularExpressionLiteral val=/(?i-m:abc)/
+RE [99] /(?-:abc)/
+  ERR 1504 @3+1: Subpattern flags must be present when there is a minus sign.
+  KindRegularExpressionLiteral val=/(?-:abc)/
+RE [99] /(?g:abc)/
+  ERR 1509 @3+1: This regular expression flag cannot be toggled within a subpattern.
+  KindRegularExpressionLiteral val=/(?g:abc)/
+RE [11] /(?i:abc)/
+  ERR 18062 @3+1: Regular expression pattern modifiers are only available when targeting 'es2025' or later.
+  KindRegularExpressionLiteral val=/(?i:abc)/
+RE [99] /[z-a]/
+  ERR 1517 @2+3: Range out of order in character class.
+  KindRegularExpressionLiteral val=/[z-a]/
+RE [99] /[\d-a]/u
+  ERR 1516 @2+2: A character class range must not be bounded by another character class.
+  KindRegularExpressionLiteral val=/[\d-a]/u
+RE [99] /[a-z]/
+  KindRegularExpressionLiteral val=/[a-z]/
+RE [99] /\p{Letter}/u
+  KindRegularExpressionLiteral val=/\p{Letter}/u
+RE [99] /\p{Script=Greek}/u
+  KindRegularExpressionLiteral val=/\p{Script=Greek}/u
+RE [99] /\p{Leter}/u
+  ERR 1529 @4+5: Unknown Unicode property name or value.
+  ERR 1369 @4+5: Did you mean 'Letter'?
+  KindRegularExpressionLiteral val=/\p{Leter}/u
+RE [99] /\p{Scipt=Greek}/u
+  ERR 1524 @4+5: Unknown Unicode property name.
+  ERR 1369 @4+5: Did you mean 'Script'?
+  KindRegularExpressionLiteral val=/\p{Scipt=Greek}/u
+RE [99] /\p{Script=Grek1}/u
+  ERR 1526 @11+5: Unknown Unicode property value.
+  ERR 1369 @11+5: Did you mean 'Grek'?
+  KindRegularExpressionLiteral val=/\p{Script=Grek1}/u
+RE [99] /\p{Letter}/
+  ERR 1530 @1+10: Unicode property value expressions are only available when the Unicode (u) flag or the Unicode Sets (v) flag is set.
+  KindRegularExpressionLiteral val=/\p{Letter}/
+RE [99] /\p{Basic_Emoji}/u
+  ERR 1528 @4+11: Any Unicode property that would possibly match more than a single character is only available when the Unicode Sets (v) flag is set.
+  KindRegularExpressionLiteral val=/\p{Basic_Emoji}/u
+RE [99] /\p{Basic_Emoji}/v
+  KindRegularExpressionLiteral val=/\p{Basic_Emoji}/v
+RE [99] /\P{Basic_Emoji}/v
+  ERR 1518 @4+11: Anything that would possibly match more than a single character is invalid inside a negated character class.
+  KindRegularExpressionLiteral val=/\P{Basic_Emoji}/v
+RE [99] /[\p{ASCII}--[0-9]]/v
+  KindRegularExpressionLiteral val=/[\p{ASCII}--[0-9]]/v
+RE [99] /[\p{ASCII}&&\p{Decimal_Number}]/v
+  KindRegularExpressionLiteral val=/[\p{ASCII}&&\p{Decimal_Number}]/v
+RE [99] /[a--b&&c]/v
+  ERR 1519 @6+2: Operators must not be mixed within a character class. Wrap it in a nested class instead.
+  KindRegularExpressionLiteral val=/[a--b&&c]/v
+RE [99] /[&&]/v
+  ERR 1520 @2+0: Expected a class set operand.
+  ERR 1520 @4+0: Expected a class set operand.
+  KindRegularExpressionLiteral val=/[&&]/v
+RE [99] /[\q{ab|cd}]/v
+  KindRegularExpressionLiteral val=/[\q{ab|cd}]/v
+RE [99] /[^\q{ab|cd}]/v
+  ERR 1518 @3+9: Anything that would possibly match more than a single character is invalid inside a negated character class.
+  KindRegularExpressionLiteral val=/[^\q{ab|cd}]/v
+RE [99] /[!!]/v
+  ERR 1522 @2+2: A character class must not contain a reserved double punctuator. Did you mean to escape it with backslash?
+  KindRegularExpressionLiteral val=/[!!]/v

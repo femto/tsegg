@@ -1,0 +1,1049 @@
+// Port of tsc/internal/scanner/regexp.go: ECMAScript regular expression
+// literal flag & pattern validation (ES2018-ES2025, Unicode u/v modes,
+// named capture groups, pattern modifiers, Unicode property escapes).
+uses alloc
+
+const core_st = @import("../core/scripttarget.egg")
+const spelling = @import("../core/spelling.egg")
+const diag = @import("../diagnostics/diagnostics.egg")
+const dmsg = @import("../diagnostics/diagnostics_generated.egg")
+const su = @import("../stringutil/util.egg")
+const tok = @import("tokens.egg")
+const up = @import("unicodeproperties.egg")
+const sc = @import("scanner.egg")
+
+const RegularExpressionFlags = distinct i32
+
+const REGEXP_FLAGS_NONE: RegularExpressionFlags = 0
+const REGEXP_FLAGS_HAS_INDICES: RegularExpressionFlags = 1 << 0       // d
+const REGEXP_FLAGS_GLOBAL: RegularExpressionFlags = 1 << 1            // g
+const REGEXP_FLAGS_IGNORE_CASE: RegularExpressionFlags = 1 << 2       // i
+const REGEXP_FLAGS_MULTILINE: RegularExpressionFlags = 1 << 3         // m
+const REGEXP_FLAGS_DOT_ALL: RegularExpressionFlags = 1 << 4           // s
+const REGEXP_FLAGS_UNICODE: RegularExpressionFlags = 1 << 5           // u
+const REGEXP_FLAGS_UNICODE_SETS: RegularExpressionFlags = 1 << 6      // v
+const REGEXP_FLAGS_STICKY: RegularExpressionFlags = 1 << 7            // y
+const REGEXP_FLAGS_ANY_UNICODE_MODE: RegularExpressionFlags = REGEXP_FLAGS_UNICODE | REGEXP_FLAGS_UNICODE_SETS
+const REGEXP_FLAGS_MODIFIERS: RegularExpressionFlags = REGEXP_FLAGS_IGNORE_CASE | REGEXP_FLAGS_MULTILINE | REGEXP_FLAGS_DOT_ALL
+
+fn char_code_to_regexp_flag(ch: i32) RegularExpressionFlags {
+    switch (ch) {
+        'd' => { return REGEXP_FLAGS_HAS_INDICES }
+        'g' => { return REGEXP_FLAGS_GLOBAL }
+        'i' => { return REGEXP_FLAGS_IGNORE_CASE }
+        'm' => { return REGEXP_FLAGS_MULTILINE }
+        's' => { return REGEXP_FLAGS_DOT_ALL }
+        'u' => { return REGEXP_FLAGS_UNICODE }
+        'v' => { return REGEXP_FLAGS_UNICODE_SETS }
+        'y' => { return REGEXP_FLAGS_STICKY }
+        else => { return REGEXP_FLAGS_NONE }
+    }
+}
+
+fn flag_first_available_version(flag: RegularExpressionFlags) core_st.ScriptTarget {
+    switch (flag) {
+        REGEXP_FLAGS_HAS_INDICES => { return core_st.SCRIPT_TARGET_ES2022 }
+        REGEXP_FLAGS_DOT_ALL => { return core_st.SCRIPT_TARGET_ES2018 }
+        REGEXP_FLAGS_UNICODE_SETS => { return core_st.SCRIPT_TARGET_ES2024 }
+        else => { return core_st.SCRIPT_TARGET_NONE }
+    }
+}
+
+fn check_flag_availability(inout s: sc.Scanner, a: Allocator, flag: RegularExpressionFlags, pos: i64, size: i64) void {
+    const avail = flag_first_available_version(flag)
+    if (avail != core_st.SCRIPT_TARGET_NONE and s.language_version() < avail) {
+        s.error_at_arg(a, dmsg.THIS_REGULAR_EXPRESSION_FLAG_IS_ONLY_AVAILABLE_WHEN_TARGETING_0_OR_LATER, pos, size, avail.lower_string())
+    }
+}
+
+const ClassSetExpressionType = distinct i32
+const CLASS_SET_UNKNOWN: ClassSetExpressionType = 0
+const CLASS_SET_UNION: ClassSetExpressionType = 1
+const CLASS_SET_INTERSECTION: ClassSetExpressionType = 2
+const CLASS_SET_SUBTRACTION: ClassSetExpressionType = 3
+
+const GroupNameReference = struct {
+    pos: i64
+    end: i64
+    name: str
+}
+
+const DecimalEscapeValue = struct {
+    pos: i64
+    end: i64
+    value: i64
+}
+
+fn trim_left_zeros(s: str) str {
+    var i: i64 = 0
+    while (i < @len(s) and s[i] == '0') {
+        i = i + 1
+    }
+    if (i == @len(s)) {
+        return "0"
+    }
+    return s[i..]
+}
+
+fn compare_decimal_strings(a: str, b: str) i64 {
+    const ta = trim_left_zeros(a)
+    const tb = trim_left_zeros(b)
+    if (@len(ta) != @len(tb)) {
+        return if (@len(ta) < @len(tb)) -1 else 1
+    }
+    if (ta < tb) {
+        return -1
+    }
+    if (ta > tb) {
+        return 1
+    }
+    return 0
+}
+
+fn parse_decimal_clamped(s: str) i64 {
+    const max_i64: i64 = 9223372036854775807
+    var val: i64 = 0
+    var i: i64 = 0
+    while (i < @len(s)) {
+        const d = @as(i64, s[i] - '0')
+        if (val > (max_i64 - d) / 10) {
+            return max_i64
+        }
+        val = val * 10 + d
+        i = i + 1
+    }
+    return val
+}
+
+fn rune_to_str(a: Allocator, ch: i32) str {
+    var b: Buf(u8) = .empty
+    defer a.free(b)
+    su.append_utf8_rune(a, &b, ch)
+    return a.leak(b)
+}
+
+fn buf_has_str(items: []str, name: str) bool {
+    var i: i64 = 0
+    while (i < @len(items)) {
+        if (items[i] == name) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn buf_add_unique(a: Allocator, inout items: Buf(str), name: str) void {
+    if (!buf_has_str(items[0..], name)) {
+        a.push(&items, name)
+    }
+}
+
+const RegExpParser = struct {
+    end: i64
+    regexp_flags: RegularExpressionFlags
+    any_unicode_mode: bool
+    unicode_sets_mode: bool
+    annex_b: bool
+    any_unicode_mode_or_non_annex_b: bool
+    named_capture_groups: bool
+    may_contain_strings: bool
+    number_of_capturing_groups: i64
+    group_specifiers: Buf(str)
+    group_name_references: Buf(GroupNameReference)
+    decimal_escapes: Buf(DecimalEscapeValue)
+    scope_names: Buf(str)
+    scope_starts: Buf(i64)
+    pending_low_surrogate: i32
+
+    fn free(sink self: RegExpParser, a: Allocator) void {
+        a.free(self.group_specifiers)
+        a.free(self.group_name_references)
+        a.free(self.decimal_escapes)
+        a.free(self.scope_names)
+        a.free(self.scope_starts)
+    }
+
+    fn push_scope(inout self: RegExpParser, a: Allocator) void {
+        a.push(&self.scope_starts, @len(self.scope_names))
+    }
+
+    fn pop_scope_into(inout self: RegExpParser, a: Allocator, inout dst: Buf(str)) void {
+        const new_starts_len = @len(self.scope_starts) - 1
+        const top = self.scope_starts[new_starts_len]
+        a.resize(&self.scope_starts, new_starts_len, 0)
+        var i = top
+        while (i < @len(self.scope_names)) {
+            buf_add_unique(a, &dst, self.scope_names[i])
+            i = i + 1
+        }
+        a.resize(&self.scope_names, top, "")
+    }
+
+    fn add_to_current_scope(inout self: RegExpParser, a: Allocator, name: str) void {
+        if (@len(self.scope_starts) > 0) {
+            const top = self.scope_starts[@len(self.scope_starts) - 1]
+            if (!buf_has_str(self.scope_names[top..], name)) {
+                a.push(&self.scope_names, name)
+            }
+        }
+    }
+
+    fn named_capturing_groups_contains(self: RegExpParser, name: str) bool {
+        return buf_has_str(self.scope_names[0..], name)
+    }
+
+    fn is_class_content_exit(self: RegExpParser, s: sc.Scanner, ch: i32) bool {
+        return ch == ']' or s.state.pos >= self.end
+    }
+
+    fn scan_expected_char(inout self: RegExpParser, inout s: sc.Scanner, a: Allocator, ch: i32) void {
+        if (s.char() == ch) {
+            s.state.pos = s.state.pos + 1
+        } else {
+            s.error_at_arg(a, dmsg.X_0_EXPECTED, s.state.pos, 0, rune_to_str(a, ch))
+        }
+    }
+
+    fn scan_digits(inout self: RegExpParser, inout s: sc.Scanner) void {
+        const start = s.state.pos
+        while (s.state.pos < self.end and su.is_digit(s.char())) {
+            s.state.pos = s.state.pos + 1
+        }
+        s.state.token_value = s.text[start..s.state.pos]
+    }
+
+    fn scan_word_characters(inout self: RegExpParser, inout s: sc.Scanner) str {
+        const start = s.state.pos
+        while (s.state.pos < self.end) {
+            if (!tok.is_word_character(s.char())) {
+                break
+            }
+            s.state.pos = s.state.pos + 1
+        }
+        return s.text[start..s.state.pos]
+    }
+
+    fn scan_source_character(inout self: RegExpParser, inout s: sc.Scanner, a: Allocator) str {
+        if (s.state.pos >= self.end) {
+            return ""
+        }
+        if (!self.any_unicode_mode) {
+            if (self.pending_low_surrogate != 0) {
+                const d = su.decode_rune(s.text[s.state.pos..self.end])
+                s.state.pos = s.state.pos + d.size
+                const low = self.pending_low_surrogate
+                self.pending_low_surrogate = 0
+                const enc = su.encode_js_string_rune(a, low)
+                const res = a.leak(enc)
+                a.free(enc)
+                return res
+            }
+            const d = su.decode_rune(s.text[s.state.pos..self.end])
+            if (d.r == su.RUNE_ERROR or d.size == 0) {
+                const b = s.text[s.state.pos]
+                s.state.pos = s.state.pos + 1
+                return rune_to_str(a, @as(i32, b))
+            }
+            if (d.r >= 0x10000) {
+                const pair = su.code_point_to_surrogate_pair(d.r)
+                self.pending_low_surrogate = pair.low
+                const enc = su.encode_js_string_rune(a, pair.high)
+                const res = a.leak(enc)
+                a.free(enc)
+                return res
+            }
+            const start = s.state.pos
+            s.state.pos = s.state.pos + d.size
+            return s.text[start..s.state.pos]
+        }
+        const d = su.decode_rune(s.text[s.state.pos..self.end])
+        if (d.size == 0) {
+            return ""
+        }
+        if (d.r == su.RUNE_ERROR) {
+            s.state.pos = s.state.pos + d.size
+            return ""
+        }
+        const start = s.state.pos
+        s.state.pos = s.state.pos + d.size
+        return s.text[start..s.state.pos]
+    }
+
+    fn scan_disjunction(inout self: RegExpParser, inout s: sc.Scanner, a: Allocator, is_in_group: bool) void {
+        var disj_names: Buf(str) = .empty
+        defer a.free(disj_names)
+        while (true) {
+            self.push_scope(a)
+            self.scan_alternative(&s, a, is_in_group)
+            self.pop_scope_into(a, &disj_names)
+            if (s.char() != '|') {
+                break
+            }
+            s.state.pos = s.state.pos + 1
+        }
+        if (is_in_group and @len(self.scope_starts) > 0) {
+            var i: i64 = 0
+            while (i < @len(disj_names)) {
+                self.add_to_current_scope(a, disj_names[i])
+                i = i + 1
+            }
+        }
+    }
+
+    fn scan_pattern_modifiers(inout self: RegExpParser, inout s: sc.Scanner, a: Allocator, init_flags: RegularExpressionFlags) RegularExpressionFlags {
+        var curr_flags = init_flags
+        while (s.state.pos < self.end) {
+            const d = su.decode_rune(s.text[s.state.pos..self.end])
+            if (d.r == su.RUNE_ERROR or !tok.is_identifier_part(d.r)) {
+                break
+            }
+            const flag = char_code_to_regexp_flag(d.r)
+            if (flag == REGEXP_FLAGS_NONE) {
+                s.error_at(a, dmsg.UNKNOWN_REGULAR_EXPRESSION_FLAG, s.state.pos, d.size)
+            } else if ((curr_flags & flag) != 0) {
+                s.error_at(a, dmsg.DUPLICATE_REGULAR_EXPRESSION_FLAG, s.state.pos, d.size)
+            } else if ((flag & REGEXP_FLAGS_MODIFIERS) == 0) {
+                s.error_at(a, dmsg.THIS_REGULAR_EXPRESSION_FLAG_CANNOT_BE_TOGGLED_WITHIN_A_SUBPATTERN, s.state.pos, d.size)
+            } else {
+                curr_flags = curr_flags | flag
+            }
+            s.state.pos = s.state.pos + d.size
+        }
+        return curr_flags
+    }
+
+    fn scan_alternative(inout self: RegExpParser, inout s: sc.Scanner, a: Allocator, is_in_group: bool) void {
+        var is_prev_quantifiable = false
+        while (s.state.pos < self.end) {
+            const start = s.state.pos
+            const ch = s.char()
+            switch (ch) {
+                '^', '$' => {
+                    s.state.pos = s.state.pos + 1
+                    is_prev_quantifiable = false
+                }
+                '\\' => {
+                    s.state.pos = s.state.pos + 1
+                    const next = s.char()
+                    if (next == 'b' or next == 'B') {
+                        s.state.pos = s.state.pos + 1
+                        is_prev_quantifiable = false
+                    } else {
+                        self.scan_atom_escape(&s, a)
+                        is_prev_quantifiable = true
+                    }
+                }
+                '(' => {
+                    s.state.pos = s.state.pos + 1
+                    if (s.char() == '?') {
+                        s.state.pos = s.state.pos + 1
+                        const c2 = s.char()
+                        if (c2 == '=' or c2 == '!') {
+                            s.state.pos = s.state.pos + 1
+                            is_prev_quantifiable = !self.any_unicode_mode_or_non_annex_b
+                        } else if (c2 == '<') {
+                            const gn_start = s.state.pos
+                            s.state.pos = s.state.pos + 1
+                            const c3 = s.char()
+                            if (c3 == '=' or c3 == '!') {
+                                s.state.pos = s.state.pos + 1
+                                is_prev_quantifiable = false
+                            } else {
+                                self.scan_group_name(&s, a, false)
+                                self.scan_expected_char(&s, a, '>')
+                                if (s.language_version() < core_st.SCRIPT_TARGET_ES2018) {
+                                    s.error_at(a, dmsg.NAMED_CAPTURING_GROUPS_ARE_ONLY_AVAILABLE_WHEN_TARGETING_ES2018_OR_LATER, gn_start, s.state.pos - gn_start)
+                                }
+                                self.number_of_capturing_groups = self.number_of_capturing_groups + 1
+                                is_prev_quantifiable = true
+                            }
+                        } else {
+                            const flags_start = s.state.pos
+                            const set_flags = self.scan_pattern_modifiers(&s, a, REGEXP_FLAGS_NONE)
+                            if (s.char() == '-') {
+                                s.state.pos = s.state.pos + 1
+                                _ = self.scan_pattern_modifiers(&s, a, set_flags)
+                                if (s.state.pos == flags_start + 1) {
+                                    s.error_at(a, dmsg.SUBPATTERN_FLAGS_MUST_BE_PRESENT_WHEN_THERE_IS_A_MINUS_SIGN, flags_start, s.state.pos - flags_start)
+                                }
+                            }
+                            if (s.state.pos != flags_start and s.language_version() < core_st.SCRIPT_TARGET_ES2025) {
+                                s.error_at_arg(a, dmsg.REGULAR_EXPRESSION_PATTERN_MODIFIERS_ARE_ONLY_AVAILABLE_WHEN_TARGETING_0_OR_LATER, flags_start, s.state.pos - flags_start, core_st.SCRIPT_TARGET_ES2025.lower_string())
+                            }
+                            self.scan_expected_char(&s, a, ':')
+                            is_prev_quantifiable = true
+                        }
+                    } else {
+                        self.number_of_capturing_groups = self.number_of_capturing_groups + 1
+                        is_prev_quantifiable = true
+                    }
+                    self.scan_disjunction(&s, a, true)
+                    self.scan_expected_char(&s, a, ')')
+                }
+                '{' => {
+                    s.state.pos = s.state.pos + 1
+                    const digits_start = s.state.pos
+                    self.scan_digits(&s)
+                    const min_str = s.state.token_value
+                    if (!self.any_unicode_mode_or_non_annex_b and @len(min_str) == 0) {
+                        is_prev_quantifiable = true
+                        continue
+                    }
+                    if (s.char() == ',') {
+                        s.state.pos = s.state.pos + 1
+                        self.scan_digits(&s)
+                        const max_str = s.state.token_value
+                        if (@len(min_str) == 0) {
+                            if (@len(max_str) > 0 or s.char() == '}') {
+                                s.error_at(a, dmsg.INCOMPLETE_QUANTIFIER_DIGIT_EXPECTED, digits_start, 0)
+                            } else {
+                                s.error_at_arg(a, dmsg.UNEXPECTED_0_DID_YOU_MEAN_TO_ESCAPE_IT_WITH_BACKSLASH, start, 1, "{")
+                                is_prev_quantifiable = true
+                                continue
+                            }
+                        } else if (@len(max_str) > 0) {
+                            if (compare_decimal_strings(min_str, max_str) > 0 and (self.any_unicode_mode_or_non_annex_b or s.char() == '}')) {
+                                s.error_at(a, dmsg.NUMBERS_OUT_OF_ORDER_IN_QUANTIFIER, digits_start, s.state.pos - digits_start)
+                            }
+                        }
+                    } else if (@len(min_str) == 0) {
+                        if (self.any_unicode_mode_or_non_annex_b) {
+                            s.error_at_arg(a, dmsg.UNEXPECTED_0_DID_YOU_MEAN_TO_ESCAPE_IT_WITH_BACKSLASH, start, 1, "{")
+                        }
+                        is_prev_quantifiable = true
+                        continue
+                    }
+                    if (s.char() != '}') {
+                        if (self.any_unicode_mode_or_non_annex_b) {
+                            s.error_at_arg(a, dmsg.X_0_EXPECTED, s.state.pos, 0, "}")
+                            s.state.pos = s.state.pos - 1
+                        } else {
+                            is_prev_quantifiable = true
+                            continue
+                        }
+                    }
+                    s.state.pos = s.state.pos + 1
+                    if (s.char() == '?') {
+                        s.state.pos = s.state.pos + 1
+                    }
+                    if (!is_prev_quantifiable) {
+                        s.error_at(a, dmsg.THERE_IS_NOTHING_AVAILABLE_FOR_REPETITION, start, s.state.pos - start)
+                    }
+                    is_prev_quantifiable = false
+                }
+                '*', '+', '?' => {
+                    s.state.pos = s.state.pos + 1
+                    if (s.char() == '?') {
+                        s.state.pos = s.state.pos + 1
+                    }
+                    if (!is_prev_quantifiable) {
+                        s.error_at(a, dmsg.THERE_IS_NOTHING_AVAILABLE_FOR_REPETITION, start, s.state.pos - start)
+                    }
+                    is_prev_quantifiable = false
+                }
+                '.' => {
+                    s.state.pos = s.state.pos + 1
+                    is_prev_quantifiable = true
+                }
+                '[' => {
+                    s.state.pos = s.state.pos + 1
+                    if (self.unicode_sets_mode) {
+                        self.scan_class_set_expression(&s, a)
+                    } else {
+                        self.scan_class_ranges(&s, a)
+                        self.pending_low_surrogate = 0
+                    }
+                    self.scan_expected_char(&s, a, ']')
+                    is_prev_quantifiable = true
+                }
+                ')' => {
+                    if (is_in_group) {
+                        return
+                    }
+                    s.error_at_arg(a, dmsg.UNEXPECTED_0_DID_YOU_MEAN_TO_ESCAPE_IT_WITH_BACKSLASH, s.state.pos, 1, ")")
+                    s.state.pos = s.state.pos + 1
+                    is_prev_quantifiable = true
+                }
+                ']', '}' => {
+                    if (self.any_unicode_mode_or_non_annex_b) {
+                        s.error_at_arg(a, dmsg.UNEXPECTED_0_DID_YOU_MEAN_TO_ESCAPE_IT_WITH_BACKSLASH, s.state.pos, 1, rune_to_str(a, ch))
+                    }
+                    s.state.pos = s.state.pos + 1
+                    is_prev_quantifiable = true
+                }
+                '/', '|' => {
+                    return
+                }
+                else => {
+                    _ = self.scan_source_character(&s, a)
+                    is_prev_quantifiable = true
+                }
+            }
+        }
+    }
+
+    fn scan_atom_escape(inout self: RegExpParser, inout s: sc.Scanner, a: Allocator) void {
+        const ch = s.char()
+        if (ch == 'k') {
+            s.state.pos = s.state.pos + 1
+            if (s.char() == '<') {
+                s.state.pos = s.state.pos + 1
+                self.scan_group_name(&s, a, true)
+                self.scan_expected_char(&s, a, '>')
+            } else if (self.any_unicode_mode_or_non_annex_b or self.named_capture_groups) {
+                s.error_at(a, dmsg.X_K_MUST_BE_FOLLOWED_BY_A_CAPTURING_GROUP_NAME_ENCLOSED_IN_ANGLE_BRACKETS, s.state.pos - 2, 2)
+            }
+            return
+        }
+        if (ch == 'q' and self.unicode_sets_mode) {
+            s.state.pos = s.state.pos + 1
+            s.error_at(a, dmsg.X_Q_IS_ONLY_AVAILABLE_INSIDE_CHARACTER_CLASS, s.state.pos - 2, 2)
+            return
+        }
+        if (!self.scan_character_class_escape(&s, a) and !self.scan_decimal_escape(&s, a)) {
+            _ = self.scan_character_escape(&s, a, true)
+        }
+    }
+
+    fn scan_decimal_escape(inout self: RegExpParser, inout s: sc.Scanner, a: Allocator) bool {
+        const ch = s.char()
+        if (ch >= '1' and ch <= '9') {
+            const start = s.state.pos
+            self.scan_digits(&s)
+            const val = parse_decimal_clamped(s.state.token_value)
+            a.push(&self.decimal_escapes, DecimalEscapeValue{ .pos = start, .end = s.state.pos, .value = val })
+            return true
+        }
+        return false
+    }
+
+    fn scan_character_escape(inout self: RegExpParser, inout s: sc.Scanner, a: Allocator, atom_escape: bool) str {
+        const ch = s.char()
+        switch (ch) {
+            -1 => {
+                s.error_at(a, dmsg.UNDETERMINED_CHARACTER_ESCAPE, s.state.pos - 1, 1)
+                return "\\"
+            }
+            'c' => {
+                s.state.pos = s.state.pos + 1
+                const c2 = s.char()
+                if (su.is_ascii_letter(c2)) {
+                    s.state.pos = s.state.pos + 1
+                    return rune_to_str(a, c2 & 0x1F)
+                }
+                if (self.any_unicode_mode_or_non_annex_b) {
+                    s.error_at(a, dmsg.X_C_MUST_BE_FOLLOWED_BY_AN_ASCII_LETTER, s.state.pos - 2, 2)
+                } else if (atom_escape) {
+                    s.state.pos = s.state.pos - 1
+                    return "\\"
+                }
+                return rune_to_str(a, c2)
+            }
+            '^', '$', '/', '\\', '.', '*', '+', '?', '(', ')', '[', ']', '{', '}', '|' => {
+                s.state.pos = s.state.pos + 1
+                return rune_to_str(a, ch)
+            }
+            else => {
+                s.state.pos = s.state.pos - 1
+                var flags = sc.ESCAPE_FLAGS_REGULAR_EXPRESSION
+                if (self.annex_b) {
+                    flags = flags | sc.ESCAPE_FLAGS_ANNEX_B
+                }
+                if (self.any_unicode_mode) {
+                    flags = flags | sc.ESCAPE_FLAGS_ANY_UNICODE_MODE
+                }
+                if (atom_escape) {
+                    flags = flags | sc.ESCAPE_FLAGS_ATOM_ESCAPE
+                }
+                const esc = s.scan_escape_sequence(a, flags)
+                const res = a.leak(esc)
+                a.free(esc)
+                return res
+            }
+        }
+    }
+
+    fn scan_group_name(inout self: RegExpParser, inout s: sc.Scanner, a: Allocator, is_reference: bool) void {
+        s.state.token_start = s.state.pos
+        if (!s.scan_identifier(a, 0, sc.IDENTIFIER_VARIANT_REGEXP_GROUP_NAME)) {
+            s.error_at(a, dmsg.EXPECTED_A_CAPTURING_GROUP_NAME, s.state.pos, 0)
+        } else if (is_reference) {
+            a.push(&self.group_name_references, GroupNameReference{
+                .pos = s.state.token_start,
+                .end = s.state.pos,
+                .name = s.state.token_value,
+            })
+        } else if (self.named_capturing_groups_contains(s.state.token_value)) {
+            s.error_at(a, dmsg.NAMED_CAPTURING_GROUPS_WITH_THE_SAME_NAME_MUST_BE_MUTUALLY_EXCLUSIVE_TO_EACH_OTHER, s.state.token_start, s.state.pos - s.state.token_start)
+        } else {
+            if (buf_has_str(self.group_specifiers[0..], s.state.token_value) and
+                s.language_version() >= core_st.SCRIPT_TARGET_ES2018 and
+                s.language_version() < core_st.SCRIPT_TARGET_ES2025) {
+                s.error_at_arg(a, dmsg.DUPLICATE_NAMED_CAPTURING_GROUPS_ARE_ONLY_AVAILABLE_WHEN_TARGETING_0_OR_LATER, s.state.token_start, s.state.pos - s.state.token_start, core_st.SCRIPT_TARGET_ES2025.lower_string())
+            }
+            self.add_to_current_scope(a, s.state.token_value)
+            buf_add_unique(a, &self.group_specifiers, s.state.token_value)
+        }
+    }
+
+    fn scan_class_ranges(inout self: RegExpParser, inout s: sc.Scanner, a: Allocator) void {
+        self.pending_low_surrogate = 0
+        if (s.char() == '^') {
+            s.state.pos = s.state.pos + 1
+        }
+        while (s.state.pos < self.end) {
+            var ch = s.char()
+            if (self.is_class_content_exit(s, ch)) {
+                return
+            }
+            const min_start = s.state.pos
+            const min_char = self.scan_class_atom(&s, a)
+            if (s.char() == '-') {
+                s.state.pos = s.state.pos + 1
+                ch = s.char()
+                if (self.is_class_content_exit(s, ch)) {
+                    return
+                }
+                if (@len(min_char) == 0 and self.any_unicode_mode_or_non_annex_b) {
+                    s.error_at(a, dmsg.A_CHARACTER_CLASS_RANGE_MUST_NOT_BE_BOUNDED_BY_ANOTHER_CHARACTER_CLASS, min_start, s.state.pos - 1 - min_start)
+                }
+                const max_start = s.state.pos
+                const max_char = self.scan_class_atom(&s, a)
+                if (@len(max_char) == 0 and self.any_unicode_mode_or_non_annex_b) {
+                    s.error_at(a, dmsg.A_CHARACTER_CLASS_RANGE_MUST_NOT_BE_BOUNDED_BY_ANOTHER_CHARACTER_CLASS, max_start, s.state.pos - max_start)
+                    continue
+                }
+                if (@len(min_char) == 0) {
+                    continue
+                }
+                const d_min = su.decode_js_string_rune(min_char)
+                const d_max = su.decode_js_string_rune(max_char)
+                if (@len(min_char) == d_min.size and @len(max_char) == d_max.size and d_min.r > d_max.r) {
+                    s.error_at(a, dmsg.RANGE_OUT_OF_ORDER_IN_CHARACTER_CLASS, min_start, s.state.pos - min_start)
+                }
+            }
+        }
+    }
+
+    fn scan_class_set_expression(inout self: RegExpParser, inout s: sc.Scanner, a: Allocator) void {
+        var is_complement = false
+        if (s.char() == '^') {
+            s.state.pos = s.state.pos + 1
+            is_complement = true
+        }
+        var expr_may_contain_strings = false
+        var ch = s.char()
+        if (self.is_class_content_exit(s, ch)) {
+            return
+        }
+        var start = s.state.pos
+        var operand = ""
+        var two = ""
+        if (s.state.pos + 1 < self.end) {
+            two = s.text[s.state.pos..s.state.pos + 2]
+        }
+        if (two == "--" or two == "&&") {
+            s.error_at(a, dmsg.EXPECTED_A_CLASS_SET_OPERAND, s.state.pos, 0)
+            self.may_contain_strings = false
+        } else {
+            operand = self.scan_class_set_operand(&s, a)
+        }
+        const next_ch = s.char()
+        if (next_ch == '-' and s.state.pos + 1 < self.end and s.char_at(1) == '-') {
+            if (is_complement and self.may_contain_strings) {
+                s.error_at(a, dmsg.ANYTHING_THAT_WOULD_POSSIBLY_MATCH_MORE_THAN_A_SINGLE_CHARACTER_IS_INVALID_INSIDE_A_NEGATED_CHARACTER_CLASS, start, s.state.pos - start)
+            }
+            expr_may_contain_strings = self.may_contain_strings
+            self.scan_class_set_sub_expression(&s, a, CLASS_SET_SUBTRACTION)
+            self.may_contain_strings = !is_complement and expr_may_contain_strings
+            return
+        }
+        if (next_ch == '&' and s.state.pos + 1 < self.end and s.char_at(1) == '&') {
+            self.scan_class_set_sub_expression(&s, a, CLASS_SET_INTERSECTION)
+            if (is_complement and self.may_contain_strings) {
+                s.error_at(a, dmsg.ANYTHING_THAT_WOULD_POSSIBLY_MATCH_MORE_THAN_A_SINGLE_CHARACTER_IS_INVALID_INSIDE_A_NEGATED_CHARACTER_CLASS, start, s.state.pos - start)
+            }
+            expr_may_contain_strings = self.may_contain_strings
+            self.may_contain_strings = !is_complement and expr_may_contain_strings
+            return
+        }
+        if (is_complement and self.may_contain_strings) {
+            s.error_at(a, dmsg.ANYTHING_THAT_WOULD_POSSIBLY_MATCH_MORE_THAN_A_SINGLE_CHARACTER_IS_INVALID_INSIDE_A_NEGATED_CHARACTER_CLASS, start, s.state.pos - start)
+        }
+        expr_may_contain_strings = self.may_contain_strings
+
+        while (s.state.pos < self.end) {
+            ch = s.char()
+            if (ch == '-') {
+                s.state.pos = s.state.pos + 1
+                ch = s.char()
+                if (self.is_class_content_exit(s, ch)) {
+                    self.may_contain_strings = !is_complement and expr_may_contain_strings
+                    return
+                }
+                if (ch == '-') {
+                    s.state.pos = s.state.pos + 1
+                    s.error_at(a, dmsg.OPERATORS_MUST_NOT_BE_MIXED_WITHIN_A_CHARACTER_CLASS_WRAP_IT_IN_A_NESTED_CLASS_INSTEAD, s.state.pos - 2, 2)
+                    start = s.state.pos - 2
+                    operand = s.text[start..s.state.pos]
+                    continue
+                } else {
+                    if (@len(operand) == 0) {
+                        s.error_at(a, dmsg.A_CHARACTER_CLASS_RANGE_MUST_NOT_BE_BOUNDED_BY_ANOTHER_CHARACTER_CLASS, start, s.state.pos - 1 - start)
+                    }
+                    const second_start = s.state.pos
+                    const second_operand = self.scan_class_set_operand(&s, a)
+                    if (is_complement and self.may_contain_strings) {
+                        s.error_at(a, dmsg.ANYTHING_THAT_WOULD_POSSIBLY_MATCH_MORE_THAN_A_SINGLE_CHARACTER_IS_INVALID_INSIDE_A_NEGATED_CHARACTER_CLASS, second_start, s.state.pos - second_start)
+                    }
+                    expr_may_contain_strings = expr_may_contain_strings or self.may_contain_strings
+                    if (@len(second_operand) == 0) {
+                        s.error_at(a, dmsg.A_CHARACTER_CLASS_RANGE_MUST_NOT_BE_BOUNDED_BY_ANOTHER_CHARACTER_CLASS, second_start, s.state.pos - second_start)
+                    } else if (@len(operand) > 0) {
+                        const d_min = su.decode_js_string_rune(operand)
+                        const d_max = su.decode_js_string_rune(second_operand)
+                        if (@len(operand) == d_min.size and @len(second_operand) == d_max.size and d_min.r > d_max.r) {
+                            s.error_at(a, dmsg.RANGE_OUT_OF_ORDER_IN_CHARACTER_CLASS, start, s.state.pos - start)
+                        }
+                    }
+                }
+            } else if (ch == '&' and s.state.pos + 1 < self.end and s.char_at(1) == '&') {
+                start = s.state.pos
+                s.state.pos = s.state.pos + 2
+                s.error_at(a, dmsg.OPERATORS_MUST_NOT_BE_MIXED_WITHIN_A_CHARACTER_CLASS_WRAP_IT_IN_A_NESTED_CLASS_INSTEAD, s.state.pos - 2, 2)
+                if (s.char() == '&') {
+                    s.error_at_arg(a, dmsg.UNEXPECTED_0_DID_YOU_MEAN_TO_ESCAPE_IT_WITH_BACKSLASH, s.state.pos, 1, "&")
+                    s.state.pos = s.state.pos + 1
+                }
+                operand = s.text[start..s.state.pos]
+                continue
+            }
+            if (self.is_class_content_exit(s, s.char())) {
+                break
+            }
+            start = s.state.pos
+            two = ""
+            if (s.state.pos + 1 < self.end) {
+                two = s.text[s.state.pos..s.state.pos + 2]
+            }
+            if (two == "--" or two == "&&") {
+                s.error_at(a, dmsg.OPERATORS_MUST_NOT_BE_MIXED_WITHIN_A_CHARACTER_CLASS_WRAP_IT_IN_A_NESTED_CLASS_INSTEAD, s.state.pos, 2)
+                s.state.pos = s.state.pos + 2
+                operand = s.text[start..s.state.pos]
+            } else {
+                operand = self.scan_class_set_operand(&s, a)
+                if (is_complement and self.may_contain_strings) {
+                    s.error_at(a, dmsg.ANYTHING_THAT_WOULD_POSSIBLY_MATCH_MORE_THAN_A_SINGLE_CHARACTER_IS_INVALID_INSIDE_A_NEGATED_CHARACTER_CLASS, start, s.state.pos - start)
+                }
+                expr_may_contain_strings = expr_may_contain_strings or self.may_contain_strings
+            }
+        }
+        self.may_contain_strings = !is_complement and expr_may_contain_strings
+    }
+
+    fn scan_class_set_sub_expression(inout self: RegExpParser, inout s: sc.Scanner, a: Allocator, expr_type: ClassSetExpressionType) void {
+        var expr_may_contain_strings = self.may_contain_strings
+        while (s.state.pos < self.end) {
+            var ch = s.char()
+            if (self.is_class_content_exit(s, ch)) {
+                break
+            }
+            if (ch == '-') {
+                s.state.pos = s.state.pos + 1
+                if (s.char() == '-') {
+                    s.state.pos = s.state.pos + 1
+                    if (expr_type != CLASS_SET_SUBTRACTION) {
+                        s.error_at(a, dmsg.OPERATORS_MUST_NOT_BE_MIXED_WITHIN_A_CHARACTER_CLASS_WRAP_IT_IN_A_NESTED_CLASS_INSTEAD, s.state.pos - 2, 2)
+                    }
+                } else {
+                    s.error_at(a, dmsg.OPERATORS_MUST_NOT_BE_MIXED_WITHIN_A_CHARACTER_CLASS_WRAP_IT_IN_A_NESTED_CLASS_INSTEAD, s.state.pos - 1, 1)
+                }
+            } else if (ch == '&') {
+                s.state.pos = s.state.pos + 1
+                if (s.char() == '&') {
+                    s.state.pos = s.state.pos + 1
+                    if (expr_type != CLASS_SET_INTERSECTION) {
+                        s.error_at(a, dmsg.OPERATORS_MUST_NOT_BE_MIXED_WITHIN_A_CHARACTER_CLASS_WRAP_IT_IN_A_NESTED_CLASS_INSTEAD, s.state.pos - 2, 2)
+                    }
+                    if (s.char() == '&') {
+                        s.error_at_arg(a, dmsg.UNEXPECTED_0_DID_YOU_MEAN_TO_ESCAPE_IT_WITH_BACKSLASH, s.state.pos, 1, "&")
+                        s.state.pos = s.state.pos + 1
+                    }
+                } else {
+                    s.error_at_arg(a, dmsg.UNEXPECTED_0_DID_YOU_MEAN_TO_ESCAPE_IT_WITH_BACKSLASH, s.state.pos - 1, 1, "&")
+                }
+            } else {
+                if (expr_type == CLASS_SET_SUBTRACTION) {
+                    s.error_at_arg(a, dmsg.X_0_EXPECTED, s.state.pos, 0, "--")
+                } else if (expr_type == CLASS_SET_INTERSECTION) {
+                    s.error_at_arg(a, dmsg.X_0_EXPECTED, s.state.pos, 0, "&&")
+                }
+            }
+            ch = s.char()
+            if (self.is_class_content_exit(s, ch)) {
+                s.error_at(a, dmsg.EXPECTED_A_CLASS_SET_OPERAND, s.state.pos, 0)
+                break
+            }
+            _ = self.scan_class_set_operand(&s, a)
+            if (expr_type == CLASS_SET_INTERSECTION) {
+                expr_may_contain_strings = expr_may_contain_strings and self.may_contain_strings
+            }
+        }
+        self.may_contain_strings = expr_may_contain_strings
+    }
+
+    fn scan_class_set_operand(inout self: RegExpParser, inout s: sc.Scanner, a: Allocator) str {
+        self.may_contain_strings = false
+        const ch = s.char()
+        if (ch == '[') {
+            s.state.pos = s.state.pos + 1
+            self.scan_class_set_expression(&s, a)
+            self.scan_expected_char(&s, a, ']')
+            return ""
+        }
+        if (ch == '\\') {
+            s.state.pos = s.state.pos + 1
+            if (self.scan_character_class_escape(&s, a)) {
+                return ""
+            } else if (s.char() == 'q') {
+                s.state.pos = s.state.pos + 1
+                if (s.char() == '{') {
+                    s.state.pos = s.state.pos + 1
+                    self.scan_class_string_disjunction_contents(&s, a)
+                    self.scan_expected_char(&s, a, '}')
+                    return ""
+                } else {
+                    s.error_at(a, dmsg.X_Q_MUST_BE_FOLLOWED_BY_STRING_ALTERNATIVES_ENCLOSED_IN_BRACES, s.state.pos - 2, 2)
+                    return "q"
+                }
+            }
+            s.state.pos = s.state.pos - 1
+        }
+        return self.scan_class_set_character(&s, a)
+    }
+
+    fn scan_class_string_disjunction_contents(inout self: RegExpParser, inout s: sc.Scanner, a: Allocator) void {
+        var char_count: i64 = 0
+        while (s.state.pos < self.end) {
+            const ch = s.char()
+            if (ch == '}') {
+                if (char_count != 1) {
+                    self.may_contain_strings = true
+                }
+                return
+            } else if (ch == '|') {
+                if (char_count != 1) {
+                    self.may_contain_strings = true
+                }
+                s.state.pos = s.state.pos + 1
+                char_count = 0
+            } else {
+                _ = self.scan_class_set_character(&s, a)
+                char_count = char_count + 1
+            }
+        }
+    }
+
+    fn scan_class_set_character(inout self: RegExpParser, inout s: sc.Scanner, a: Allocator) str {
+        const ch = s.char()
+        if (ch == '\\') {
+            s.state.pos = s.state.pos + 1
+            const inner = s.char()
+            switch (inner) {
+                'b' => {
+                    s.state.pos = s.state.pos + 1
+                    return "\x08"
+                }
+                '&', '-', '!', '#', '%', ',', ':', ';', '<', '=', '>', '@', '`', '~' => {
+                    s.state.pos = s.state.pos + 1
+                    return rune_to_str(a, inner)
+                }
+                else => {
+                    return self.scan_character_escape(&s, a, false)
+                }
+            }
+        } else if (s.state.pos + 1 < self.end and ch == s.char_at(1)) {
+            switch (ch) {
+                '&', '!', '#', '%', '*', '+', ',', '.', ':', ';', '<', '=', '>', '?', '@', '`', '~' => {
+                    s.error_at(a, dmsg.A_CHARACTER_CLASS_MUST_NOT_CONTAIN_A_RESERVED_DOUBLE_PUNCTUATOR_DID_YOU_MEAN_TO_ESCAPE_IT_WITH_BACKSLASH, s.state.pos, 2)
+                    s.state.pos = s.state.pos + 2
+                    return s.text[s.state.pos - 2..s.state.pos]
+                }
+                else => {}
+            }
+        }
+        switch (ch) {
+            '/', '(', ')', '[', ']', '{', '}', '-', '|' => {
+                s.error_at_arg(a, dmsg.UNEXPECTED_0_DID_YOU_MEAN_TO_ESCAPE_IT_WITH_BACKSLASH, s.state.pos, 1, rune_to_str(a, ch))
+                s.state.pos = s.state.pos + 1
+                return rune_to_str(a, ch)
+            }
+            else => {}
+        }
+        return self.scan_source_character(&s, a)
+    }
+
+    fn scan_class_atom(inout self: RegExpParser, inout s: sc.Scanner, a: Allocator) str {
+        if (s.char() == '\\') {
+            s.state.pos = s.state.pos + 1
+            const ch = s.char()
+            if (ch == 'b') {
+                s.state.pos = s.state.pos + 1
+                return "\x08"
+            }
+            if (ch == '-') {
+                s.state.pos = s.state.pos + 1
+                return "-"
+            }
+            if (self.scan_character_class_escape(&s, a)) {
+                return ""
+            }
+            return self.scan_character_escape(&s, a, false)
+        }
+        return self.scan_source_character(&s, a)
+    }
+
+    fn scan_character_class_escape(inout self: RegExpParser, inout s: sc.Scanner, a: Allocator) bool {
+        var is_complement = false
+        const start = s.state.pos - 1
+        const ch = s.char()
+        switch (ch) {
+            'd', 'D', 's', 'S', 'w', 'W' => {
+                s.state.pos = s.state.pos + 1
+                return true
+            }
+            'P', 'p' => {
+                if (ch == 'P') {
+                    is_complement = true
+                }
+                s.state.pos = s.state.pos + 1
+                if (s.char() == '{') {
+                    s.state.pos = s.state.pos + 1
+                    const prop_start = s.state.pos
+                    const prop_name_or_val = self.scan_word_characters(&s)
+                    if (s.char() == '=') {
+                        const prop_name = up.lookup_non_binary_property(prop_name_or_val)
+                        if (s.state.pos == prop_start) {
+                            s.error_at(a, dmsg.EXPECTED_A_UNICODE_PROPERTY_NAME, s.state.pos, 0)
+                        } else if (@len(prop_name) == 0) {
+                            s.error_at(a, dmsg.UNKNOWN_UNICODE_PROPERTY_NAME, prop_start, s.state.pos - prop_start)
+                            const suggestion = spelling.get_spelling_suggestion_for_strings(a, prop_name_or_val, up.NON_BINARY_UNICODE_PROPERTY_NAMES[0..])
+                            if (@len(suggestion) > 0) {
+                                s.error_at_arg(a, dmsg.DID_YOU_MEAN_0, prop_start, s.state.pos - prop_start, suggestion)
+                            }
+                        }
+                        s.state.pos = s.state.pos + 1
+                        const val_start = s.state.pos
+                        const prop_val = self.scan_word_characters(&s)
+                        if (s.state.pos == val_start) {
+                            s.error_at(a, dmsg.EXPECTED_A_UNICODE_PROPERTY_VALUE, s.state.pos, 0)
+                        } else if (@len(prop_name) > 0) {
+                            if (!up.has_non_binary_property_value(prop_name, prop_val)) {
+                                s.error_at(a, dmsg.UNKNOWN_UNICODE_PROPERTY_VALUE, val_start, s.state.pos - val_start)
+                                var suggestion = ""
+                                if (prop_name == "General_Category") {
+                                    suggestion = spelling.get_spelling_suggestion_for_strings(a, prop_val, up.GENERAL_CATEGORY_VALUES[0..])
+                                } else if (prop_name == "Script" or prop_name == "Script_Extensions") {
+                                    suggestion = spelling.get_spelling_suggestion_for_strings(a, prop_val, up.SCRIPT_VALUES[0..])
+                                }
+                                if (@len(suggestion) > 0) {
+                                    s.error_at_arg(a, dmsg.DID_YOU_MEAN_0, val_start, s.state.pos - val_start, suggestion)
+                                }
+                            }
+                        }
+                    } else {
+                        if (s.state.pos == prop_start) {
+                            s.error_at(a, dmsg.EXPECTED_A_UNICODE_PROPERTY_NAME_OR_VALUE, s.state.pos, 0)
+                        } else if (up.has_binary_unicode_property_of_strings(prop_name_or_val)) {
+                            if (!self.unicode_sets_mode) {
+                                s.error_at(a, dmsg.ANY_UNICODE_PROPERTY_THAT_WOULD_POSSIBLY_MATCH_MORE_THAN_A_SINGLE_CHARACTER_IS_ONLY_AVAILABLE_WHEN_THE_UNICODE_SETS_V_FLAG_IS_SET, prop_start, s.state.pos - prop_start)
+                            } else if (is_complement) {
+                                s.error_at(a, dmsg.ANYTHING_THAT_WOULD_POSSIBLY_MATCH_MORE_THAN_A_SINGLE_CHARACTER_IS_INVALID_INSIDE_A_NEGATED_CHARACTER_CLASS, prop_start, s.state.pos - prop_start)
+                            } else {
+                                self.may_contain_strings = true
+                            }
+                        } else if (!up.has_general_category_value(prop_name_or_val) and !up.has_binary_unicode_property(prop_name_or_val)) {
+                            s.error_at(a, dmsg.UNKNOWN_UNICODE_PROPERTY_NAME_OR_VALUE, prop_start, s.state.pos - prop_start)
+                            const suggestion = spelling.get_spelling_suggestion_for_strings(a, prop_name_or_val, up.ALL_LONE_UNICODE_PROPERTY_NAMES[0..])
+                            if (@len(suggestion) > 0) {
+                                s.error_at_arg(a, dmsg.DID_YOU_MEAN_0, prop_start, s.state.pos - prop_start, suggestion)
+                            }
+                        }
+                    }
+                    self.scan_expected_char(&s, a, '}')
+                    if (!self.any_unicode_mode) {
+                        s.error_at(a, dmsg.UNICODE_PROPERTY_VALUE_EXPRESSIONS_ARE_ONLY_AVAILABLE_WHEN_THE_UNICODE_U_FLAG_OR_THE_UNICODE_SETS_V_FLAG_IS_SET, start, s.state.pos - start)
+                    }
+                } else if (self.any_unicode_mode_or_non_annex_b) {
+                    s.error_at_arg(a, dmsg.X_0_MUST_BE_FOLLOWED_BY_A_UNICODE_PROPERTY_VALUE_EXPRESSION_ENCLOSED_IN_BRACES, s.state.pos - 2, 2, rune_to_str(a, ch))
+                } else {
+                    s.state.pos = s.state.pos - 1
+                    return false
+                }
+                return true
+            }
+            else => {
+                return false
+            }
+        }
+    }
+
+    fn run(inout self: RegExpParser, inout s: sc.Scanner, a: Allocator) void {
+        self.any_unicode_mode_or_non_annex_b = self.any_unicode_mode or !self.annex_b
+        self.scan_disjunction(&s, a, false)
+
+        var i: i64 = 0
+        while (i < @len(self.group_name_references)) {
+            const ref_ = self.group_name_references[i]
+            if (!buf_has_str(self.group_specifiers[0..], ref_.name)) {
+                s.error_at_arg(a, dmsg.THERE_IS_NO_CAPTURING_GROUP_NAMED_0_IN_THIS_REGULAR_EXPRESSION, ref_.pos, ref_.end - ref_.pos, ref_.name)
+                if (@len(self.group_specifiers) > 0) {
+                    const suggestion = spelling.get_spelling_suggestion_for_strings(a, ref_.name, self.group_specifiers[0..])
+                    if (@len(suggestion) > 0) {
+                        s.error_at_arg(a, dmsg.DID_YOU_MEAN_0, ref_.pos, ref_.end - ref_.pos, suggestion)
+                    }
+                }
+            }
+            i = i + 1
+        }
+
+        i = 0
+        while (i < @len(self.decimal_escapes)) {
+            const esc = self.decimal_escapes[i]
+            if (esc.value > self.number_of_capturing_groups) {
+                if (self.number_of_capturing_groups > 0) {
+                    const n_buf = a.int_str(self.number_of_capturing_groups)
+                    const n_str = a.leak(n_buf)
+                    a.free(n_buf)
+                    s.error_at_arg(a, dmsg.THIS_BACKREFERENCE_REFERS_TO_A_GROUP_THAT_DOES_NOT_EXIST_THERE_ARE_ONLY_0_CAPTURING_GROUPS_IN_THIS_REGULAR_EXPRESSION, esc.pos, esc.end - esc.pos, n_str)
+                } else {
+                    s.error_at(a, dmsg.THIS_BACKREFERENCE_REFERS_TO_A_GROUP_THAT_DOES_NOT_EXIST_THERE_ARE_NO_CAPTURING_GROUPS_IN_THIS_REGULAR_EXPRESSION, esc.pos, esc.end - esc.pos)
+                }
+            }
+            i = i + 1
+        }
+    }
+}
+
+fn validate_regexp(inout s: sc.Scanner, a: Allocator, end_of_body: i64, flags: RegularExpressionFlags, named_capture_groups: bool) void {
+    var parser = RegExpParser{
+        .end = end_of_body,
+        .regexp_flags = flags,
+        .any_unicode_mode = (flags & REGEXP_FLAGS_ANY_UNICODE_MODE) != 0,
+        .unicode_sets_mode = (flags & REGEXP_FLAGS_UNICODE_SETS) != 0,
+        .annex_b = true,
+        .any_unicode_mode_or_non_annex_b = false,
+        .named_capture_groups = named_capture_groups,
+        .may_contain_strings = false,
+        .number_of_capturing_groups = 0,
+        .group_specifiers = .empty,
+        .group_name_references = .empty,
+        .decimal_escapes = .empty,
+        .scope_names = .empty,
+        .scope_starts = .empty,
+        .pending_low_surrogate = 0,
+    }
+    defer parser.free(a)
+    parser.run(&s, a)
+}

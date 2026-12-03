@@ -1,0 +1,167 @@
+// Port of GetSpellingSuggestionForStrings and levenshteinWithMax from
+// tsc/internal/core/core.go.
+uses alloc
+
+const su = @import("../stringutil/util.egg")
+
+fn ascii_lower(r: i32) i32 {
+    if (r >= 'A' and r <= 'Z') {
+        return r + 32
+    }
+    return r
+}
+
+fn equal_fold_ascii(a: []u8, b: []u8) bool {
+    if (@len(a) != @len(b)) {
+        return false
+    }
+    var i: i64 = 0
+    while (i < @len(a)) {
+        if (ascii_lower(@as(i32, a[i])) != ascii_lower(@as(i32, b[i]))) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn to_runes(a: Allocator, s: []u8) Buf(i32) {
+    var out: Buf(i32) = .empty
+    var i: i64 = 0
+    while (i < @len(s)) {
+        const d = su.decode_rune(s[i..])
+        a.push(&out, d.r)
+        i = i + d.size
+    }
+    return out
+}
+
+fn f64_floor_i64(x: f64) i64 {
+    const t = @as(i64, x)
+    if (@as(f64, t) > x) {
+        return t - 1
+    }
+    return t
+}
+
+fn f64_ceil_i64(x: f64) i64 {
+    const t = @as(i64, x)
+    if (@as(f64, t) < x) {
+        return t + 1
+    }
+    return t
+}
+
+fn f64_min(a: f64, b: f64) f64 {
+    return if (a < b) a else b
+}
+
+fn levenshtein_with_max(a: Allocator, s1: []i32, s2: []i32, max_value: f64) f64 {
+    const n2 = @len(s2)
+    var prev = a.alloc(n2 + 1, 0.0)
+    defer a.free(prev)
+    var curr = a.alloc(n2 + 1, 0.0)
+    defer a.free(curr)
+
+    const big = max_value + 0.01
+    var k: i64 = 0
+    while (k <= n2) {
+        prev[k] = @as(f64, k)
+        k = k + 1
+    }
+
+    var i: i64 = 1
+    while (i <= @len(s1)) {
+        const c1 = s1[i - 1]
+        var min_j = f64_ceil_i64(@as(f64, i) - max_value)
+        if (min_j < 1) {
+            min_j = 1
+        }
+        var max_j = f64_floor_i64(max_value + @as(f64, i))
+        if (max_j > n2) {
+            max_j = n2
+        }
+        var col_min = @as(f64, i)
+        curr[0] = col_min
+        var j: i64 = 1
+        while (j < min_j) {
+            curr[j] = big
+            j = j + 1
+        }
+        j = min_j
+        while (j <= max_j) {
+            const c2 = s2[j - 1]
+            var dist: f64 = 0.0
+            if (c1 == c2) {
+                dist = prev[j - 1]
+            } else {
+                const sub = if (ascii_lower(c1) == ascii_lower(c2)) prev[j - 1] + 0.1 else prev[j - 1] + 2.0
+                dist = f64_min(prev[j] + 1.0, f64_min(curr[j - 1] + 1.0, sub))
+            }
+            curr[j] = dist
+            col_min = f64_min(col_min, dist)
+            j = j + 1
+        }
+        j = max_j + 1
+        while (j <= n2) {
+            curr[j] = big
+            j = j + 1
+        }
+        if (col_min > max_value) {
+            return -1.0
+        }
+        // Copy curr into prev
+        k = 0
+        while (k <= n2) {
+            prev[k] = curr[k]
+            k = k + 1
+        }
+        i = i + 1
+    }
+
+    const res = prev[n2]
+    if (res > max_value) {
+        return -1.0
+    }
+    return res
+}
+
+fn get_spelling_suggestion_for_strings(a: Allocator, name: str, candidates: []str) str {
+    const rune_name = to_runes(a, name)
+    defer a.free(rune_name)
+    const rn_len = @len(rune_name)
+    var max_len_diff = @as(i64, @as(f64, rn_len) * 0.34)
+    if (max_len_diff < 2) {
+        max_len_diff = 2
+    }
+    var best_distance = @as(f64, f64_floor_i64(@as(f64, rn_len) * 0.4)) + 0.9
+    var best_candidate = ""
+    var has_best = false
+
+    var i: i64 = 0
+    while (i < @len(candidates)) {
+        const cand = candidates[i]
+        const clen = @len(cand)
+        const max_l = if (clen > rn_len) clen else rn_len
+        const min_l = if (clen < rn_len) clen else rn_len
+        if (clen != 0 and max_l - min_l <= max_len_diff and cand != name) {
+            if (clen >= 3 or equal_fold_ascii(cand, name)) {
+                const cand_runes = to_runes(a, cand)
+                const dist = levenshtein_with_max(a, rune_name[0..], cand_runes[0..], best_distance)
+                a.free(cand_runes)
+                if (dist >= 0.0) {
+                    if (dist < best_distance) {
+                        best_distance = dist
+                        best_candidate = cand
+                        has_best = true
+                    } else if (!has_best or cand < best_candidate) {
+                        best_candidate = cand
+                        has_best = true
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+    return best_candidate
+}

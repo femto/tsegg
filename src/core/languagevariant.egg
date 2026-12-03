@@ -1,0 +1,5 @@
+// Port of tsc/internal/core/languagevariant.go.
+const LanguageVariant = distinct i32
+
+const LANGUAGE_VARIANT_STANDARD: LanguageVariant = 0
+const LANGUAGE_VARIANT_JSX: LanguageVariant = 1

@@ -1,0 +1,2204 @@
+// Port of tsc/internal/scanner/scanner.go (lines 1-2505): the TypeScript
+// lexical scanner, matching Go's token kinds, token flags, token values,
+// comment directives, and diagnostics.
+uses alloc
+
+const ast = @import("../ast/kind_generated.egg")
+const tf = @import("../ast/tokenflags.egg")
+const comment = @import("../ast/comment.egg")
+const core_lv = @import("../core/languagevariant.egg")
+const core_st = @import("../core/scripttarget.egg")
+const core_text = @import("../core/text.egg")
+const diag = @import("../diagnostics/diagnostics.egg")
+const dmsg = @import("../diagnostics/diagnostics_generated.egg")
+const jsnum = @import("../jsnum/jsnum.egg")
+const jsstr = @import("../jsnum/string.egg")
+const pbi = @import("../jsnum/pseudobigint.egg")
+const su = @import("../stringutil/util.egg")
+const tok = @import("tokens.egg")
+
+const IdentifierVariant = distinct i32
+const IDENTIFIER_VARIANT_STANDARD: IdentifierVariant = 0
+const IDENTIFIER_VARIANT_JSX: IdentifierVariant = 1
+const IDENTIFIER_VARIANT_REGEXP_GROUP_NAME: IdentifierVariant = 2
+
+const EscapeSequenceScanningFlags = distinct i32
+const ESCAPE_FLAGS_NONE: EscapeSequenceScanningFlags = 0
+const ESCAPE_FLAGS_STRING: EscapeSequenceScanningFlags = 1 << 0
+const ESCAPE_FLAGS_REPORT_ERRORS: EscapeSequenceScanningFlags = 1 << 1
+const ESCAPE_FLAGS_REGULAR_EXPRESSION: EscapeSequenceScanningFlags = 1 << 2
+const ESCAPE_FLAGS_ANNEX_B: EscapeSequenceScanningFlags = 1 << 3
+const ESCAPE_FLAGS_ANY_UNICODE_MODE: EscapeSequenceScanningFlags = 1 << 4
+const ESCAPE_FLAGS_ATOM_ESCAPE: EscapeSequenceScanningFlags = 1 << 5
+const ESCAPE_FLAGS_REPORT_INVALID_ESCAPE_ERRORS: EscapeSequenceScanningFlags = ESCAPE_FLAGS_REGULAR_EXPRESSION | ESCAPE_FLAGS_REPORT_ERRORS
+const ESCAPE_FLAGS_ALLOW_EXTENDED_UNICODE_ESCAPE: EscapeSequenceScanningFlags = ESCAPE_FLAGS_STRING | ESCAPE_FLAGS_ANY_UNICODE_MODE
+
+const ScanError = struct {
+    message: diag.Message
+    pos: i64
+    length: i64
+    arg: str
+    has_arg: bool
+}
+
+const ScannerState = struct {
+    pos: i64
+    full_start_pos: i64
+    token_start: i64
+    token: ast.Kind
+    token_value: str
+    token_flags: tf.TokenFlags
+    comment_directives_len: i64
+    skip_jsdoc_leading_asterisks: i64
+}
+
+fn empty_state() ScannerState {
+    return ScannerState{
+        .pos = 0,
+        .full_start_pos = 0,
+        .token_start = 0,
+        .token = ast.KIND_UNKNOWN,
+        .token_value = "",
+        .token_flags = tf.TOKEN_FLAGS_NONE,
+        .comment_directives_len = 0,
+        .skip_jsdoc_leading_asterisks = 0,
+    }
+}
+
+const EscapeResult = struct {
+    r: i32
+    ok: bool
+}
+
+const DigitsResult = struct {
+    digits: str
+    is_octal: bool
+}
+
+const HEX_LOWER = "0123456789abcdef"
+
+fn index_byte(s: []u8, ch: u8) i64 {
+    var i: i64 = 0
+    while (i < @len(s)) {
+        if (s[i] == ch) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn has_prefix(s: []u8, prefix: []u8) bool {
+    return @len(s) >= @len(prefix) and s[0..@len(prefix)] == prefix
+}
+
+fn has_jsdoc_tag_one(text: []u8, tag: []u8) bool {
+    if (!has_prefix(text, tag)) {
+        return false
+    }
+    if (@len(text) == @len(tag)) {
+        return true
+    }
+    const ch = text[@len(tag)]
+    return ch == ' ' or ch == '\t' or ch == '\n' or ch == '\r' or ch == '}' or ch == '*'
+}
+
+fn parse_uint_base(s: []u8, base: i64) i64 {
+    var val: i64 = 0
+    var i: i64 = 0
+    while (i < @len(s)) {
+        const b = s[i]
+        var d: i64 = 0
+        if (b >= '0' and b <= '9') {
+            d = @as(i64, b - '0')
+        } else if (b >= 'a' and b <= 'f') {
+            d = @as(i64, b - 'a') + 10
+        } else if (b >= 'A' and b <= 'F') {
+            d = @as(i64, b - 'A') + 10
+        }
+        if (val > 0x10FFFF and base == 16) {
+            // Clamp to prevent overflow on huge extended unicode escapes
+            return 0x110000
+        }
+        val = val * base + d
+        i = i + 1
+    }
+    return val
+}
+
+fn format_hex_escape(a: Allocator, code: i64) str {
+    var b: Buf(u8) = .empty
+    defer a.free(b)
+    a.append_str(&b, "\\x")
+    a.push(&b, HEX_LOWER[(code >> 4) & 0xF])
+    a.push(&b, HEX_LOWER[code & 0xF])
+    return a.leak(b)
+}
+
+fn format_octal_literal(a: Allocator, val: i64, with_minus: bool) str {
+    var b: Buf(u8) = .empty
+    defer a.free(b)
+    if (with_minus) {
+        a.push(&b, '-')
+    }
+    a.append_str(&b, "0o")
+    if (val == 0) {
+        a.push(&b, '0')
+    } else {
+        var digits: Buf(u8) = .empty
+        defer a.free(digits)
+        var v = val
+        while (v > 0) {
+            a.push(&digits, @as(u8, '0' + (v & 7)))
+            v = v >> 3
+        }
+        var k = @len(digits) - 1
+        while (k >= 0) {
+            a.push(&b, digits[k])
+            k = k - 1
+        }
+    }
+    return a.leak(b)
+}
+
+const Scanner = struct {
+    text: str
+    end: i64
+    language_variant: core_lv.LanguageVariant
+    script_target: core_st.ScriptTarget
+    skip_trivia: bool
+    record_errors: bool
+    state: ScannerState
+    comment_directives: Buf(comment.CommentDirective)
+    errors: Buf(ScanError)
+
+    fn free(sink self: Scanner, a: Allocator) void {
+        a.free(self.comment_directives)
+        a.free(self.errors)
+    }
+
+    fn text_str(self: Scanner) str {
+        return self.text
+    }
+
+    fn token(self: Scanner) ast.Kind {
+        return self.state.token
+    }
+
+    fn token_flags(self: Scanner) tf.TokenFlags {
+        return self.state.token_flags
+    }
+
+    fn token_full_start(self: Scanner) i64 {
+        return self.state.full_start_pos
+    }
+
+    fn token_start(self: Scanner) i64 {
+        return self.state.token_start
+    }
+
+    fn token_end(self: Scanner) i64 {
+        return self.state.pos
+    }
+
+    fn token_text(self: Scanner) str {
+        return self.text[self.state.token_start..self.state.pos]
+    }
+
+    fn token_value(self: Scanner) str {
+        return self.state.token_value
+    }
+
+    fn token_range(self: Scanner) core_text.TextRange {
+        return core_text.new_text_range(self.state.token_start, self.state.pos)
+    }
+
+    fn mark(self: Scanner) ScannerState {
+        return self.state
+    }
+
+    fn rewind(inout self: Scanner, a: Allocator, st: ScannerState) void {
+        self.state = st
+        if (@len(self.comment_directives) > st.comment_directives_len) {
+            a.resize(&self.comment_directives, st.comment_directives_len, comment.CommentDirective{
+                .loc = core_text.undefined_text_range(),
+                .kind = comment.COMMENT_DIRECTIVE_KIND_UNKNOWN,
+            })
+        }
+    }
+
+    fn reset_pos(inout self: Scanner, pos: i64) void {
+        if (pos < 0) {
+            @panic("Cannot reset token state to negative position")
+        }
+        self.state.pos = pos
+        self.state.full_start_pos = pos
+        self.state.token_start = pos
+    }
+
+    fn reset_token_state(inout self: Scanner, pos: i64) void {
+        self.reset_pos(pos)
+        self.state.token = ast.KIND_UNKNOWN
+        self.state.token_value = ""
+        self.state.token_flags = tf.TOKEN_FLAGS_NONE
+    }
+
+    fn set_skip_jsdoc_leading_asterisks(inout self: Scanner, skip: bool) void {
+        if (skip) {
+            self.state.skip_jsdoc_leading_asterisks = self.state.skip_jsdoc_leading_asterisks + 1
+        } else {
+            self.state.skip_jsdoc_leading_asterisks = self.state.skip_jsdoc_leading_asterisks - 1
+        }
+    }
+
+    fn set_skip_trivia(inout self: Scanner, skip: bool) void {
+        self.skip_trivia = skip
+    }
+
+    fn set_record_errors(inout self: Scanner, record: bool) void {
+        self.record_errors = record
+    }
+
+    fn set_language_variant(inout self: Scanner, lv: core_lv.LanguageVariant) void {
+        self.language_variant = lv
+    }
+
+    fn set_script_target(inout self: Scanner, st: core_st.ScriptTarget) void {
+        self.script_target = st
+    }
+
+    fn language_version(self: Scanner) core_st.ScriptTarget {
+        if (self.script_target == core_st.SCRIPT_TARGET_NONE) {
+            return core_st.SCRIPT_TARGET_LATEST
+        }
+        return self.script_target
+    }
+
+    fn set_text(inout self: Scanner, a: Allocator, text: str) void {
+        self.text = text
+        self.end = @len(text)
+        self.state = empty_state()
+        a.resize(&self.comment_directives, 0, comment.CommentDirective{
+            .loc = core_text.undefined_text_range(),
+            .kind = comment.COMMENT_DIRECTIVE_KIND_UNKNOWN,
+        })
+        a.resize(&self.errors, 0, ScanError{
+            .message = 0,
+            .pos = 0,
+            .length = 0,
+            .arg = "",
+            .has_arg = false,
+        })
+    }
+
+    fn has_unicode_escape(self: Scanner) bool {
+        return (self.state.token_flags & tf.TOKEN_FLAGS_UNICODE_ESCAPE) != 0
+    }
+
+    fn has_extended_unicode_escape(self: Scanner) bool {
+        return (self.state.token_flags & tf.TOKEN_FLAGS_EXTENDED_UNICODE_ESCAPE) != 0
+    }
+
+    fn has_preceding_line_break(self: Scanner) bool {
+        return (self.state.token_flags & tf.TOKEN_FLAGS_PRECEDING_LINE_BREAK) != 0
+    }
+
+    fn has_preceding_jsdoc_comment(self: Scanner) bool {
+        return (self.state.token_flags & tf.TOKEN_FLAGS_PRECEDING_JSDOC_COMMENT) != 0
+    }
+
+    fn has_preceding_jsdoc_leading_asterisks(self: Scanner) bool {
+        return (self.state.token_flags & tf.TOKEN_FLAGS_PRECEDING_JSDOC_LEADING_ASTERISKS) != 0
+    }
+
+    fn has_preceding_jsdoc_with_deprecated_tag(self: Scanner) bool {
+        return (self.state.token_flags & tf.TOKEN_FLAGS_PRECEDING_JSDOC_WITH_DEPRECATED) != 0
+    }
+
+    fn has_preceding_jsdoc_with_see_or_link(self: Scanner) bool {
+        return (self.state.token_flags & tf.TOKEN_FLAGS_PRECEDING_JSDOC_WITH_SEE_OR_LINK) != 0
+    }
+
+    fn error_(inout self: Scanner, a: Allocator, msg: diag.Message) void {
+        self.error_at(a, msg, self.state.pos, 0)
+    }
+
+    fn error_at(inout self: Scanner, a: Allocator, msg: diag.Message, pos: i64, length: i64) void {
+        if (self.record_errors) {
+            a.push(&self.errors, ScanError{
+                .message = msg,
+                .pos = pos,
+                .length = length,
+                .arg = "",
+                .has_arg = false,
+            })
+        }
+    }
+
+    fn error_at_arg(inout self: Scanner, a: Allocator, msg: diag.Message, pos: i64, length: i64, arg: str) void {
+        if (self.record_errors) {
+            a.push(&self.errors, ScanError{
+                .message = msg,
+                .pos = pos,
+                .length = length,
+                .arg = arg,
+                .has_arg = true,
+            })
+        }
+    }
+
+    fn char(self: Scanner) i32 {
+        if (self.state.pos < self.end) {
+            return @as(i32, self.text[self.state.pos])
+        }
+        return -1
+    }
+
+    fn char_at(self: Scanner, offset: i64) i32 {
+        if (self.state.pos + offset < self.end) {
+            return @as(i32, self.text[self.state.pos + offset])
+        }
+        return -1
+    }
+
+    fn char_and_size(self: Scanner) su.DecodedRune {
+        if (self.state.pos < self.end) {
+            const b = self.text[self.state.pos]
+            if (b < 0x80) {
+                return su.DecodedRune{ .r = @as(i32, b), .size = 1 }
+            }
+            return su.decode_rune(self.text[self.state.pos..self.end])
+        }
+        return su.DecodedRune{ .r = su.RUNE_ERROR, .size = 0 }
+    }
+
+    fn scan_jsdoc_comment_for_tags(inout self: Scanner, comment_text: []u8) void {
+        var idx: i64 = 0
+        while (idx < @len(comment_text)) {
+            const at = index_byte(comment_text[idx..], '@')
+            if (at < 0) {
+                return
+            }
+            idx = idx + at + 1
+            const rest = comment_text[idx..]
+            if ((self.state.token_flags & tf.TOKEN_FLAGS_PRECEDING_JSDOC_WITH_DEPRECATED) == 0 and has_jsdoc_tag_one(rest, "deprecated")) {
+                self.state.token_flags = self.state.token_flags | tf.TOKEN_FLAGS_PRECEDING_JSDOC_WITH_DEPRECATED
+            }
+            if ((self.state.token_flags & tf.TOKEN_FLAGS_PRECEDING_JSDOC_WITH_SEE_OR_LINK) == 0 and
+                (has_jsdoc_tag_one(rest, "see") or has_jsdoc_tag_one(rest, "link") or has_jsdoc_tag_one(rest, "linkcode") or has_jsdoc_tag_one(rest, "linkplain"))) {
+                self.state.token_flags = self.state.token_flags | tf.TOKEN_FLAGS_PRECEDING_JSDOC_WITH_SEE_OR_LINK
+            }
+            const both = tf.TOKEN_FLAGS_PRECEDING_JSDOC_WITH_DEPRECATED | tf.TOKEN_FLAGS_PRECEDING_JSDOC_WITH_SEE_OR_LINK
+            if ((self.state.token_flags & both) == both) {
+                return
+            }
+        }
+    }
+
+    fn process_comment_directive(inout self: Scanner, a: Allocator, start: i64, end_: i64, multiline: bool) void {
+        var pos = start
+        if (multiline) {
+            while (pos < end_ and (self.text[pos] == ' ' or self.text[pos] == '\t')) {
+                pos = pos + 1
+            }
+            while (pos < end_ and (self.text[pos] == '/' or self.text[pos] == '*')) {
+                pos = pos + 1
+            }
+        } else {
+            pos = pos + 2
+            while (pos < end_ and self.text[pos] == '/') {
+                pos = pos + 1
+            }
+        }
+        while (pos < end_ and (self.text[pos] == ' ' or self.text[pos] == '\t')) {
+            pos = pos + 1
+        }
+        if (!(pos < end_ and self.text[pos] == '@')) {
+            return
+        }
+        pos = pos + 1
+        var kind = comment.COMMENT_DIRECTIVE_KIND_UNKNOWN
+        if (has_prefix(self.text[pos..], "ts-expect-error")) {
+            kind = comment.COMMENT_DIRECTIVE_KIND_EXPECT_ERROR
+        } else if (has_prefix(self.text[pos..], "ts-ignore")) {
+            kind = comment.COMMENT_DIRECTIVE_KIND_IGNORE
+        } else {
+            return
+        }
+        a.push(&self.comment_directives, comment.CommentDirective{
+            .loc = core_text.new_text_range(start, end_),
+            .kind = kind,
+        })
+        self.state.comment_directives_len = @len(self.comment_directives)
+    }
+
+    fn scan_conflict_marker(inout self: Scanner, a: Allocator) void {
+        self.error_at(a, dmsg.MERGE_CONFLICT_MARKER_ENCOUNTERED, self.state.pos, tok.MERGE_CONFLICT_MARKER_LENGTH)
+        self.state.pos = tok.scan_conflict_marker_trivia_no_err(self.text[0..self.end], self.state.pos)
+    }
+
+    fn scan(inout self: Scanner, a: Allocator) ast.Kind {
+        self.state.full_start_pos = self.state.pos
+        self.state.token_flags = tf.TOKEN_FLAGS_NONE
+        while (true) {
+            const ch = self.char()
+            self.state.token_start = self.state.pos
+            switch (ch) {
+                '\t', 0x0B, 0x0C, ' ' => {
+                    self.state.pos = self.state.pos + 1
+                    if (self.skip_trivia) {
+                        continue
+                    }
+                    while (true) {
+                        const d = self.char_and_size()
+                        if (d.size == 0 or !su.is_white_space_single_line(d.r)) {
+                            break
+                        }
+                        self.state.pos = self.state.pos + d.size
+                    }
+                    self.state.token = ast.KIND_WHITESPACE_TRIVIA
+                }
+                '\n', '\r' => {
+                    self.state.token_flags = self.state.token_flags | tf.TOKEN_FLAGS_PRECEDING_LINE_BREAK
+                    if (self.skip_trivia) {
+                        self.state.pos = self.state.pos + 1
+                        while (self.state.pos < self.end) {
+                            const b = self.text[self.state.pos]
+                            if (!(b == ' ' or (b >= '\t' and b <= '\r'))) {
+                                break
+                            }
+                            self.state.pos = self.state.pos + 1
+                        }
+                        continue
+                    }
+                    if (ch == '\r' and self.char_at(1) == '\n') {
+                        self.state.pos = self.state.pos + 2
+                    } else {
+                        self.state.pos = self.state.pos + 1
+                    }
+                    self.state.token = ast.KIND_NEW_LINE_TRIVIA
+                }
+                '!' => {
+                    if (self.char_at(1) == '=') {
+                        if (self.char_at(2) == '=') {
+                            self.state.pos = self.state.pos + 3
+                            self.state.token = ast.KIND_EXCLAMATION_EQUALS_EQUALS_TOKEN
+                        } else {
+                            self.state.pos = self.state.pos + 2
+                            self.state.token = ast.KIND_EXCLAMATION_EQUALS_TOKEN
+                        }
+                    } else {
+                        self.state.pos = self.state.pos + 1
+                        self.state.token = ast.KIND_EXCLAMATION_TOKEN
+                    }
+                }
+                '"', '\'' => {
+                    self.state.token_value = self.scan_string(a, false)
+                    self.state.token = ast.KIND_STRING_LITERAL
+                }
+                '`' => {
+                    self.state.token = self.scan_template_and_set_token_value(a, false)
+                }
+                '%' => {
+                    if (self.char_at(1) == '=') {
+                        self.state.pos = self.state.pos + 2
+                        self.state.token = ast.KIND_PERCENT_EQUALS_TOKEN
+                    } else {
+                        self.state.pos = self.state.pos + 1
+                        self.state.token = ast.KIND_PERCENT_TOKEN
+                    }
+                }
+                '&' => {
+                    const next = self.char_at(1)
+                    if (next == '&') {
+                        if (self.char_at(2) == '=') {
+                            self.state.pos = self.state.pos + 3
+                            self.state.token = ast.KIND_AMPERSAND_AMPERSAND_EQUALS_TOKEN
+                        } else {
+                            self.state.pos = self.state.pos + 2
+                            self.state.token = ast.KIND_AMPERSAND_AMPERSAND_TOKEN
+                        }
+                    } else if (next == '=') {
+                        self.state.pos = self.state.pos + 2
+                        self.state.token = ast.KIND_AMPERSAND_EQUALS_TOKEN
+                    } else {
+                        self.state.pos = self.state.pos + 1
+                        self.state.token = ast.KIND_AMPERSAND_TOKEN
+                    }
+                }
+                '(' => {
+                    self.state.pos = self.state.pos + 1
+                    self.state.token = ast.KIND_OPEN_PAREN_TOKEN
+                }
+                ')' => {
+                    self.state.pos = self.state.pos + 1
+                    self.state.token = ast.KIND_CLOSE_PAREN_TOKEN
+                }
+                '*' => {
+                    const next = self.char_at(1)
+                    if (next == '=') {
+                        self.state.pos = self.state.pos + 2
+                        self.state.token = ast.KIND_ASTERISK_EQUALS_TOKEN
+                    } else if (next == '*') {
+                        if (self.char_at(2) == '=') {
+                            self.state.pos = self.state.pos + 3
+                            self.state.token = ast.KIND_ASTERISK_ASTERISK_EQUALS_TOKEN
+                        } else {
+                            self.state.pos = self.state.pos + 2
+                            self.state.token = ast.KIND_ASTERISK_ASTERISK_TOKEN
+                        }
+                    } else {
+                        self.state.pos = self.state.pos + 1
+                        if (self.state.skip_jsdoc_leading_asterisks != 0 and
+                            (self.state.token_flags & tf.TOKEN_FLAGS_PRECEDING_JSDOC_LEADING_ASTERISKS) == 0 and
+                            (self.state.token_flags & tf.TOKEN_FLAGS_PRECEDING_LINE_BREAK) != 0) {
+                            self.state.token_flags = self.state.token_flags | tf.TOKEN_FLAGS_PRECEDING_JSDOC_LEADING_ASTERISKS
+                            continue
+                        }
+                        self.state.token = ast.KIND_ASTERISK_TOKEN
+                    }
+                }
+                '+' => {
+                    const next = self.char_at(1)
+                    if (next == '=') {
+                        self.state.pos = self.state.pos + 2
+                        self.state.token = ast.KIND_PLUS_EQUALS_TOKEN
+                    } else if (next == '+') {
+                        self.state.pos = self.state.pos + 2
+                        self.state.token = ast.KIND_PLUS_PLUS_TOKEN
+                    } else {
+                        self.state.pos = self.state.pos + 1
+                        self.state.token = ast.KIND_PLUS_TOKEN
+                    }
+                }
+                ',' => {
+                    self.state.pos = self.state.pos + 1
+                    self.state.token = ast.KIND_COMMA_TOKEN
+                }
+                '-' => {
+                    const next = self.char_at(1)
+                    if (next == '=') {
+                        self.state.pos = self.state.pos + 2
+                        self.state.token = ast.KIND_MINUS_EQUALS_TOKEN
+                    } else if (next == '-') {
+                        self.state.pos = self.state.pos + 2
+                        self.state.token = ast.KIND_MINUS_MINUS_TOKEN
+                    } else {
+                        self.state.pos = self.state.pos + 1
+                        self.state.token = ast.KIND_MINUS_TOKEN
+                    }
+                }
+                '.' => {
+                    const next = self.char_at(1)
+                    if (su.is_digit(next)) {
+                        self.state.token = self.scan_number(a)
+                    } else if (next == '.' and self.char_at(2) == '.') {
+                        self.state.pos = self.state.pos + 3
+                        self.state.token = ast.KIND_DOT_DOT_DOT_TOKEN
+                    } else {
+                        self.state.pos = self.state.pos + 1
+                        self.state.token = ast.KIND_DOT_TOKEN
+                    }
+                }
+                '/' => {
+                    if (self.char_at(1) == '/') {
+                        self.state.pos = self.state.pos + 2
+                        while (true) {
+                            while (self.state.pos < self.end) {
+                                const b = self.text[self.state.pos]
+                                if (b >= 0x80 or b == '\n' or b == '\r') {
+                                    break
+                                }
+                                self.state.pos = self.state.pos + 1
+                            }
+                            const d = self.char_and_size()
+                            if (d.size == 0 or su.is_line_break(d.r)) {
+                                break
+                            }
+                            self.state.pos = self.state.pos + d.size
+                        }
+                        self.process_comment_directive(a, self.state.token_start, self.state.pos, false)
+                        if (self.skip_trivia) {
+                            continue
+                        }
+                        self.state.token = ast.KIND_SINGLE_LINE_COMMENT_TRIVIA
+                        return self.state.token
+                    }
+                    if (self.char_at(1) == '*') {
+                        self.state.pos = self.state.pos + 2
+                        const is_jsdoc = self.char() == '*' and self.char_at(1) != '/'
+                        var comment_closed = false
+                        var last_line_start = self.state.token_start
+                        while (true) {
+                            while (self.state.pos < self.end) {
+                                const b = self.text[self.state.pos]
+                                if (b >= 0x80 or b == '*' or b == '\n' or b == '\r') {
+                                    break
+                                }
+                                self.state.pos = self.state.pos + 1
+                            }
+                            const d = self.char_and_size()
+                            if (d.size == 0) {
+                                break
+                            }
+                            if (d.r == '*' and self.char_at(1) == '/') {
+                                self.state.pos = self.state.pos + 2
+                                comment_closed = true
+                                break
+                            }
+                            self.state.pos = self.state.pos + d.size
+                            if (su.is_line_break(d.r)) {
+                                last_line_start = self.state.pos
+                                self.state.token_flags = self.state.token_flags | tf.TOKEN_FLAGS_PRECEDING_LINE_BREAK
+                            }
+                        }
+                        if (is_jsdoc) {
+                            self.state.token_flags = self.state.token_flags | tf.TOKEN_FLAGS_PRECEDING_JSDOC_COMMENT
+                            const comment_text = self.text[self.state.token_start..self.state.pos]
+                            self.scan_jsdoc_comment_for_tags(comment_text)
+                        }
+                        self.process_comment_directive(a, last_line_start, self.state.pos, true)
+                        if (!comment_closed) {
+                            self.error_(a, dmsg.ASTERISK_SLASH_EXPECTED)
+                        }
+                        if (self.skip_trivia) {
+                            continue
+                        }
+                        if (!comment_closed) {
+                            self.state.token_flags = self.state.token_flags | tf.TOKEN_FLAGS_UNTERMINATED
+                        }
+                        self.state.token = ast.KIND_MULTI_LINE_COMMENT_TRIVIA
+                        return self.state.token
+                    }
+                    if (self.char_at(1) == '=') {
+                        self.state.pos = self.state.pos + 2
+                        self.state.token = ast.KIND_SLASH_EQUALS_TOKEN
+                    } else {
+                        self.state.pos = self.state.pos + 1
+                        self.state.token = ast.KIND_SLASH_TOKEN
+                    }
+                }
+                '0' => {
+                    const next = self.char_at(1)
+                    if (next == 'X' or next == 'x') {
+                        const start = self.state.pos
+                        self.state.pos = self.state.pos + 2
+                        var digits = self.scan_hex_digits(a, 1, true, true)
+                        if (@len(digits) == 0) {
+                            self.error_(a, dmsg.HEXADECIMAL_DIGIT_EXPECTED)
+                            digits = "0"
+                        }
+                        const raw = self.text[start..self.state.pos]
+                        if (has_prefix(raw, "0x") and raw[2..] == digits) {
+                            self.state.token_value = raw
+                        } else {
+                            var b: Buf(u8) = .empty
+                            defer a.free(b)
+                            a.append_str(&b, "0x")
+                            a.append_str(&b, digits)
+                            self.state.token_value = a.leak(b)
+                        }
+                        self.state.token_flags = self.state.token_flags | tf.TOKEN_FLAGS_HEX_SPECIFIER
+                        self.state.token = self.scan_big_int_suffix(a)
+                    } else if (next == 'B' or next == 'b') {
+                        self.state.pos = self.state.pos + 2
+                        var digits = self.scan_binary_or_octal_digits(a, 2)
+                        if (@len(digits) == 0) {
+                            self.error_(a, dmsg.BINARY_DIGIT_EXPECTED)
+                            digits = "0"
+                        }
+                        var b: Buf(u8) = .empty
+                        defer a.free(b)
+                        a.append_str(&b, "0b")
+                        a.append_str(&b, digits)
+                        self.state.token_value = a.leak(b)
+                        self.state.token_flags = self.state.token_flags | tf.TOKEN_FLAGS_BINARY_SPECIFIER
+                        self.state.token = self.scan_big_int_suffix(a)
+                    } else if (next == 'O' or next == 'o') {
+                        self.state.pos = self.state.pos + 2
+                        var digits = self.scan_binary_or_octal_digits(a, 8)
+                        if (@len(digits) == 0) {
+                            self.error_(a, dmsg.OCTAL_DIGIT_EXPECTED)
+                            digits = "0"
+                        }
+                        var b: Buf(u8) = .empty
+                        defer a.free(b)
+                        a.append_str(&b, "0o")
+                        a.append_str(&b, digits)
+                        self.state.token_value = a.leak(b)
+                        self.state.token_flags = self.state.token_flags | tf.TOKEN_FLAGS_OCTAL_SPECIFIER
+                        self.state.token = self.scan_big_int_suffix(a)
+                    } else {
+                        self.state.token = self.scan_number(a)
+                    }
+                }
+                '1'...'9' => {
+                    self.state.token = self.scan_number(a)
+                }
+                ':' => {
+                    self.state.pos = self.state.pos + 1
+                    self.state.token = ast.KIND_COLON_TOKEN
+                }
+                ';' => {
+                    self.state.pos = self.state.pos + 1
+                    self.state.token = ast.KIND_SEMICOLON_TOKEN
+                }
+                '<' => {
+                    if (self.char_at(1) == '<' and tok.is_conflict_marker_trivia(self.text[0..self.end], self.state.pos)) {
+                        self.scan_conflict_marker(a)
+                        if (self.skip_trivia) {
+                            continue
+                        }
+                        self.state.token = ast.KIND_CONFLICT_MARKER_TRIVIA
+                        return self.state.token
+                    }
+                    if (self.char_at(1) == '<') {
+                        if (self.char_at(2) == '=') {
+                            self.state.pos = self.state.pos + 3
+                            self.state.token = ast.KIND_LESS_THAN_LESS_THAN_EQUALS_TOKEN
+                        } else {
+                            self.state.pos = self.state.pos + 2
+                            self.state.token = ast.KIND_LESS_THAN_LESS_THAN_TOKEN
+                        }
+                    } else if (self.char_at(1) == '=') {
+                        self.state.pos = self.state.pos + 2
+                        self.state.token = ast.KIND_LESS_THAN_EQUALS_TOKEN
+                    } else if (self.language_variant == core_lv.LANGUAGE_VARIANT_JSX and self.char_at(1) == '/' and self.char_at(2) != '*') {
+                        self.state.pos = self.state.pos + 2
+                        self.state.token = ast.KIND_LESS_THAN_SLASH_TOKEN
+                    } else {
+                        self.state.pos = self.state.pos + 1
+                        self.state.token = ast.KIND_LESS_THAN_TOKEN
+                    }
+                }
+                '=' => {
+                    if (self.char_at(1) == '=' and tok.is_conflict_marker_trivia(self.text[0..self.end], self.state.pos)) {
+                        self.scan_conflict_marker(a)
+                        if (self.skip_trivia) {
+                            continue
+                        }
+                        self.state.token = ast.KIND_CONFLICT_MARKER_TRIVIA
+                        return self.state.token
+                    }
+                    if (self.char_at(1) == '=') {
+                        if (self.char_at(2) == '=') {
+                            self.state.pos = self.state.pos + 3
+                            self.state.token = ast.KIND_EQUALS_EQUALS_EQUALS_TOKEN
+                        } else {
+                            self.state.pos = self.state.pos + 2
+                            self.state.token = ast.KIND_EQUALS_EQUALS_TOKEN
+                        }
+                    } else if (self.char_at(1) == '>') {
+                        self.state.pos = self.state.pos + 2
+                        self.state.token = ast.KIND_EQUALS_GREATER_THAN_TOKEN
+                    } else {
+                        self.state.pos = self.state.pos + 1
+                        self.state.token = ast.KIND_EQUALS_TOKEN
+                    }
+                }
+                '>' => {
+                    if (self.char_at(1) == '>' and tok.is_conflict_marker_trivia(self.text[0..self.end], self.state.pos)) {
+                        self.scan_conflict_marker(a)
+                        if (self.skip_trivia) {
+                            continue
+                        }
+                        self.state.token = ast.KIND_CONFLICT_MARKER_TRIVIA
+                        return self.state.token
+                    }
+                    self.state.pos = self.state.pos + 1
+                    self.state.token = ast.KIND_GREATER_THAN_TOKEN
+                }
+                '?' => {
+                    if (self.char_at(1) == '.' and !su.is_digit(self.char_at(2))) {
+                        self.state.pos = self.state.pos + 2
+                        self.state.token = ast.KIND_QUESTION_DOT_TOKEN
+                    } else if (self.char_at(1) == '?') {
+                        if (self.char_at(2) == '=') {
+                            self.state.pos = self.state.pos + 3
+                            self.state.token = ast.KIND_QUESTION_QUESTION_EQUALS_TOKEN
+                        } else {
+                            self.state.pos = self.state.pos + 2
+                            self.state.token = ast.KIND_QUESTION_QUESTION_TOKEN
+                        }
+                    } else {
+                        self.state.pos = self.state.pos + 1
+                        self.state.token = ast.KIND_QUESTION_TOKEN
+                    }
+                }
+                '[' => {
+                    self.state.pos = self.state.pos + 1
+                    self.state.token = ast.KIND_OPEN_BRACKET_TOKEN
+                }
+                ']' => {
+                    self.state.pos = self.state.pos + 1
+                    self.state.token = ast.KIND_CLOSE_BRACKET_TOKEN
+                }
+                '^' => {
+                    if (self.char_at(1) == '=') {
+                        self.state.pos = self.state.pos + 2
+                        self.state.token = ast.KIND_CARET_EQUALS_TOKEN
+                    } else {
+                        self.state.pos = self.state.pos + 1
+                        self.state.token = ast.KIND_CARET_TOKEN
+                    }
+                }
+                '{' => {
+                    self.state.pos = self.state.pos + 1
+                    self.state.token = ast.KIND_OPEN_BRACE_TOKEN
+                }
+                '|' => {
+                    if (self.char_at(1) == '|' and tok.is_conflict_marker_trivia(self.text[0..self.end], self.state.pos)) {
+                        self.scan_conflict_marker(a)
+                        if (self.skip_trivia) {
+                            continue
+                        }
+                        self.state.token = ast.KIND_CONFLICT_MARKER_TRIVIA
+                        return self.state.token
+                    }
+                    if (self.char_at(1) == '|') {
+                        if (self.char_at(2) == '=') {
+                            self.state.pos = self.state.pos + 3
+                            self.state.token = ast.KIND_BAR_BAR_EQUALS_TOKEN
+                        } else {
+                            self.state.pos = self.state.pos + 2
+                            self.state.token = ast.KIND_BAR_BAR_TOKEN
+                        }
+                    } else if (self.char_at(1) == '=') {
+                        self.state.pos = self.state.pos + 2
+                        self.state.token = ast.KIND_BAR_EQUALS_TOKEN
+                    } else {
+                        self.state.pos = self.state.pos + 1
+                        self.state.token = ast.KIND_BAR_TOKEN
+                    }
+                }
+                '}' => {
+                    self.state.pos = self.state.pos + 1
+                    self.state.token = ast.KIND_CLOSE_BRACE_TOKEN
+                }
+                '~' => {
+                    self.state.pos = self.state.pos + 1
+                    self.state.token = ast.KIND_TILDE_TOKEN
+                }
+                '@' => {
+                    self.state.pos = self.state.pos + 1
+                    self.state.token = ast.KIND_AT_TOKEN
+                }
+                '\\' => {
+                    if (self.scan_identifier(a, 0, IDENTIFIER_VARIANT_STANDARD)) {
+                        self.state.token = tok.get_identifier_token(self.state.token_value)
+                    } else {
+                        self.scan_invalid_character(a)
+                    }
+                }
+                '#' => {
+                    if (self.char_at(1) == '!') {
+                        if (self.state.pos == 0) {
+                            self.state.pos = self.state.pos + 2
+                            while (true) {
+                                const d = self.char_and_size()
+                                if (d.size == 0 or su.is_line_break(d.r)) {
+                                    break
+                                }
+                                self.state.pos = self.state.pos + d.size
+                            }
+                            continue
+                        }
+                        self.error_at(a, dmsg.X_CAN_ONLY_BE_USED_AT_THE_START_OF_A_FILE, self.state.pos, 2)
+                        self.state.pos = self.state.pos + 2
+                        self.state.token = ast.KIND_UNKNOWN
+                    } else {
+                        if (!self.scan_identifier(a, 1, IDENTIFIER_VARIANT_STANDARD)) {
+                            self.error_at(a, dmsg.INVALID_CHARACTER, self.state.pos - 1, 1)
+                            self.state.token_value = "#"
+                        }
+                        self.state.token = ast.KIND_PRIVATE_IDENTIFIER
+                    }
+                }
+                else => {
+                    if (ch < 0) {
+                        self.state.token = ast.KIND_END_OF_FILE
+                    } else if (self.scan_identifier(a, 0, IDENTIFIER_VARIANT_STANDARD)) {
+                        self.state.token = tok.get_identifier_token(self.state.token_value)
+                    } else {
+                        const d = self.char_and_size()
+                        if (d.r == su.RUNE_ERROR) {
+                            self.error_at(a, dmsg.FILE_APPEARS_TO_BE_BINARY, 0, 0)
+                            self.state.pos = @len(self.text)
+                            self.state.token = ast.KIND_NON_TEXT_FILE_MARKER_TRIVIA
+                        } else if (su.is_white_space_single_line(d.r)) {
+                            self.state.pos = self.state.pos + d.size
+                            if (d.r == 0x0085 or self.skip_trivia) {
+                                continue
+                            }
+                            while (true) {
+                                const d2 = self.char_and_size()
+                                if (d2.size == 0 or !su.is_white_space_single_line(d2.r)) {
+                                    break
+                                }
+                                self.state.pos = self.state.pos + d2.size
+                            }
+                            self.state.token = ast.KIND_WHITESPACE_TRIVIA
+                            return self.state.token
+                        } else if (su.is_line_break(d.r)) {
+                            self.state.token_flags = self.state.token_flags | tf.TOKEN_FLAGS_PRECEDING_LINE_BREAK
+                            self.state.pos = self.state.pos + d.size
+                            continue
+                        } else {
+                            self.scan_invalid_character(a)
+                        }
+                    }
+                }
+            }
+            return self.state.token
+        }
+        return self.state.token
+    }
+
+    fn re_scan_less_than_token(inout self: Scanner) ast.Kind {
+        if (self.state.token == ast.KIND_LESS_THAN_LESS_THAN_TOKEN) {
+            self.state.pos = self.state.token_start + 1
+            self.state.token = ast.KIND_LESS_THAN_TOKEN
+        }
+        return self.state.token
+    }
+
+    fn re_scan_greater_than_token(inout self: Scanner) ast.Kind {
+        if (self.state.token == ast.KIND_GREATER_THAN_TOKEN) {
+            self.state.pos = self.state.token_start + 1
+            if (self.char() == '>') {
+                if (self.char_at(1) == '>') {
+                    if (self.char_at(2) == '=') {
+                        self.state.pos = self.state.pos + 3
+                        self.state.token = ast.KIND_GREATER_THAN_GREATER_THAN_GREATER_THAN_EQUALS_TOKEN
+                    } else {
+                        self.state.pos = self.state.pos + 2
+                        self.state.token = ast.KIND_GREATER_THAN_GREATER_THAN_GREATER_THAN_TOKEN
+                    }
+                } else if (self.char_at(1) == '=') {
+                    self.state.pos = self.state.pos + 2
+                    self.state.token = ast.KIND_GREATER_THAN_GREATER_THAN_EQUALS_TOKEN
+                } else {
+                    self.state.pos = self.state.pos + 1
+                    self.state.token = ast.KIND_GREATER_THAN_GREATER_THAN_TOKEN
+                }
+            } else if (self.char() == '=') {
+                self.state.pos = self.state.pos + 1
+                self.state.token = ast.KIND_GREATER_THAN_EQUALS_TOKEN
+            }
+        }
+        return self.state.token
+    }
+
+    fn re_scan_template_token(inout self: Scanner, a: Allocator, is_tagged_template: bool) ast.Kind {
+        self.state.pos = self.state.token_start
+        self.state.token = self.scan_template_and_set_token_value(a, !is_tagged_template)
+        return self.state.token
+    }
+
+    fn re_scan_asterisk_equals_token(inout self: Scanner) ast.Kind {
+        if (self.state.token != ast.KIND_ASTERISK_EQUALS_TOKEN) {
+            @panic("'re_scan_asterisk_equals_token' should only be called on a '*='")
+        }
+        self.state.pos = self.state.token_start + 1
+        self.state.token = ast.KIND_EQUALS_TOKEN
+        return self.state.token
+    }
+
+    fn re_scan_slash_token(inout self: Scanner, a: Allocator) ast.Kind {
+        if (self.state.token == ast.KIND_SLASH_TOKEN or self.state.token == ast.KIND_SLASH_EQUALS_TOKEN) {
+            const start_of_body = self.state.token_start + 1
+            var p = start_of_body
+            var in_escape = false
+            var in_char_class = false
+            while (true) {
+                if (p >= self.end) {
+                    self.state.token_flags = self.state.token_flags | tf.TOKEN_FLAGS_UNTERMINATED
+                    break
+                }
+                const ch = @as(i32, self.text[p])
+                if (su.is_line_break(ch)) {
+                    self.state.token_flags = self.state.token_flags | tf.TOKEN_FLAGS_UNTERMINATED
+                    break
+                } else if (in_escape) {
+                    in_escape = false
+                } else if (ch == '/' and !in_char_class) {
+                    break
+                } else if (ch == '[') {
+                    in_char_class = true
+                } else if (ch == '\\') {
+                    in_escape = true
+                } else if (ch == ']') {
+                    in_char_class = false
+                }
+                p = p + 1
+            }
+            const end_of_body = p
+            if ((self.state.token_flags & tf.TOKEN_FLAGS_UNTERMINATED) != 0) {
+                p = start_of_body
+                in_escape = false
+                var class_depth: i64 = 0
+                var in_quant = false
+                var group_depth: i64 = 0
+                while (p < end_of_body) {
+                    const ch = @as(i32, self.text[p])
+                    if (in_escape) {
+                        in_escape = false
+                    } else if (ch == '\\') {
+                        in_escape = true
+                    } else if (ch == '[') {
+                        class_depth = class_depth + 1
+                    } else if (ch == ']' and class_depth != 0) {
+                        class_depth = class_depth - 1
+                    } else if (class_depth == 0) {
+                        if (ch == '{') {
+                            in_quant = true
+                        } else if (ch == '}' and in_quant) {
+                            in_quant = false
+                        } else if (!in_quant) {
+                            if (ch == '(') {
+                                group_depth = group_depth + 1
+                            } else if (ch == ')' and group_depth != 0) {
+                                group_depth = group_depth - 1
+                            } else if (ch == ')' or ch == ']' or ch == '}') {
+                                break
+                            }
+                        }
+                    }
+                    p = p + 1
+                }
+                while (p > start_of_body) {
+                    const d = su.decode_last_rune(self.text[0..p])
+                    if (su.is_white_space_like(d.r) or d.r == ';') {
+                        p = p - d.size
+                    } else {
+                        break
+                    }
+                }
+                self.error_at(a, dmsg.UNTERMINATED_REGULAR_EXPRESSION_LITERAL, self.state.token_start, p - self.state.token_start)
+            } else {
+                p = p + 1
+                while (p < self.end) {
+                    const d = su.decode_rune(self.text[p..self.end])
+                    if (d.r == su.RUNE_ERROR or !tok.is_identifier_part(d.r)) {
+                        break
+                    }
+                    p = p + d.size
+                }
+            }
+            self.state.pos = p
+            self.state.token_value = self.text[self.state.token_start..self.state.pos]
+            self.state.token = ast.KIND_REGULAR_EXPRESSION_LITERAL
+        }
+        return self.state.token
+    }
+
+    fn re_scan_jsx_token(inout self: Scanner, a: Allocator, allow_multiline_jsx_text: bool) ast.Kind {
+        self.state.pos = self.state.full_start_pos
+        self.state.token_start = self.state.full_start_pos
+        self.state.token = self.scan_jsx_token_ex(a, allow_multiline_jsx_text)
+        return self.state.token
+    }
+
+    fn re_scan_hash_token(inout self: Scanner) ast.Kind {
+        if (self.state.token == ast.KIND_PRIVATE_IDENTIFIER) {
+            self.state.pos = self.state.token_start + 1
+            self.state.token = ast.KIND_HASH_TOKEN
+        }
+        return self.state.token
+    }
+
+    fn re_scan_question_token(inout self: Scanner) ast.Kind {
+        if (self.state.token != ast.KIND_QUESTION_QUESTION_TOKEN) {
+            @panic("'re_scan_question_token' should only be called on a '??'")
+        }
+        self.state.pos = self.state.token_start + 1
+        self.state.token = ast.KIND_QUESTION_TOKEN
+        return self.state.token
+    }
+
+    fn scan_jsx_token(inout self: Scanner, a: Allocator) ast.Kind {
+        return self.scan_jsx_token_ex(a, true)
+    }
+
+    fn scan_jsx_token_ex(inout self: Scanner, a: Allocator, allow_multiline_jsx_text: bool) ast.Kind {
+        self.state.full_start_pos = self.state.pos
+        self.state.token_start = self.state.pos
+        const ch = self.char()
+        if (ch < 0) {
+            self.state.token = ast.KIND_END_OF_FILE
+        } else if (ch == '<') {
+            if (self.char_at(1) == '/') {
+                self.state.pos = self.state.pos + 2
+                self.state.token = ast.KIND_LESS_THAN_SLASH_TOKEN
+            } else {
+                self.state.pos = self.state.pos + 1
+                self.state.token = ast.KIND_LESS_THAN_TOKEN
+            }
+        } else if (ch == '{') {
+            self.state.pos = self.state.pos + 1
+            self.state.token = ast.KIND_OPEN_BRACE_TOKEN
+        } else {
+            var first_non_ws: i64 = 0
+            while (true) {
+                const d = self.char_and_size()
+                if (d.size == 0 or d.r == '{') {
+                    break
+                }
+                if (d.r == '<') {
+                    if (tok.is_conflict_marker_trivia(self.text[0..self.end], self.state.pos)) {
+                        self.scan_conflict_marker(a)
+                        self.state.token = ast.KIND_CONFLICT_MARKER_TRIVIA
+                        return self.state.token
+                    }
+                    break
+                }
+                if (d.r == '>') {
+                    self.error_at(a, dmsg.UNEXPECTED_TOKEN_DID_YOU_MEAN_OR_GT, self.state.pos, 1)
+                } else if (d.r == '}') {
+                    self.error_at(a, dmsg.UNEXPECTED_TOKEN_DID_YOU_MEAN_OR_RBRACE, self.state.pos, 1)
+                }
+                if (su.is_line_break(d.r) and first_non_ws == 0) {
+                    first_non_ws = -1
+                } else if (!allow_multiline_jsx_text and su.is_line_break(d.r) and first_non_ws > 0) {
+                    break
+                } else if (!su.is_white_space_like(d.r)) {
+                    first_non_ws = self.state.pos
+                }
+                self.state.pos = self.state.pos + d.size
+            }
+            self.state.token_value = self.text[self.state.full_start_pos..self.state.pos]
+            self.state.token = if (first_non_ws == -1) ast.KIND_JSX_TEXT_ALL_WHITE_SPACES else ast.KIND_JSX_TEXT
+        }
+        return self.state.token
+    }
+
+    fn scan_jsx_identifier(inout self: Scanner, a: Allocator) ast.Kind {
+        if (tok.token_is_identifier_or_keyword(self.state.token)) {
+            const extra = self.scan_identifier_parts(a, IDENTIFIER_VARIANT_JSX)
+            if (@len(extra) > 0) {
+                var b: Buf(u8) = .empty
+                defer a.free(b)
+                a.append_str(&b, self.state.token_value)
+                a.append_str(&b, extra)
+                self.state.token_value = a.leak(b)
+            }
+            self.state.token = tok.get_identifier_token(self.state.token_value)
+        }
+        return self.state.token
+    }
+
+    fn scan_jsx_attribute_value(inout self: Scanner, a: Allocator) ast.Kind {
+        self.state.full_start_pos = self.state.pos
+        while (true) {
+            const d = self.char_and_size()
+            if (d.size == 0 or !su.is_white_space_like(d.r)) {
+                break
+            }
+            self.state.pos = self.state.pos + d.size
+        }
+        self.state.token_start = self.state.pos
+        const ch = self.char()
+        if (ch == '"' or ch == '\'') {
+            self.state.token_value = self.scan_string(a, true)
+            self.state.token = ast.KIND_STRING_LITERAL
+            return self.state.token
+        }
+        return self.scan(a)
+    }
+
+    fn re_scan_jsx_attribute_value(inout self: Scanner, a: Allocator) ast.Kind {
+        self.state.pos = self.state.full_start_pos
+        self.state.token_start = self.state.full_start_pos
+        return self.scan_jsx_attribute_value(a)
+    }
+
+    fn scan_jsdoc_comment_text_token(inout self: Scanner, a: Allocator, in_backticks: bool) ast.Kind {
+        self.state.full_start_pos = self.state.pos
+        self.state.token_flags = tf.TOKEN_FLAGS_NONE
+        if (self.state.pos >= @len(self.text)) {
+            self.state.token = ast.KIND_END_OF_FILE
+            return self.state.token
+        }
+        self.state.token_start = self.state.pos
+        while (self.state.pos < @len(self.text)) {
+            const d = self.char_and_size()
+            if (su.is_line_break(d.r) or d.r == '`') {
+                break
+            }
+            if (!in_backticks) {
+                if (d.r == '{') {
+                    break
+                } else if (d.r == '@' and self.state.pos >= 0) {
+                    const prev = su.decode_last_rune(self.text[0..self.state.pos])
+                    if (su.is_white_space_single_line(prev.r)) {
+                        const next = su.decode_rune(self.text[self.state.pos + d.size..])
+                        if (tok.is_identifier_start(next.r)) {
+                            break
+                        }
+                    }
+                }
+            }
+            self.state.pos = self.state.pos + d.size
+        }
+        if (self.state.pos == self.state.token_start) {
+            return self.scan_jsdoc_token(a)
+        }
+        self.state.token_value = self.text[self.state.token_start..self.state.pos]
+        self.state.token = ast.KIND_JSDOC_COMMENT_TEXT_TOKEN
+        return self.state.token
+    }
+
+    fn can_follow_jsdoc_at(self: Scanner) bool {
+        if (self.state.pos >= @len(self.text)) {
+            return true
+        }
+        const d = su.decode_rune(self.text[self.state.pos..])
+        return tok.is_identifier_start(d.r) or su.is_white_space_single_line(d.r) or su.is_line_break(d.r)
+    }
+
+    fn scan_jsdoc_token(inout self: Scanner, a: Allocator) ast.Kind {
+        self.state.full_start_pos = self.state.pos
+        self.state.token_flags = tf.TOKEN_FLAGS_NONE
+        if (self.state.pos >= @len(self.text)) {
+            self.state.token = ast.KIND_END_OF_FILE
+            return self.state.token
+        }
+        self.state.token_start = self.state.pos
+        const d = self.char_and_size()
+        self.state.pos = self.state.pos + d.size
+        switch (d.r) {
+            '\t', 0x0B, 0x0C, ' ' => {
+                while (true) {
+                    const d2 = self.char_and_size()
+                    if (d2.size == 0 or !su.is_white_space_single_line(d2.r)) {
+                        break
+                    }
+                    self.state.pos = self.state.pos + d2.size
+                }
+                self.state.token = ast.KIND_WHITESPACE_TRIVIA
+                return self.state.token
+            }
+            '@' => {
+                self.state.token = ast.KIND_AT_TOKEN
+                return self.state.token
+            }
+            '\r' => {
+                if (self.char() == '\n') {
+                    self.state.pos = self.state.pos + 1
+                }
+                self.state.token_flags = self.state.token_flags | tf.TOKEN_FLAGS_PRECEDING_LINE_BREAK
+                self.state.token = ast.KIND_NEW_LINE_TRIVIA
+                return self.state.token
+            }
+            '\n' => {
+                self.state.token_flags = self.state.token_flags | tf.TOKEN_FLAGS_PRECEDING_LINE_BREAK
+                self.state.token = ast.KIND_NEW_LINE_TRIVIA
+                return self.state.token
+            }
+            '*' => {
+                self.state.token = ast.KIND_ASTERISK_TOKEN
+                return self.state.token
+            }
+            '{' => {
+                self.state.token = ast.KIND_OPEN_BRACE_TOKEN
+                return self.state.token
+            }
+            '}' => {
+                self.state.token = ast.KIND_CLOSE_BRACE_TOKEN
+                return self.state.token
+            }
+            '[' => {
+                self.state.token = ast.KIND_OPEN_BRACKET_TOKEN
+                return self.state.token
+            }
+            ']' => {
+                self.state.token = ast.KIND_CLOSE_BRACKET_TOKEN
+                return self.state.token
+            }
+            '(' => {
+                self.state.token = ast.KIND_OPEN_PAREN_TOKEN
+                return self.state.token
+            }
+            ')' => {
+                self.state.token = ast.KIND_CLOSE_PAREN_TOKEN
+                return self.state.token
+            }
+            '<' => {
+                self.state.token = ast.KIND_LESS_THAN_TOKEN
+                return self.state.token
+            }
+            '>' => {
+                self.state.token = ast.KIND_GREATER_THAN_TOKEN
+                return self.state.token
+            }
+            '=' => {
+                self.state.token = ast.KIND_EQUALS_TOKEN
+                return self.state.token
+            }
+            ',' => {
+                self.state.token = ast.KIND_COMMA_TOKEN
+                return self.state.token
+            }
+            '.' => {
+                self.state.token = ast.KIND_DOT_TOKEN
+                return self.state.token
+            }
+            '`' => {
+                self.state.token = ast.KIND_BACKTICK_TOKEN
+                return self.state.token
+            }
+            '#' => {
+                self.state.token = ast.KIND_HASH_TOKEN
+                return self.state.token
+            }
+            else => {}
+        }
+        self.state.pos = self.state.token_start
+        if (self.scan_identifier(a, 0, IDENTIFIER_VARIANT_JSX)) {
+            self.state.token = tok.get_identifier_token(self.state.token_value)
+            return self.state.token
+        }
+        self.state.pos = self.state.token_start + d.size
+        self.state.token = ast.KIND_UNKNOWN
+        return self.state.token
+    }
+
+    fn scan_identifier(inout self: Scanner, a: Allocator, prefix_length: i64, variant: IdentifierVariant) bool {
+        const start = self.state.pos
+        self.state.pos = self.state.pos + prefix_length
+        const id_start = self.state.pos
+        var ch = self.char()
+        if (variant != IDENTIFIER_VARIANT_JSX and (su.is_ascii_letter(ch) or ch == '_' or ch == '$')) {
+            self.state.pos = self.state.pos + 1
+            while (self.state.pos < self.end) {
+                const b = self.text[self.state.pos]
+                if (!((b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or (b >= '0' and b <= '9') or b == '_' or b == '$')) {
+                    break
+                }
+                self.state.pos = self.state.pos + 1
+            }
+            ch = self.char()
+            if (ch < 0x80 and ch != '\\') {
+                self.state.token_value = self.text[start..self.state.pos]
+                return true
+            }
+            self.state.pos = id_start
+        }
+        var d = self.char_and_size()
+        if (tok.is_identifier_start(d.r)) {
+            const lv = if (variant == IDENTIFIER_VARIANT_JSX) core_lv.LANGUAGE_VARIANT_JSX else core_lv.LANGUAGE_VARIANT_STANDARD
+            while (true) {
+                self.state.pos = self.state.pos + d.size
+                d = self.char_and_size()
+                if (d.size == 0 or !tok.is_identifier_part_ex(d.r, lv)) {
+                    break
+                }
+            }
+            self.state.token_value = self.text[start..self.state.pos]
+            if (d.r == '\\') {
+                const rest = self.scan_identifier_parts(a, variant)
+                var b: Buf(u8) = .empty
+                defer a.free(b)
+                a.append_str(&b, self.state.token_value)
+                a.append_str(&b, rest)
+                self.state.token_value = a.leak(b)
+            }
+            return true
+        }
+        if (d.r == '\\') {
+            const esc = self.scan_identifier_escape(a, fn(r: i32) bool { return tok.is_identifier_start(r) }, variant == IDENTIFIER_VARIANT_REGEXP_GROUP_NAME)
+            if (esc.ok) {
+                var b: Buf(u8) = .empty
+                defer a.free(b)
+                a.append_str(&b, self.text[start..id_start])
+                su.append_utf8_rune(a, &b, esc.r)
+                const rest = self.scan_identifier_parts(a, variant)
+                a.append_str(&b, rest)
+                self.state.token_value = a.leak(b)
+                return true
+            }
+        }
+        return false
+    }
+
+    fn scan_identifier_parts(inout self: Scanner, a: Allocator, variant: IdentifierVariant) str {
+        var sb: Buf(u8) = .empty
+        defer a.free(sb)
+        var start = self.state.pos
+        const lv = if (variant == IDENTIFIER_VARIANT_JSX) core_lv.LANGUAGE_VARIANT_JSX else core_lv.LANGUAGE_VARIANT_STANDARD
+        while (true) {
+            const d = self.char_and_size()
+            if (d.size > 0 and tok.is_identifier_part_ex(d.r, lv)) {
+                self.state.pos = self.state.pos + d.size
+                continue
+            }
+            if (d.r == '\\') {
+                const esc_start = self.state.pos
+                const esc = self.scan_identifier_escape(a, fn(r: i32) bool { return tok.is_identifier_part_ex(r, lv) }, variant == IDENTIFIER_VARIANT_REGEXP_GROUP_NAME)
+                if (esc.ok) {
+                    a.append_str(&sb, self.text[start..esc_start])
+                    su.append_utf8_rune(a, &sb, esc.r)
+                    start = self.state.pos
+                    continue
+                }
+            }
+            break
+        }
+        if (@len(sb) == 0) {
+            return self.text[start..self.state.pos]
+        }
+        a.append_str(&sb, self.text[start..self.state.pos])
+        return a.leak(sb)
+    }
+
+    fn scan_identifier_escape(inout self: Scanner, a: Allocator, is_valid: fn(i32) bool, allow_surrogate_pair: bool) EscapeResult {
+        const escaped = self.peek_unicode_escape(a)
+        if (escaped >= 0 and is_valid(escaped)) {
+            return EscapeResult{ .r = self.scan_unicode_escape(a, true), .ok = true }
+        }
+        if (allow_surrogate_pair and self.char_at(2) != '{' and su.is_high_surrogate(escaped)) {
+            const saved_pos = self.state.pos
+            const saved_flags = self.state.token_flags
+            _ = self.scan_unicode_escape(a, false)
+            if (self.char_at(2) != '{') {
+                const low = self.scan_low_surrogate_escape(a, escaped)
+                if (low.ok and is_valid(low.r)) {
+                    return EscapeResult{ .r = low.r, .ok = true }
+                }
+            }
+            self.state.pos = saved_pos
+            self.state.token_flags = saved_flags
+        }
+        return EscapeResult{ .r = 0, .ok = false }
+    }
+
+    fn scan_string(inout self: Scanner, a: Allocator, jsx_attribute_string: bool) str {
+        const quote = self.char()
+        if (quote == '\'') {
+            self.state.token_flags = self.state.token_flags | tf.TOKEN_FLAGS_SINGLE_QUOTE
+        }
+        self.state.pos = self.state.pos + 1
+        const str_len = index_byte(self.text[self.state.pos..self.end], @as(u8, quote))
+        if (str_len == 0) {
+            self.state.pos = self.state.pos + 1
+            return ""
+        }
+        if (str_len > 0) {
+            const s = self.text[self.state.pos..self.state.pos + str_len]
+            if (jsx_attribute_string or
+                (index_byte(s, '\\') < 0 and index_byte(s, '\r') < 0 and index_byte(s, '\n') < 0)) {
+                self.state.pos = self.state.pos + str_len + 1
+                return s
+            }
+        }
+        var sb: Buf(u8) = .empty
+        defer a.free(sb)
+        var start = self.state.pos
+        while (true) {
+            const ch = self.char()
+            if (ch < 0) {
+                a.append_str(&sb, self.text[start..self.state.pos])
+                self.state.token_flags = self.state.token_flags | tf.TOKEN_FLAGS_UNTERMINATED
+                self.error_(a, dmsg.UNTERMINATED_STRING_LITERAL)
+                break
+            }
+            if (ch == quote) {
+                a.append_str(&sb, self.text[start..self.state.pos])
+                self.state.pos = self.state.pos + 1
+                break
+            }
+            if (ch == '\\' and !jsx_attribute_string) {
+                a.append_str(&sb, self.text[start..self.state.pos])
+                const esc = self.scan_escape_sequence(a, ESCAPE_FLAGS_STRING | ESCAPE_FLAGS_REPORT_ERRORS)
+                a.append_str(&sb, esc)
+                a.free(esc)
+                start = self.state.pos
+                continue
+            }
+            if ((ch == '\n' or ch == '\r') and !jsx_attribute_string) {
+                a.append_str(&sb, self.text[start..self.state.pos])
+                self.state.token_flags = self.state.token_flags | tf.TOKEN_FLAGS_UNTERMINATED
+                self.error_(a, dmsg.UNTERMINATED_STRING_LITERAL)
+                break
+            }
+            self.state.pos = self.state.pos + 1
+        }
+        return a.leak(sb)
+    }
+
+    fn scan_template_and_set_token_value(inout self: Scanner, a: Allocator, should_emit_invalid_escape_error: bool) ast.Kind {
+        const started_with_backtick = self.char() == '`'
+        self.state.pos = self.state.pos + 1
+        var start = self.state.pos
+        var sb: Buf(u8) = .empty
+        defer a.free(sb)
+        var token = ast.KIND_UNKNOWN
+        while (true) {
+            while (self.state.pos < self.end) {
+                const b = self.text[self.state.pos]
+                if (b >= 0x80 or b == '`' or b == '$' or b == '\\' or b == '\r') {
+                    break
+                }
+                self.state.pos = self.state.pos + 1
+            }
+            const ch = self.char()
+            if (ch < 0 or ch == '`') {
+                if (@len(sb) == 0) {
+                    self.state.token_value = self.text[start..self.state.pos]
+                } else {
+                    a.append_str(&sb, self.text[start..self.state.pos])
+                    self.state.token_value = a.leak(sb)
+                }
+                if (ch == '`') {
+                    self.state.pos = self.state.pos + 1
+                } else {
+                    self.state.token_flags = self.state.token_flags | tf.TOKEN_FLAGS_UNTERMINATED
+                    self.error_(a, dmsg.UNTERMINATED_TEMPLATE_LITERAL)
+                }
+                token = if (started_with_backtick) ast.KIND_NO_SUBSTITUTION_TEMPLATE_LITERAL else ast.KIND_TEMPLATE_TAIL
+                break
+            }
+            if (ch == '$' and self.char_at(1) == '{') {
+                if (@len(sb) == 0) {
+                    self.state.token_value = self.text[start..self.state.pos]
+                } else {
+                    a.append_str(&sb, self.text[start..self.state.pos])
+                    self.state.token_value = a.leak(sb)
+                }
+                self.state.pos = self.state.pos + 2
+                token = if (started_with_backtick) ast.KIND_TEMPLATE_HEAD else ast.KIND_TEMPLATE_MIDDLE
+                break
+            }
+            if (ch == '\\') {
+                a.append_str(&sb, self.text[start..self.state.pos])
+                const flags = ESCAPE_FLAGS_STRING | (if (should_emit_invalid_escape_error) ESCAPE_FLAGS_REPORT_ERRORS else ESCAPE_FLAGS_NONE)
+                const esc = self.scan_escape_sequence(a, flags)
+                a.append_str(&sb, esc)
+                a.free(esc)
+                start = self.state.pos
+                continue
+            }
+            if (ch == '\r') {
+                a.append_str(&sb, self.text[start..self.state.pos])
+                self.state.pos = self.state.pos + 1
+                if (self.char() == '\n') {
+                    self.state.pos = self.state.pos + 1
+                }
+                a.push(&sb, '\n')
+                start = self.state.pos
+                continue
+            }
+            self.state.pos = self.state.pos + 1
+        }
+        return token
+    }
+
+    fn scan_escape_sequence(inout self: Scanner, a: Allocator, flags: EscapeSequenceScanningFlags) Buf(u8) {
+        var out: Buf(u8) = .empty
+        const start = self.state.pos
+        self.state.pos = self.state.pos + 1
+        var ch = self.char()
+        if (ch < 0) {
+            self.error_(a, dmsg.UNEXPECTED_END_OF_TEXT)
+            return out
+        }
+        self.state.pos = self.state.pos + 1
+        switch (ch) {
+            '0' => {
+                if (!su.is_digit(self.char())) {
+                    a.push(&out, 0)
+                    return out
+                }
+                if (su.is_octal_digit(self.char())) {
+                    self.state.pos = self.state.pos + 1
+                }
+                if (su.is_octal_digit(self.char())) {
+                    self.state.pos = self.state.pos + 1
+                }
+                self.state.token_flags = self.state.token_flags | tf.TOKEN_FLAGS_CONTAINS_INVALID_ESCAPE
+                if ((flags & ESCAPE_FLAGS_REPORT_INVALID_ESCAPE_ERRORS) != 0) {
+                    const code = parse_uint_base(self.text[start + 1..self.state.pos], 8)
+                    self.error_at_arg(a, dmsg.OCTAL_ESCAPE_SEQUENCES_ARE_NOT_ALLOWED_USE_THE_SYNTAX_0, start, self.state.pos - start, format_hex_escape(a, code))
+                    su.append_utf8_rune(a, &out, @as(i32, code))
+                    return out
+                }
+                a.append_str(&out, self.text[start..self.state.pos])
+                return out
+            }
+            '1'...'3' => {
+                if (su.is_octal_digit(self.char())) {
+                    self.state.pos = self.state.pos + 1
+                }
+                if (su.is_octal_digit(self.char())) {
+                    self.state.pos = self.state.pos + 1
+                }
+                self.state.token_flags = self.state.token_flags | tf.TOKEN_FLAGS_CONTAINS_INVALID_ESCAPE
+                if ((flags & ESCAPE_FLAGS_REPORT_INVALID_ESCAPE_ERRORS) != 0) {
+                    const code = parse_uint_base(self.text[start + 1..self.state.pos], 8)
+                    if ((flags & ESCAPE_FLAGS_REGULAR_EXPRESSION) != 0 and (flags & ESCAPE_FLAGS_ATOM_ESCAPE) == 0) {
+                        self.error_at_arg(a, dmsg.OCTAL_ESCAPE_SEQUENCES_AND_BACKREFERENCES_ARE_NOT_ALLOWED_IN_A_CHARACTER_CLASS_IF_THIS_WAS_INTENDED_AS_AN_ESCAPE_SEQUENCE_USE_THE_SYNTAX_0_INSTEAD, start, self.state.pos - start, format_hex_escape(a, code))
+                    } else {
+                        self.error_at_arg(a, dmsg.OCTAL_ESCAPE_SEQUENCES_ARE_NOT_ALLOWED_USE_THE_SYNTAX_0, start, self.state.pos - start, format_hex_escape(a, code))
+                    }
+                    su.append_utf8_rune(a, &out, @as(i32, code))
+                    return out
+                }
+                a.append_str(&out, self.text[start..self.state.pos])
+                return out
+            }
+            '4'...'7' => {
+                if (su.is_octal_digit(self.char())) {
+                    self.state.pos = self.state.pos + 1
+                }
+                self.state.token_flags = self.state.token_flags | tf.TOKEN_FLAGS_CONTAINS_INVALID_ESCAPE
+                if ((flags & ESCAPE_FLAGS_REPORT_INVALID_ESCAPE_ERRORS) != 0) {
+                    const code = parse_uint_base(self.text[start + 1..self.state.pos], 8)
+                    if ((flags & ESCAPE_FLAGS_REGULAR_EXPRESSION) != 0 and (flags & ESCAPE_FLAGS_ATOM_ESCAPE) == 0) {
+                        self.error_at_arg(a, dmsg.OCTAL_ESCAPE_SEQUENCES_AND_BACKREFERENCES_ARE_NOT_ALLOWED_IN_A_CHARACTER_CLASS_IF_THIS_WAS_INTENDED_AS_AN_ESCAPE_SEQUENCE_USE_THE_SYNTAX_0_INSTEAD, start, self.state.pos - start, format_hex_escape(a, code))
+                    } else {
+                        self.error_at_arg(a, dmsg.OCTAL_ESCAPE_SEQUENCES_ARE_NOT_ALLOWED_USE_THE_SYNTAX_0, start, self.state.pos - start, format_hex_escape(a, code))
+                    }
+                    su.append_utf8_rune(a, &out, @as(i32, code))
+                    return out
+                }
+                a.append_str(&out, self.text[start..self.state.pos])
+                return out
+            }
+            '8', '9' => {
+                self.state.token_flags = self.state.token_flags | tf.TOKEN_FLAGS_CONTAINS_INVALID_ESCAPE
+                if ((flags & ESCAPE_FLAGS_REPORT_INVALID_ESCAPE_ERRORS) != 0) {
+                    if ((flags & ESCAPE_FLAGS_REGULAR_EXPRESSION) != 0 and (flags & ESCAPE_FLAGS_ATOM_ESCAPE) == 0) {
+                        self.error_at(a, dmsg.DECIMAL_ESCAPE_SEQUENCES_AND_BACKREFERENCES_ARE_NOT_ALLOWED_IN_A_CHARACTER_CLASS, start, self.state.pos - start)
+                    } else {
+                        const esc_text = self.text[start..self.state.pos]
+                        self.error_at_arg(a, dmsg.ESCAPE_SEQUENCE_0_IS_NOT_ALLOWED, start, self.state.pos - start, esc_text)
+                    }
+                    a.push(&out, @as(u8, ch))
+                    return out
+                }
+                a.append_str(&out, self.text[start..self.state.pos])
+                return out
+            }
+            'b' => {
+                a.push(&out, 0x08)
+                return out
+            }
+            't' => {
+                a.push(&out, '\t')
+                return out
+            }
+            'n' => {
+                a.push(&out, '\n')
+                return out
+            }
+            'v' => {
+                a.push(&out, 0x0B)
+                return out
+            }
+            'f' => {
+                a.push(&out, 0x0C)
+                return out
+            }
+            'r' => {
+                a.push(&out, '\r')
+                return out
+            }
+            '\'' => {
+                a.push(&out, '\'')
+                return out
+            }
+            '"' => {
+                a.push(&out, '"')
+                return out
+            }
+            'u' => {
+                const extended = self.char() == '{'
+                self.state.pos = self.state.pos - 2
+                const cp = self.scan_unicode_escape(a, (flags & ESCAPE_FLAGS_REPORT_INVALID_ESCAPE_ERRORS) != 0)
+                if (extended) {
+                    if ((flags & ESCAPE_FLAGS_ALLOW_EXTENDED_UNICODE_ESCAPE) == 0) {
+                        self.state.token_flags = self.state.token_flags | tf.TOKEN_FLAGS_CONTAINS_INVALID_ESCAPE
+                        if ((flags & ESCAPE_FLAGS_REPORT_INVALID_ESCAPE_ERRORS) != 0) {
+                            self.error_at(a, dmsg.UNICODE_ESCAPE_SEQUENCES_ARE_ONLY_AVAILABLE_WHEN_THE_UNICODE_U_FLAG_OR_THE_UNICODE_SETS_V_FLAG_IS_SET, start, self.state.pos - start)
+                        }
+                    }
+                    if (cp < 0) {
+                        a.append_str(&out, self.text[start..self.state.pos])
+                        return out
+                    }
+                    if ((flags & ESCAPE_FLAGS_REGULAR_EXPRESSION) == 0 and su.is_high_surrogate(cp)) {
+                        const combined = self.scan_low_surrogate_escape(a, cp)
+                        if (combined.ok) {
+                            su.append_utf8_rune(a, &out, combined.r)
+                            return out
+                        }
+                    }
+                    su.append_js_string_rune(a, &out, cp)
+                    return out
+                }
+                if (cp < 0) {
+                    a.append_str(&out, self.text[start..self.state.pos])
+                    return out
+                } else if (su.is_high_surrogate(cp)) {
+                    if ((flags & ESCAPE_FLAGS_REGULAR_EXPRESSION) == 0) {
+                        const combined = self.scan_low_surrogate_escape(a, cp)
+                        if (combined.ok) {
+                            su.append_utf8_rune(a, &out, combined.r)
+                            return out
+                        }
+                    } else if ((flags & ESCAPE_FLAGS_ANY_UNICODE_MODE) != 0 and
+                        self.char() == '\\' and self.char_at(1) == 'u' and self.char_at(2) != '{') {
+                        const saved_pos = self.state.pos
+                        const next_cp = self.scan_unicode_escape(a, (flags & ESCAPE_FLAGS_REPORT_INVALID_ESCAPE_ERRORS) != 0)
+                        if (su.is_low_surrogate(next_cp)) {
+                            su.append_utf8_rune(a, &out, su.surrogate_pair_to_code_point(cp, next_cp))
+                            return out
+                        }
+                        self.state.pos = saved_pos
+                    }
+                }
+                su.append_js_string_rune(a, &out, cp)
+                return out
+            }
+            'x' => {
+                while (self.state.pos < start + 4) {
+                    if (!su.is_hex_digit(self.char())) {
+                        self.state.token_flags = self.state.token_flags | tf.TOKEN_FLAGS_CONTAINS_INVALID_ESCAPE
+                        if ((flags & ESCAPE_FLAGS_REPORT_INVALID_ESCAPE_ERRORS) != 0) {
+                            self.error_(a, dmsg.HEXADECIMAL_DIGIT_EXPECTED)
+                        }
+                        a.append_str(&out, self.text[start..self.state.pos])
+                        return out
+                    }
+                    self.state.pos = self.state.pos + 1
+                }
+                self.state.token_flags = self.state.token_flags | tf.TOKEN_FLAGS_HEX_ESCAPE
+                const escaped_val = parse_uint_base(self.text[start + 2..self.state.pos], 16)
+                su.append_utf8_rune(a, &out, @as(i32, escaped_val))
+                return out
+            }
+            '\r' => {
+                if (self.char() == '\n') {
+                    self.state.pos = self.state.pos + 1
+                }
+                return out
+            }
+            '\n' => {
+                return out
+            }
+            else => {
+                if (ch >= 0x80) {
+                    self.state.pos = self.state.pos - 1
+                    const d = su.decode_rune(self.text[self.state.pos..self.end])
+                    ch = d.r
+                    self.state.pos = self.state.pos + d.size
+                }
+                if (ch == 0x2028 or ch == 0x2029) {
+                    return out
+                }
+                if ((flags & ESCAPE_FLAGS_ANY_UNICODE_MODE) != 0 or
+                    ((flags & ESCAPE_FLAGS_REGULAR_EXPRESSION) != 0 and (flags & ESCAPE_FLAGS_ANNEX_B) == 0 and tok.is_identifier_part(ch))) {
+                    self.error_at(a, dmsg.THIS_CHARACTER_CANNOT_BE_ESCAPED_IN_A_REGULAR_EXPRESSION, start, self.state.pos - start)
+                }
+                su.append_utf8_rune(a, &out, ch)
+                return out
+            }
+        }
+    }
+
+    fn scan_unicode_escape(inout self: Scanner, a: Allocator, should_emit_invalid_escape_error: bool) i32 {
+        self.state.pos = self.state.pos + 2
+        const start = self.state.pos
+        const extended = self.char() == '{'
+        var hex_digits = ""
+        if (extended) {
+            self.state.pos = self.state.pos + 1
+            hex_digits = self.scan_hex_digits(a, 1, true, false)
+        } else {
+            self.state.token_flags = self.state.token_flags | tf.TOKEN_FLAGS_UNICODE_ESCAPE
+            hex_digits = self.scan_hex_digits(a, 4, false, false)
+        }
+        if (@len(hex_digits) == 0) {
+            self.state.token_flags = self.state.token_flags | tf.TOKEN_FLAGS_CONTAINS_INVALID_ESCAPE
+            if (should_emit_invalid_escape_error) {
+                self.error_(a, dmsg.HEXADECIMAL_DIGIT_EXPECTED)
+            }
+            return -1
+        }
+        const hex_value = parse_uint_base(hex_digits, 16)
+        if (extended) {
+            var is_invalid = false
+            if (hex_value > 0x10FFFF) {
+                if (should_emit_invalid_escape_error) {
+                    self.error_at(a, dmsg.AN_EXTENDED_UNICODE_ESCAPE_VALUE_MUST_BE_BETWEEN_0X0_AND_0X10FFFF_INCLUSIVE, start + 1, self.state.pos - start - 1)
+                }
+                is_invalid = true
+            }
+            if (self.state.pos >= self.end) {
+                if (should_emit_invalid_escape_error) {
+                    self.error_(a, dmsg.UNEXPECTED_END_OF_TEXT)
+                }
+                is_invalid = true
+            } else if (self.char() == '}') {
+                self.state.pos = self.state.pos + 1
+            } else {
+                if (should_emit_invalid_escape_error) {
+                    self.error_(a, dmsg.UNTERMINATED_UNICODE_ESCAPE_SEQUENCE)
+                }
+                is_invalid = true
+            }
+            if (is_invalid) {
+                self.state.token_flags = self.state.token_flags | tf.TOKEN_FLAGS_CONTAINS_INVALID_ESCAPE
+                return -1
+            }
+            self.state.token_flags = self.state.token_flags | tf.TOKEN_FLAGS_EXTENDED_UNICODE_ESCAPE
+        }
+        return @as(i32, hex_value)
+    }
+
+    fn scan_low_surrogate_escape(inout self: Scanner, a: Allocator, high: i32) EscapeResult {
+        if (self.char() != '\\' or self.char_at(1) != 'u') {
+            return EscapeResult{ .r = 0, .ok = false }
+        }
+        const saved_pos = self.state.pos
+        const saved_flags = self.state.token_flags
+        const low = self.scan_unicode_escape(a, false)
+        if (su.is_low_surrogate(low)) {
+            return EscapeResult{ .r = su.surrogate_pair_to_code_point(high, low), .ok = true }
+        }
+        self.state.pos = saved_pos
+        self.state.token_flags = saved_flags
+        return EscapeResult{ .r = 0, .ok = false }
+    }
+
+    fn peek_unicode_escape(inout self: Scanner, a: Allocator) i32 {
+        if (self.char_at(1) == 'u') {
+            const save_pos = self.state.pos
+            const save_flags = self.state.token_flags
+            const cp = self.scan_unicode_escape(a, false)
+            self.state.pos = save_pos
+            self.state.token_flags = save_flags
+            return cp
+        }
+        return -1
+    }
+
+    fn scan_number(inout self: Scanner, a: Allocator) ast.Kind {
+        var start = self.state.pos
+        var fixed_part = ""
+        if (self.char() == '0') {
+            self.state.pos = self.state.pos + 1
+            if (self.char() == '_') {
+                self.state.token_flags = self.state.token_flags | tf.TOKEN_FLAGS_CONTAINS_SEPARATOR | tf.TOKEN_FLAGS_CONTAINS_INVALID_SEPARATOR
+                self.error_at(a, dmsg.NUMERIC_SEPARATORS_ARE_NOT_ALLOWED_HERE, self.state.pos, 1)
+                self.state.pos = start
+                fixed_part = self.scan_number_fragment(a)
+            } else {
+                const dr = self.scan_digits()
+                if (@len(dr.digits) == 0) {
+                    fixed_part = "0"
+                } else if (!dr.is_octal) {
+                    self.state.token_flags = self.state.token_flags | tf.TOKEN_FLAGS_CONTAINS_LEADING_ZERO
+                    fixed_part = dr.digits
+                } else {
+                    const val = parse_uint_base(dr.digits, 8)
+                    const dec = a.int_str(val)
+                    self.state.token_value = a.leak(dec)
+                    a.free(dec)
+                    self.state.token_flags = self.state.token_flags | tf.TOKEN_FLAGS_OCTAL
+                    const with_minus = self.state.token == ast.KIND_MINUS_TOKEN
+                    const literal = format_octal_literal(a, val, with_minus)
+                    if (with_minus) {
+                        start = start - 1
+                    }
+                    self.error_at_arg(a, dmsg.OCTAL_LITERALS_ARE_NOT_ALLOWED_USE_THE_SYNTAX_0, start, self.state.pos - start, literal)
+                    return ast.KIND_NUMERIC_LITERAL
+                }
+            }
+        } else {
+            fixed_part = self.scan_number_fragment(a)
+        }
+        const fixed_part_end = self.state.pos
+        var frac_part = ""
+        var exp_preamble = ""
+        var exp_part = ""
+        if (self.char() == '.') {
+            self.state.pos = self.state.pos + 1
+            frac_part = self.scan_number_fragment(a)
+        }
+        var end_ = self.state.pos
+        if (self.char() == 'E' or self.char() == 'e') {
+            self.state.pos = self.state.pos + 1
+            self.state.token_flags = self.state.token_flags | tf.TOKEN_FLAGS_SCIENTIFIC
+            if (self.char() == '+' or self.char() == '-') {
+                self.state.pos = self.state.pos + 1
+            }
+            const start_num_part = self.state.pos
+            exp_part = self.scan_number_fragment(a)
+            if (@len(exp_part) == 0) {
+                self.error_(a, dmsg.DIGIT_EXPECTED)
+            } else {
+                exp_preamble = self.text[end_..start_num_part]
+                end_ = self.state.pos
+            }
+        }
+        if ((self.state.token_flags & tf.TOKEN_FLAGS_CONTAINS_SEPARATOR) != 0) {
+            var b: Buf(u8) = .empty
+            defer a.free(b)
+            a.append_str(&b, fixed_part)
+            if (@len(frac_part) > 0) {
+                a.push(&b, '.')
+                a.append_str(&b, frac_part)
+            }
+            if (@len(exp_part) > 0) {
+                a.append_str(&b, exp_preamble)
+                a.append_str(&b, exp_part)
+            }
+            self.state.token_value = a.leak(b)
+        } else {
+            self.state.token_value = self.text[start..end_]
+        }
+        if ((self.state.token_flags & tf.TOKEN_FLAGS_CONTAINS_LEADING_ZERO) != 0) {
+            self.error_at(a, dmsg.DECIMALS_WITH_LEADING_ZEROS_ARE_NOT_ALLOWED, start, self.state.pos - start)
+            const s = jsstr.to_string(a, jsstr.from_string(a, self.state.token_value))
+            self.state.token_value = a.leak(s)
+            a.free(s)
+            return ast.KIND_NUMERIC_LITERAL
+        }
+        var result = ast.KIND_NUMERIC_LITERAL
+        if (fixed_part_end == self.state.pos) {
+            result = self.scan_big_int_suffix(a)
+        } else {
+            const s = jsstr.to_string(a, jsstr.from_string(a, self.state.token_value))
+            if (s != self.state.token_value) {
+                self.state.token_value = a.leak(s)
+            }
+            a.free(s)
+            result = ast.KIND_NUMERIC_LITERAL
+        }
+        const d = self.char_and_size()
+        if (d.size > 0 and tok.is_identifier_start(d.r)) {
+            const id_start = self.state.pos
+            const ident = self.scan_identifier_parts(a, IDENTIFIER_VARIANT_STANDARD)
+            if (result != ast.KIND_BIG_INT_LITERAL and @len(ident) == 1 and self.text[id_start] == 'n') {
+                if ((self.state.token_flags & tf.TOKEN_FLAGS_SCIENTIFIC) != 0) {
+                    self.error_at(a, dmsg.A_BIGINT_LITERAL_CANNOT_USE_EXPONENTIAL_NOTATION, start, self.state.pos - start)
+                    return result
+                }
+                if (fixed_part_end < id_start) {
+                    self.error_at(a, dmsg.A_BIGINT_LITERAL_MUST_BE_AN_INTEGER, start, self.state.pos - start)
+                    return result
+                }
+            }
+            self.error_at(a, dmsg.AN_IDENTIFIER_OR_KEYWORD_CANNOT_IMMEDIATELY_FOLLOW_A_NUMERIC_LITERAL, id_start, self.state.pos - id_start)
+            self.state.pos = id_start
+        }
+        return result
+    }
+
+    fn scan_number_fragment(inout self: Scanner, a: Allocator) str {
+        var start = self.state.pos
+        var allow_sep = false
+        var prev_sep = false
+        var result: Buf(u8) = .empty
+        defer a.free(result)
+        while (true) {
+            const before = self.state.pos
+            while (self.state.pos < self.end) {
+                const b = self.text[self.state.pos]
+                if (b < '0' or b > '9') {
+                    break
+                }
+                self.state.pos = self.state.pos + 1
+            }
+            if (self.state.pos > before) {
+                allow_sep = true
+                prev_sep = false
+            }
+            if (self.char() == '_') {
+                self.state.token_flags = self.state.token_flags | tf.TOKEN_FLAGS_CONTAINS_SEPARATOR
+                if (allow_sep) {
+                    allow_sep = false
+                    prev_sep = true
+                    a.append_str(&result, self.text[start..self.state.pos])
+                } else {
+                    self.state.token_flags = self.state.token_flags | tf.TOKEN_FLAGS_CONTAINS_INVALID_SEPARATOR
+                    if (prev_sep) {
+                        self.error_at(a, dmsg.MULTIPLE_CONSECUTIVE_NUMERIC_SEPARATORS_ARE_NOT_PERMITTED, self.state.pos, 1)
+                    } else {
+                        self.error_at(a, dmsg.NUMERIC_SEPARATORS_ARE_NOT_ALLOWED_HERE, self.state.pos, 1)
+                    }
+                }
+                self.state.pos = self.state.pos + 1
+                start = self.state.pos
+                continue
+            }
+            break
+        }
+        if (prev_sep) {
+            self.state.token_flags = self.state.token_flags | tf.TOKEN_FLAGS_CONTAINS_INVALID_SEPARATOR
+            self.error_at(a, dmsg.NUMERIC_SEPARATORS_ARE_NOT_ALLOWED_HERE, self.state.pos - 1, 1)
+        }
+        if (@len(result) == 0) {
+            return self.text[start..self.state.pos]
+        }
+        a.append_str(&result, self.text[start..self.state.pos])
+        return a.leak(result)
+    }
+
+    fn scan_digits(inout self: Scanner) DigitsResult {
+        const start = self.state.pos
+        var is_octal = true
+        while (su.is_digit(self.char())) {
+            if (!su.is_octal_digit(self.char())) {
+                is_octal = false
+            }
+            self.state.pos = self.state.pos + 1
+        }
+        return DigitsResult{ .digits = self.text[start..self.state.pos], .is_octal = is_octal }
+    }
+
+    fn scan_hex_digits(inout self: Scanner, a: Allocator, min_count: i64, scan_as_many_as_possible: bool, can_have_separators: bool) str {
+        var digit_count: i64 = 0
+        const start = self.state.pos
+        var allow_sep = false
+        var prev_sep = false
+        while (digit_count < min_count or scan_as_many_as_possible) {
+            const ch = self.char()
+            if (su.is_hex_digit(ch)) {
+                allow_sep = can_have_separators
+                prev_sep = false
+                digit_count = digit_count + 1
+            } else if (can_have_separators and ch == '_') {
+                self.state.token_flags = self.state.token_flags | tf.TOKEN_FLAGS_CONTAINS_SEPARATOR
+                if (allow_sep) {
+                    allow_sep = false
+                    prev_sep = true
+                } else if (prev_sep) {
+                    self.error_at(a, dmsg.MULTIPLE_CONSECUTIVE_NUMERIC_SEPARATORS_ARE_NOT_PERMITTED, self.state.pos, 1)
+                } else {
+                    self.error_at(a, dmsg.NUMERIC_SEPARATORS_ARE_NOT_ALLOWED_HERE, self.state.pos, 1)
+                }
+            } else {
+                break
+            }
+            self.state.pos = self.state.pos + 1
+        }
+        if (prev_sep) {
+            self.error_at(a, dmsg.NUMERIC_SEPARATORS_ARE_NOT_ALLOWED_HERE, self.state.pos - 1, 1)
+        }
+        if (digit_count < min_count) {
+            return ""
+        }
+        const raw = self.text[start..self.state.pos]
+        var needs_norm = false
+        var i: i64 = 0
+        while (i < @len(raw)) {
+            const b = raw[i]
+            if (b == '_' or (b >= 'A' and b <= 'F')) {
+                needs_norm = true
+                break
+            }
+            i = i + 1
+        }
+        if (!needs_norm) {
+            return raw
+        }
+        var b: Buf(u8) = .empty
+        defer a.free(b)
+        i = 0
+        while (i < @len(raw)) {
+            const c = raw[i]
+            if (c != '_') {
+                if (c >= 'A' and c <= 'F') {
+                    a.push(&b, c + 32)
+                } else {
+                    a.push(&b, c)
+                }
+            }
+            i = i + 1
+        }
+        return a.leak(b)
+    }
+
+    fn scan_binary_or_octal_digits(inout self: Scanner, a: Allocator, base: i32) str {
+        var sb: Buf(u8) = .empty
+        defer a.free(sb)
+        var allow_sep = false
+        var prev_sep = false
+        while (true) {
+            const ch = self.char()
+            if (su.is_digit(ch) and (ch - '0') < base) {
+                a.push(&sb, @as(u8, ch))
+                allow_sep = true
+                prev_sep = false
+            } else if (ch == '_') {
+                self.state.token_flags = self.state.token_flags | tf.TOKEN_FLAGS_CONTAINS_SEPARATOR
+                if (allow_sep) {
+                    allow_sep = false
+                    prev_sep = true
+                } else if (prev_sep) {
+                    self.error_at(a, dmsg.MULTIPLE_CONSECUTIVE_NUMERIC_SEPARATORS_ARE_NOT_PERMITTED, self.state.pos, 1)
+                } else {
+                    self.error_at(a, dmsg.NUMERIC_SEPARATORS_ARE_NOT_ALLOWED_HERE, self.state.pos, 1)
+                }
+            } else {
+                break
+            }
+            self.state.pos = self.state.pos + 1
+        }
+        if (prev_sep) {
+            self.error_at(a, dmsg.NUMERIC_SEPARATORS_ARE_NOT_ALLOWED_HERE, self.state.pos - 1, 1)
+        }
+        return a.leak(sb)
+    }
+
+    fn scan_big_int_suffix(inout self: Scanner, a: Allocator) ast.Kind {
+        if (self.char() == 'n') {
+            var b: Buf(u8) = .empty
+            defer a.free(b)
+            a.append_str(&b, self.state.token_value)
+            a.push(&b, 'n')
+            if ((self.state.token_flags & tf.TOKEN_FLAGS_BINARY_OR_OCTAL_SPECIFIER) != 0) {
+                const parsed = pbi.parse_pseudo_big_int(a, b)
+                defer a.free(parsed)
+                var b2: Buf(u8) = .empty
+                defer a.free(b2)
+                a.append_str(&b2, parsed)
+                a.push(&b2, 'n')
+                self.state.token_value = a.leak(b2)
+            } else {
+                self.state.token_value = a.leak(b)
+            }
+            self.state.pos = self.state.pos + 1
+            return ast.KIND_BIG_INT_LITERAL
+        }
+        const s = jsstr.to_string(a, jsstr.from_string(a, self.state.token_value))
+        if (s != self.state.token_value) {
+            self.state.token_value = a.leak(s)
+        }
+        a.free(s)
+        return ast.KIND_NUMERIC_LITERAL
+    }
+
+    fn scan_invalid_character(inout self: Scanner, a: Allocator) void {
+        const d = self.char_and_size()
+        self.error_at(a, dmsg.INVALID_CHARACTER, self.state.pos, d.size)
+        self.state.pos = self.state.pos + d.size
+        self.state.token = ast.KIND_UNKNOWN
+    }
+}
+
+fn new_scanner() Scanner {
+    return Scanner{
+        .text = "",
+        .end = 0,
+        .language_variant = core_lv.LANGUAGE_VARIANT_STANDARD,
+        .script_target = core_st.SCRIPT_TARGET_NONE,
+        .skip_trivia = true,
+        .record_errors = false,
+        .state = empty_state(),
+        .comment_directives = .empty,
+        .errors = .empty,
+    }
+}

@@ -1,0 +1,13 @@
+// Port of CommentDirective and CommentDirectiveKind from tsc/internal/ast/ast.go.
+const text = @import("../core/text.egg")
+
+const CommentDirectiveKind = distinct i32
+
+const COMMENT_DIRECTIVE_KIND_UNKNOWN: CommentDirectiveKind = 0
+const COMMENT_DIRECTIVE_KIND_EXPECT_ERROR: CommentDirectiveKind = 1
+const COMMENT_DIRECTIVE_KIND_IGNORE: CommentDirectiveKind = 2
+
+const CommentDirective = struct {
+    loc: text.TextRange
+    kind: CommentDirectiveKind
+}

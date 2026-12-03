@@ -209,6 +209,32 @@ fn decode_rune(s: []u8) DecodedRune {
     return DecodedRune{ .r = cp, .size = size }
 }
 
+// Go's utf8.DecodeLastRuneInString: returns (RUNE_ERROR, 0) for empty string,
+// (RUNE_ERROR, 1) for invalid trailing UTF-8, or (cp, size) for valid UTF-8.
+fn decode_last_rune(s: []u8) DecodedRune {
+    const end = @len(s)
+    if (end == 0) {
+        return DecodedRune{ .r = RUNE_ERROR, .size = 0 }
+    }
+    const last = s[end - 1]
+    if (last < 0x80) {
+        return DecodedRune{ .r = @as(i32, last), .size = 1 }
+    }
+    var lim = end - 4
+    if (lim < 0) {
+        lim = 0
+    }
+    var start = end - 1
+    while (start > lim and (s[start] & 0xC0) == 0x80) {
+        start = start - 1
+    }
+    const d = decode_rune(s[start..end])
+    if (start + d.size != end) {
+        return DecodedRune{ .r = RUNE_ERROR, .size = 1 }
+    }
+    return d
+}
+
 // Appends the UTF-8 encoding of r, matching Go's utf8.EncodeRune / string(r):
 // out-of-range and surrogate runes are encoded as U+FFFD.
 fn append_utf8_rune(a: Allocator, inout out: Buf(u8), r: i32) void {

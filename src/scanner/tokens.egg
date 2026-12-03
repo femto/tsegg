@@ -1,0 +1,494 @@
+// Keyword/token lookup tables, identifier character checks, trivia skipping,
+// merge conflict markers and shebang helpers from tsc/internal/scanner/scanner.go.
+uses alloc
+
+const ast = @import("../ast/kind_generated.egg")
+const core_lv = @import("../core/languagevariant.egg")
+const su = @import("../stringutil/util.egg")
+const id = @import("../stringutil/identifier.egg")
+
+const TokenEntry = struct {
+    text: str
+    kind: ast.Kind
+}
+
+fn build_keywords(a: Allocator) Buf(TokenEntry) {
+    var b: Buf(TokenEntry) = .empty
+    // Sorted lexicographically by text for binary search.
+    a.push(&b, TokenEntry{ .text = "abstract", .kind = ast.KIND_ABSTRACT_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "accessor", .kind = ast.KIND_ACCESSOR_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "any", .kind = ast.KIND_ANY_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "as", .kind = ast.KIND_AS_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "assert", .kind = ast.KIND_ASSERT_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "asserts", .kind = ast.KIND_ASSERTS_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "async", .kind = ast.KIND_ASYNC_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "await", .kind = ast.KIND_AWAIT_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "bigint", .kind = ast.KIND_BIG_INT_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "boolean", .kind = ast.KIND_BOOLEAN_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "break", .kind = ast.KIND_BREAK_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "case", .kind = ast.KIND_CASE_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "catch", .kind = ast.KIND_CATCH_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "class", .kind = ast.KIND_CLASS_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "const", .kind = ast.KIND_CONST_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "constructor", .kind = ast.KIND_CONSTRUCTOR_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "continue", .kind = ast.KIND_CONTINUE_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "debugger", .kind = ast.KIND_DEBUGGER_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "declare", .kind = ast.KIND_DECLARE_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "default", .kind = ast.KIND_DEFAULT_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "defer", .kind = ast.KIND_DEFER_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "delete", .kind = ast.KIND_DELETE_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "do", .kind = ast.KIND_DO_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "else", .kind = ast.KIND_ELSE_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "enum", .kind = ast.KIND_ENUM_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "export", .kind = ast.KIND_EXPORT_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "extends", .kind = ast.KIND_EXTENDS_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "false", .kind = ast.KIND_FALSE_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "finally", .kind = ast.KIND_FINALLY_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "for", .kind = ast.KIND_FOR_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "from", .kind = ast.KIND_FROM_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "function", .kind = ast.KIND_FUNCTION_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "get", .kind = ast.KIND_GET_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "global", .kind = ast.KIND_GLOBAL_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "if", .kind = ast.KIND_IF_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "immediate", .kind = ast.KIND_IMMEDIATE_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "implements", .kind = ast.KIND_IMPLEMENTS_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "import", .kind = ast.KIND_IMPORT_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "in", .kind = ast.KIND_IN_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "infer", .kind = ast.KIND_INFER_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "instanceof", .kind = ast.KIND_INSTANCE_OF_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "interface", .kind = ast.KIND_INTERFACE_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "intrinsic", .kind = ast.KIND_INTRINSIC_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "is", .kind = ast.KIND_IS_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "keyof", .kind = ast.KIND_KEY_OF_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "let", .kind = ast.KIND_LET_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "module", .kind = ast.KIND_MODULE_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "namespace", .kind = ast.KIND_NAMESPACE_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "never", .kind = ast.KIND_NEVER_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "new", .kind = ast.KIND_NEW_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "null", .kind = ast.KIND_NULL_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "number", .kind = ast.KIND_NUMBER_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "object", .kind = ast.KIND_OBJECT_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "of", .kind = ast.KIND_OF_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "out", .kind = ast.KIND_OUT_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "override", .kind = ast.KIND_OVERRIDE_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "package", .kind = ast.KIND_PACKAGE_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "private", .kind = ast.KIND_PRIVATE_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "protected", .kind = ast.KIND_PROTECTED_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "public", .kind = ast.KIND_PUBLIC_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "readonly", .kind = ast.KIND_READONLY_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "require", .kind = ast.KIND_REQUIRE_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "return", .kind = ast.KIND_RETURN_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "satisfies", .kind = ast.KIND_SATISFIES_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "set", .kind = ast.KIND_SET_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "source", .kind = ast.KIND_SOURCE_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "static", .kind = ast.KIND_STATIC_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "string", .kind = ast.KIND_STRING_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "super", .kind = ast.KIND_SUPER_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "switch", .kind = ast.KIND_SWITCH_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "symbol", .kind = ast.KIND_SYMBOL_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "this", .kind = ast.KIND_THIS_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "throw", .kind = ast.KIND_THROW_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "true", .kind = ast.KIND_TRUE_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "try", .kind = ast.KIND_TRY_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "type", .kind = ast.KIND_TYPE_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "typeof", .kind = ast.KIND_TYPE_OF_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "undefined", .kind = ast.KIND_UNDEFINED_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "unique", .kind = ast.KIND_UNIQUE_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "unknown", .kind = ast.KIND_UNKNOWN_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "using", .kind = ast.KIND_USING_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "var", .kind = ast.KIND_VAR_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "void", .kind = ast.KIND_VOID_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "while", .kind = ast.KIND_WHILE_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "with", .kind = ast.KIND_WITH_KEYWORD })
+    a.push(&b, TokenEntry{ .text = "yield", .kind = ast.KIND_YIELD_KEYWORD })
+    return b
+}
+
+fn build_punctuators(a: Allocator) Buf(TokenEntry) {
+    var b: Buf(TokenEntry) = .empty
+    // Sorted lexicographically by text for binary search.
+    a.push(&b, TokenEntry{ .text = "!", .kind = ast.KIND_EXCLAMATION_TOKEN })
+    a.push(&b, TokenEntry{ .text = "!=", .kind = ast.KIND_EXCLAMATION_EQUALS_TOKEN })
+    a.push(&b, TokenEntry{ .text = "!==", .kind = ast.KIND_EXCLAMATION_EQUALS_EQUALS_TOKEN })
+    a.push(&b, TokenEntry{ .text = "#", .kind = ast.KIND_HASH_TOKEN })
+    a.push(&b, TokenEntry{ .text = "%", .kind = ast.KIND_PERCENT_TOKEN })
+    a.push(&b, TokenEntry{ .text = "%=", .kind = ast.KIND_PERCENT_EQUALS_TOKEN })
+    a.push(&b, TokenEntry{ .text = "&", .kind = ast.KIND_AMPERSAND_TOKEN })
+    a.push(&b, TokenEntry{ .text = "&&", .kind = ast.KIND_AMPERSAND_AMPERSAND_TOKEN })
+    a.push(&b, TokenEntry{ .text = "&&=", .kind = ast.KIND_AMPERSAND_AMPERSAND_EQUALS_TOKEN })
+    a.push(&b, TokenEntry{ .text = "&=", .kind = ast.KIND_AMPERSAND_EQUALS_TOKEN })
+    a.push(&b, TokenEntry{ .text = "(", .kind = ast.KIND_OPEN_PAREN_TOKEN })
+    a.push(&b, TokenEntry{ .text = ")", .kind = ast.KIND_CLOSE_PAREN_TOKEN })
+    a.push(&b, TokenEntry{ .text = "*", .kind = ast.KIND_ASTERISK_TOKEN })
+    a.push(&b, TokenEntry{ .text = "**", .kind = ast.KIND_ASTERISK_ASTERISK_TOKEN })
+    a.push(&b, TokenEntry{ .text = "**=", .kind = ast.KIND_ASTERISK_ASTERISK_EQUALS_TOKEN })
+    a.push(&b, TokenEntry{ .text = "*=", .kind = ast.KIND_ASTERISK_EQUALS_TOKEN })
+    a.push(&b, TokenEntry{ .text = "+", .kind = ast.KIND_PLUS_TOKEN })
+    a.push(&b, TokenEntry{ .text = "++", .kind = ast.KIND_PLUS_PLUS_TOKEN })
+    a.push(&b, TokenEntry{ .text = "+=", .kind = ast.KIND_PLUS_EQUALS_TOKEN })
+    a.push(&b, TokenEntry{ .text = ",", .kind = ast.KIND_COMMA_TOKEN })
+    a.push(&b, TokenEntry{ .text = "-", .kind = ast.KIND_MINUS_TOKEN })
+    a.push(&b, TokenEntry{ .text = "--", .kind = ast.KIND_MINUS_MINUS_TOKEN })
+    a.push(&b, TokenEntry{ .text = "-=", .kind = ast.KIND_MINUS_EQUALS_TOKEN })
+    a.push(&b, TokenEntry{ .text = ".", .kind = ast.KIND_DOT_TOKEN })
+    a.push(&b, TokenEntry{ .text = "...", .kind = ast.KIND_DOT_DOT_DOT_TOKEN })
+    a.push(&b, TokenEntry{ .text = "/", .kind = ast.KIND_SLASH_TOKEN })
+    a.push(&b, TokenEntry{ .text = "/=", .kind = ast.KIND_SLASH_EQUALS_TOKEN })
+    a.push(&b, TokenEntry{ .text = ":", .kind = ast.KIND_COLON_TOKEN })
+    a.push(&b, TokenEntry{ .text = ";", .kind = ast.KIND_SEMICOLON_TOKEN })
+    a.push(&b, TokenEntry{ .text = "<", .kind = ast.KIND_LESS_THAN_TOKEN })
+    a.push(&b, TokenEntry{ .text = "</", .kind = ast.KIND_LESS_THAN_SLASH_TOKEN })
+    a.push(&b, TokenEntry{ .text = "<<", .kind = ast.KIND_LESS_THAN_LESS_THAN_TOKEN })
+    a.push(&b, TokenEntry{ .text = "<<=", .kind = ast.KIND_LESS_THAN_LESS_THAN_EQUALS_TOKEN })
+    a.push(&b, TokenEntry{ .text = "<=", .kind = ast.KIND_LESS_THAN_EQUALS_TOKEN })
+    a.push(&b, TokenEntry{ .text = "=", .kind = ast.KIND_EQUALS_TOKEN })
+    a.push(&b, TokenEntry{ .text = "==", .kind = ast.KIND_EQUALS_EQUALS_TOKEN })
+    a.push(&b, TokenEntry{ .text = "===", .kind = ast.KIND_EQUALS_EQUALS_EQUALS_TOKEN })
+    a.push(&b, TokenEntry{ .text = "=>", .kind = ast.KIND_EQUALS_GREATER_THAN_TOKEN })
+    a.push(&b, TokenEntry{ .text = ">", .kind = ast.KIND_GREATER_THAN_TOKEN })
+    a.push(&b, TokenEntry{ .text = ">=", .kind = ast.KIND_GREATER_THAN_EQUALS_TOKEN })
+    a.push(&b, TokenEntry{ .text = ">>", .kind = ast.KIND_GREATER_THAN_GREATER_THAN_TOKEN })
+    a.push(&b, TokenEntry{ .text = ">>=", .kind = ast.KIND_GREATER_THAN_GREATER_THAN_EQUALS_TOKEN })
+    a.push(&b, TokenEntry{ .text = ">>>", .kind = ast.KIND_GREATER_THAN_GREATER_THAN_GREATER_THAN_TOKEN })
+    a.push(&b, TokenEntry{ .text = ">>>=", .kind = ast.KIND_GREATER_THAN_GREATER_THAN_GREATER_THAN_EQUALS_TOKEN })
+    a.push(&b, TokenEntry{ .text = "?", .kind = ast.KIND_QUESTION_TOKEN })
+    a.push(&b, TokenEntry{ .text = "?.", .kind = ast.KIND_QUESTION_DOT_TOKEN })
+    a.push(&b, TokenEntry{ .text = "??", .kind = ast.KIND_QUESTION_QUESTION_TOKEN })
+    a.push(&b, TokenEntry{ .text = "??=", .kind = ast.KIND_QUESTION_QUESTION_EQUALS_TOKEN })
+    a.push(&b, TokenEntry{ .text = "@", .kind = ast.KIND_AT_TOKEN })
+    a.push(&b, TokenEntry{ .text = "[", .kind = ast.KIND_OPEN_BRACKET_TOKEN })
+    a.push(&b, TokenEntry{ .text = "]", .kind = ast.KIND_CLOSE_BRACKET_TOKEN })
+    a.push(&b, TokenEntry{ .text = "^", .kind = ast.KIND_CARET_TOKEN })
+    a.push(&b, TokenEntry{ .text = "^=", .kind = ast.KIND_CARET_EQUALS_TOKEN })
+    a.push(&b, TokenEntry{ .text = "`", .kind = ast.KIND_BACKTICK_TOKEN })
+    a.push(&b, TokenEntry{ .text = "{", .kind = ast.KIND_OPEN_BRACE_TOKEN })
+    a.push(&b, TokenEntry{ .text = "|", .kind = ast.KIND_BAR_TOKEN })
+    a.push(&b, TokenEntry{ .text = "|=", .kind = ast.KIND_BAR_EQUALS_TOKEN })
+    a.push(&b, TokenEntry{ .text = "||", .kind = ast.KIND_BAR_BAR_TOKEN })
+    a.push(&b, TokenEntry{ .text = "||=", .kind = ast.KIND_BAR_BAR_EQUALS_TOKEN })
+    a.push(&b, TokenEntry{ .text = "}", .kind = ast.KIND_CLOSE_BRACE_TOKEN })
+    a.push(&b, TokenEntry{ .text = "~", .kind = ast.KIND_TILDE_TOKEN })
+    return b
+}
+
+const KEYWORDS = comptime build_keywords(@comptimeAllocator())
+const PUNCTUATORS = comptime build_punctuators(@comptimeAllocator())
+
+fn build_token_to_text(a: Allocator) Buf(str) {
+    var b = a.alloc(@as(i64, ast.KIND_COUNT), "")
+    var i: i64 = 0
+    while (i < @len(KEYWORDS)) {
+        const e = KEYWORDS[i]
+        b[@as(i64, e.kind)] = e.text
+        i = i + 1
+    }
+    i = 0
+    while (i < @len(PUNCTUATORS)) {
+        const e = PUNCTUATORS[i]
+        b[@as(i64, e.kind)] = e.text
+        i = i + 1
+    }
+    return b
+}
+
+const TOKEN_TO_TEXT = comptime build_token_to_text(@comptimeAllocator())
+
+fn lookup_sorted(entries: []TokenEntry, s: []u8) ast.Kind {
+    var lo: i64 = 0
+    var hi: i64 = @len(entries)
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2
+        const t = entries[mid].text
+        if (s < t) {
+            hi = mid
+        } else if (s > t) {
+            lo = mid + 1
+        } else {
+            return entries[mid].kind
+        }
+    }
+    return ast.KIND_UNKNOWN
+}
+
+fn get_identifier_token(s: []u8) ast.Kind {
+    if (@len(s) >= 2 and @len(s) <= 12 and s[0] >= 'a' and s[0] <= 'z') {
+        const kw = lookup_sorted(KEYWORDS[0..], s)
+        if (kw != ast.KIND_UNKNOWN) {
+            return kw
+        }
+    }
+    return ast.KIND_IDENTIFIER
+}
+
+fn token_to_string(token: ast.Kind) str {
+    const i = @as(i64, token)
+    if (i >= 0 and i < @len(TOKEN_TO_TEXT)) {
+        return TOKEN_TO_TEXT[i]
+    }
+    return ""
+}
+
+fn string_to_token(s: []u8) ast.Kind {
+    const p = lookup_sorted(PUNCTUATORS[0..], s)
+    if (p != ast.KIND_UNKNOWN) {
+        return p
+    }
+    return lookup_sorted(KEYWORDS[0..], s)
+}
+
+fn token_is_identifier_or_keyword(token: ast.Kind) bool {
+    return token >= ast.KIND_IDENTIFIER
+}
+
+fn is_word_character(ch: i32) bool {
+    return su.is_ascii_letter(ch) or su.is_digit(ch) or ch == '_'
+}
+
+fn is_identifier_start(ch: i32) bool {
+    return su.is_ascii_letter(ch) or ch == '_' or ch == '$' or (ch >= 0x80 and id.is_unicode_identifier_start(ch))
+}
+
+fn is_identifier_part(ch: i32) bool {
+    return is_identifier_part_ex(ch, core_lv.LANGUAGE_VARIANT_STANDARD)
+}
+
+fn is_identifier_part_ex(ch: i32, language_variant: core_lv.LanguageVariant) bool {
+    return is_word_character(ch) or ch == '$' or
+        (ch >= 0x80 and id.is_unicode_identifier_part(ch)) or
+        (language_variant == core_lv.LANGUAGE_VARIANT_JSX and ch == '-')
+}
+
+fn is_valid_identifier(s: []u8) bool {
+    if (@len(s) == 0) {
+        return false
+    }
+    var i: i64 = 0
+    while (i < @len(s)) {
+        const d = su.decode_rune(s[i..])
+        if (i == 0) {
+            if (!is_identifier_start(d.r)) {
+                return false
+            }
+        } else {
+            if (!is_identifier_part(d.r)) {
+                return false
+            }
+        }
+        i = i + d.size
+    }
+    return true
+}
+
+const MERGE_CONFLICT_MARKER_LENGTH: i64 = 7
+const MAX_ASCII_CHARACTER: u8 = 127
+
+fn could_start_trivia(text: []u8, pos: i64) bool {
+    const ch = text[pos]
+    switch (ch) {
+        '\r', '\n', '\t', 0x0B, 0x0C, ' ', '/', '<', '|', '=', '>' => {
+            return true
+        }
+        '#' => {
+            return pos == 0
+        }
+        else => {
+            return ch > MAX_ASCII_CHARACTER
+        }
+    }
+}
+
+fn is_conflict_marker_trivia(text: []u8, pos: i64) bool {
+    if (pos < 0) {
+        @panic("pos < 0")
+    }
+    if (pos + 1 >= @len(text) or text[pos + 1] != text[pos]) {
+        return false
+    }
+    var at_line_start = pos == 0 or su.is_line_break(@as(i32, text[pos - 1]))
+    if (!at_line_start and pos >= 2) {
+        const prev = su.decode_last_rune(text[0..pos - 2])
+        at_line_start = su.is_line_break(prev.r)
+    }
+    if (at_line_start) {
+        const ch = text[pos]
+        if (pos + MERGE_CONFLICT_MARKER_LENGTH < @len(text)) {
+            var i: i64 = 0
+            while (i < MERGE_CONFLICT_MARKER_LENGTH) {
+                if (text[pos + i] != ch) {
+                    return false
+                }
+                i = i + 1
+            }
+            return ch == '=' or text[pos + MERGE_CONFLICT_MARKER_LENGTH] == ' '
+        }
+    }
+    return false
+}
+
+fn scan_conflict_marker_trivia_no_err(text: []u8, pos: i64) i64 {
+    var p = pos
+    var d = su.decode_rune(text[p..])
+    const length = @len(text)
+    if (d.r == '<' or d.r == '>') {
+        while (p < length and !su.is_line_break(d.r)) {
+            p = p + d.size
+            if (p < length) {
+                d = su.decode_rune(text[p..])
+            }
+        }
+    } else {
+        if (d.r != '|' and d.r != '=') {
+            @panic("Assertion failed: ch must be either '|' or '='")
+        }
+        while (p < length) {
+            const cur = text[p]
+            if ((cur == '=' or cur == '>') and @as(i32, cur) != d.r and is_conflict_marker_trivia(text, p)) {
+                break
+            }
+            p = p + 1
+        }
+    }
+    return p
+}
+
+fn is_shebang_trivia(text: []u8, pos: i64) bool {
+    if (@len(text) < 2) {
+        return false
+    }
+    if (pos != 0) {
+        @panic("Shebangs check must only be done at the start of the file")
+    }
+    return text[0] == '#' and text[1] == '!'
+}
+
+fn scan_shebang_trivia(text: []u8, pos: i64) i64 {
+    var p = pos + 2
+    while (p < @len(text)) {
+        const d = su.decode_rune(text[p..])
+        if (su.is_line_break(d.r)) {
+            break
+        }
+        p = p + d.size
+    }
+    return p
+}
+
+fn get_shebang(text: str) str {
+    if (!is_shebang_trivia(text, 0)) {
+        return ""
+    }
+    const end = scan_shebang_trivia(text, 0)
+    return text[0..end]
+}
+
+const SkipTriviaOptions = struct {
+    stop_after_line_break: bool
+    stop_at_comments: bool
+    in_jsdoc: bool
+}
+
+fn skip_trivia(text: []u8, pos: i64) i64 {
+    return skip_trivia_ex(text, pos, SkipTriviaOptions{
+        .stop_after_line_break = false,
+        .stop_at_comments = false,
+        .in_jsdoc = false,
+    })
+}
+
+fn skip_trivia_ex(text: []u8, start_pos: i64, options: SkipTriviaOptions) i64 {
+    if (start_pos < 0) {
+        return start_pos
+    }
+    var pos = start_pos
+    const text_len = @len(text)
+    var can_consume_star = false
+    while (true) {
+        if (pos >= text_len) {
+            return pos
+        }
+        const d = su.decode_rune(text[pos..])
+        switch (d.r) {
+            '\r' => {
+                if (pos + 1 < text_len and text[pos + 1] == '\n') {
+                    pos = pos + 1
+                }
+                pos = pos + 1
+                if (options.stop_after_line_break) {
+                    return pos
+                }
+                can_consume_star = options.in_jsdoc
+                continue
+            }
+            '\n' => {
+                pos = pos + 1
+                if (options.stop_after_line_break) {
+                    return pos
+                }
+                can_consume_star = options.in_jsdoc
+                continue
+            }
+            '\t', 0x0B, 0x0C, ' ' => {
+                pos = pos + 1
+                continue
+            }
+            '/' => {
+                if (!options.stop_at_comments and pos + 1 < text_len) {
+                    if (text[pos + 1] == '/') {
+                        pos = pos + 2
+                        while (pos < text_len) {
+                            const c2 = su.decode_rune(text[pos..])
+                            if (su.is_line_break(c2.r)) {
+                                break
+                            }
+                            pos = pos + c2.size
+                        }
+                        can_consume_star = false
+                        continue
+                    }
+                    if (text[pos + 1] == '*') {
+                        pos = pos + 2
+                        while (pos < text_len) {
+                            if (text[pos] == '*' and pos + 1 < text_len and text[pos + 1] == '/') {
+                                pos = pos + 2
+                                break
+                            }
+                            const c2 = su.decode_rune(text[pos..])
+                            pos = pos + c2.size
+                        }
+                        can_consume_star = false
+                        continue
+                    }
+                }
+            }
+            '<', '|', '=', '>' => {
+                if (is_conflict_marker_trivia(text, pos)) {
+                    pos = scan_conflict_marker_trivia_no_err(text, pos)
+                    can_consume_star = false
+                    continue
+                }
+            }
+            '#' => {
+                if (pos == 0 and is_shebang_trivia(text, pos)) {
+                    pos = scan_shebang_trivia(text, pos)
+                    can_consume_star = false
+                    continue
+                }
+            }
+            '*' => {
+                if (can_consume_star) {
+                    pos = pos + 1
+                    can_consume_star = false
+                    continue
+                }
+            }
+            else => {
+                if (d.r > @as(i32, MAX_ASCII_CHARACTER) and su.is_white_space_like(d.r)) {
+                    pos = pos + d.size
+                    continue
+                }
+            }
+        }
+        return pos
+    }
+    return pos
+}

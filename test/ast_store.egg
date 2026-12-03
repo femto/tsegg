@@ -1,13 +1,14 @@
-// Tests for generated AST node storage (AstStore, MultiArrayList headers,
-// NodeList, per-kind data stores).
-uses io, alloc
+// Self-checking unit test for generated AST node storage (AstStore,
+// MultiArrayList headers, NodeList, per-kind data stores). This exercises
+// Egg's id-based SoA layout directly (no Go goref counterpart).
+uses alloc
 
 const kind_gen = @import("tsegg/ast/kind_generated")
 const ast = @import("tsegg/ast/ast_generated")
 const nf = @import("tsegg/ast/nodeflags")
 const tf = @import("tsegg/ast/tokenflags")
 
-fn main(io: Io, a: Allocator) void {
+fn main(a: Allocator) void {
     var store = ast.new_ast_store(a)
     defer store.free(a)
 
@@ -54,11 +55,21 @@ fn main(io: Io, a: Allocator) void {
     }, nf.NODE_FLAGS_NONE, 0, 9)
     store.set_parent(expr_stmt, blk)
 
-    io.print("nodes: ", store.node_count())
-    io.print("id_x: ", store.kind(id_x).string(a), " text=", store.identifier(id_x).text, " parent=", @as(u32, store.parent(id_x)))
-    io.print("num_42: ", store.kind(num_42).string(a), " text=", store.numeric_literal(num_42).text, " loc=", store.pos(num_42), "..", store.end(num_42))
+    if (store.node_count() != 6) {
+        @panic("node_count")
+    }
+    if (store.kind(id_x) != kind_gen.KIND_IDENTIFIER or store.identifier(id_x).text != "x" or store.parent(id_x) != bin) {
+        @panic("id_x")
+    }
+    if (store.kind(num_42) != kind_gen.KIND_NUMERIC_LITERAL or store.numeric_literal(num_42).text != "42" or store.pos(num_42) != 4 or store.end(num_42) != 6) {
+        @panic("num_42")
+    }
     const bd = store.binary_expression(bin)
-    io.print("bin: ", store.kind(bin).string(a), " op=", store.kind(bd.operator_token).string(a), " left=", store.identifier(bd.left).text, " right=", store.numeric_literal(bd.right).text)
+    if (store.kind(bin) != kind_gen.KIND_BINARY_EXPRESSION or store.kind(bd.operator_token) != kind_gen.KIND_PLUS_TOKEN or bd.left != id_x or bd.right != num_42) {
+        @panic("bin")
+    }
     const blkd = store.block(blk)
-    io.print("block: ", store.kind(blk).string(a), " multi_line=", blkd.multi_line, " stmts=", store.node_list_len(blkd.statements), " first_kind=", store.kind(store.node_list_items(blkd.statements)[0]).string(a))
+    if (store.kind(blk) != kind_gen.KIND_BLOCK or !blkd.multi_line or store.node_list_len(blkd.statements) != 1 or store.node_list_items(blkd.statements)[0] != expr_stmt) {
+        @panic("block")
+    }
 }

@@ -1,0 +1,21 @@
+// Port of ScriptTarget from tsc/internal/core/options_generated.go.
+const ScriptTarget = distinct i32
+
+const SCRIPT_TARGET_NONE: ScriptTarget = 0
+const SCRIPT_TARGET_ES5: ScriptTarget = 1
+const SCRIPT_TARGET_ES2015: ScriptTarget = 2
+const SCRIPT_TARGET_ES2016: ScriptTarget = 3
+const SCRIPT_TARGET_ES2017: ScriptTarget = 4
+const SCRIPT_TARGET_ES2018: ScriptTarget = 5
+const SCRIPT_TARGET_ES2019: ScriptTarget = 6
+const SCRIPT_TARGET_ES2020: ScriptTarget = 7
+const SCRIPT_TARGET_ES2021: ScriptTarget = 8
+const SCRIPT_TARGET_ES2022: ScriptTarget = 9
+const SCRIPT_TARGET_ES2023: ScriptTarget = 10
+const SCRIPT_TARGET_ES2024: ScriptTarget = 11
+const SCRIPT_TARGET_ES2025: ScriptTarget = 12
+const SCRIPT_TARGET_ES2026: ScriptTarget = 13
+const SCRIPT_TARGET_ESNEXT: ScriptTarget = 99
+const SCRIPT_TARGET_JSON: ScriptTarget = 100
+const SCRIPT_TARGET_LATEST: ScriptTarget = SCRIPT_TARGET_ESNEXT
+const SCRIPT_TARGET_LATEST_STANDARD: ScriptTarget = SCRIPT_TARGET_ES2026

@@ -88,7 +88,15 @@ fn main(io: Io, a: Allocator) void {
         const raw = bad_utf8[i]
         const d1 = su.decode_rune(raw)
         const d2 = su.decode_js_string_rune(raw)
-        io.print("invalid utf8=", d1.r, ",", d1.size, " js=", d2.r, ",", d2.size)
+        const d3 = su.decode_last_rune(raw)
+        io.print("invalid utf8=", d1.r, ",", d1.size, " js=", d2.r, ",", d2.size, " last=", d3.r, ",", d3.size)
+        i = i + 1
+    }
+    const last_cases = [_]str{ "A", "a\u{00e9}", "a\u{20ac}", "a\u{1f600}", "a\x80" }
+    i = 0
+    while (i < @len(last_cases)) {
+        const dl = su.decode_last_rune(last_cases[i])
+        io.print("last ", dl.r, ",", dl.size)
         i = i + 1
     }
 

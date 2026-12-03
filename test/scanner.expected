@@ -1,0 +1,169 @@
+=== basic ===
+  KindExportKeyword [80..86] flags=393219 text="export" val="export"
+  KindConstKeyword [87..92] flags=0 text="const" val="const"
+  KindIdentifier [93..94] flags=0 text="x" val="x"
+  KindColonToken [94..95] flags=0 text=":" val="x"
+  KindNumberKeyword [96..102] flags=0 text="number" val="number"
+  KindEqualsToken [103..104] flags=0 text="=" val="number"
+  KindNumericLiteral [105..110] flags=512 text="1_000" val="1000"
+  KindPlusToken [111..112] flags=0 text="+" val="1000"
+  KindNumericLiteral [113..117] flags=64 text="0xFF" val="255"
+  KindPlusToken [118..119] flags=0 text="+" val="255"
+  KindNumericLiteral [120..126] flags=128 text="0b1010" val="10"
+  KindPlusToken [127..128] flags=0 text="+" val="10"
+  KindNumericLiteral [129..134] flags=256 text="0o755" val="493"
+  KindPlusToken [135..136] flags=0 text="+" val="493"
+  KindBigIntLiteral [137..140] flags=0 text="42n" val="42n"
+  KindPlusToken [141..142] flags=0 text="+" val="42n"
+  KindBigIntLiteral [143..150] flags=128 text="0b1010n" val="10n"
+  KindPlusToken [151..152] flags=0 text="+" val="10n"
+  KindBigIntLiteral [153..159] flags=256 text="0o755n" val="493n"
+  KindPlusToken [160..161] flags=0 text="+" val="493n"
+  KindBigIntLiteral [162..167] flags=64 text="0xFFn" val="0xffn"
+  KindSemicolonToken [167..168] flags=0 text=";" val="0xffn"
+  KindConstKeyword [169..174] flags=1 text="const" val="const"
+  KindIdentifier [175..176] flags=0 text="s" val="s"
+  KindEqualsToken [177..178] flags=0 text="=" val="s"
+  KindStringLiteral [179..216] flags=5128 text="\"a\\nb\\x41\\u0042\\u{1F600}\\uD83D\\uDE00\"" val="a\nbAB😀😀"
+  KindPlusToken [217..218] flags=0 text="+" val="a\nbAB😀😀"
+  KindStringLiteral [219..223] flags=65536 text="'hi'" val="hi"
+  KindSemicolonToken [223..224] flags=0 text=";" val="hi"
+  KindConstKeyword [225..230] flags=1 text="const" val="const"
+  KindIdentifier [231..239] flags=1024 text="id\\u0031" val="id1"
+  KindEqualsToken [240..241] flags=0 text="=" val="id1"
+  KindIdentifier [242..243] flags=0 text="a" val="a"
+  KindQuestionDotToken [243..245] flags=0 text="?." val="a"
+  KindIdentifier [245..246] flags=0 text="b" val="b"
+  KindQuestionQuestionToken [247..249] flags=0 text="??" val="b"
+  KindIdentifier [250..251] flags=0 text="c" val="c"
+  KindQuestionToken [251..252] flags=0 text="?" val="c"
+  KindNumericLiteral [252..254] flags=0 text=".1" val="0.1"
+  KindSemicolonToken [254..255] flags=0 text=";" val="0.1"
+  KindPrivateIdentifier [256..261] flags=1 text="#priv" val="#priv"
+  KindSemicolonToken [261..262] flags=0 text=";" val="#priv"
+  KindEndOfFile [263..263] flags=1 text="" val="#priv"
+  DIR kind=1 [20..44]
+=== operators ===
+  KindExclamationToken [0..1] flags=0 text="!" val=""
+  KindExclamationEqualsToken [2..4] flags=0 text="!=" val=""
+  KindExclamationEqualsEqualsToken [5..8] flags=0 text="!==" val=""
+  KindPercentToken [9..10] flags=0 text="%" val=""
+  KindPercentEqualsToken [11..13] flags=0 text="%=" val=""
+  KindAmpersandToken [14..15] flags=0 text="&" val=""
+  KindAmpersandAmpersandToken [16..18] flags=0 text="&&" val=""
+  KindAmpersandAmpersandEqualsToken [19..22] flags=0 text="&&=" val=""
+  KindAmpersandEqualsToken [23..25] flags=0 text="&=" val=""
+  KindOpenParenToken [26..27] flags=0 text="(" val=""
+  KindCloseParenToken [28..29] flags=0 text=")" val=""
+  KindAsteriskToken [30..31] flags=0 text="*" val=""
+  KindAsteriskEqualsToken [32..34] flags=0 text="*=" val=""
+  KindAsteriskAsteriskToken [35..37] flags=0 text="**" val=""
+  KindAsteriskAsteriskEqualsToken [38..41] flags=0 text="**=" val=""
+  KindPlusToken [42..43] flags=0 text="+" val=""
+  KindPlusEqualsToken [44..46] flags=0 text="+=" val=""
+  KindPlusPlusToken [47..49] flags=0 text="++" val=""
+  KindCommaToken [50..51] flags=0 text="," val=""
+  KindMinusToken [52..53] flags=0 text="-" val=""
+  KindMinusEqualsToken [54..56] flags=0 text="-=" val=""
+  KindMinusMinusToken [57..59] flags=0 text="--" val=""
+  KindDotToken [60..61] flags=0 text="." val=""
+  KindDotDotDotToken [62..65] flags=0 text="..." val=""
+  KindSlashToken [66..67] flags=0 text="/" val=""
+  KindSlashEqualsToken [68..70] flags=0 text="/=" val=""
+  KindColonToken [71..72] flags=0 text=":" val=""
+  KindSemicolonToken [73..74] flags=0 text=";" val=""
+  KindLessThanToken [75..76] flags=0 text="<" val=""
+  KindLessThanEqualsToken [77..79] flags=0 text="<=" val=""
+  KindLessThanLessThanToken [80..82] flags=0 text="<<" val=""
+  KindLessThanLessThanEqualsToken [83..86] flags=0 text="<<=" val=""
+  KindEqualsToken [87..88] flags=0 text="=" val=""
+  KindEqualsEqualsToken [89..91] flags=0 text="==" val=""
+  KindEqualsEqualsEqualsToken [92..95] flags=0 text="===" val=""
+  KindEqualsGreaterThanToken [96..98] flags=0 text="=>" val=""
+  KindGreaterThanToken [99..100] flags=0 text=">" val=""
+  KindQuestionToken [101..102] flags=0 text="?" val=""
+  KindQuestionDotToken [103..105] flags=0 text="?." val=""
+  KindQuestionQuestionToken [106..108] flags=0 text="??" val=""
+  KindQuestionQuestionEqualsToken [109..112] flags=0 text="??=" val=""
+  KindOpenBracketToken [113..114] flags=0 text="[" val=""
+  KindCloseBracketToken [115..116] flags=0 text="]" val=""
+  KindCaretToken [117..118] flags=0 text="^" val=""
+  KindCaretEqualsToken [119..121] flags=0 text="^=" val=""
+  KindOpenBraceToken [122..123] flags=0 text="{" val=""
+  KindBarToken [124..125] flags=0 text="|" val=""
+  KindBarEqualsToken [126..128] flags=0 text="|=" val=""
+  KindBarBarToken [129..131] flags=0 text="||" val=""
+  KindBarBarEqualsToken [132..135] flags=0 text="||=" val=""
+  KindCloseBraceToken [136..137] flags=0 text="}" val=""
+  KindTildeToken [138..139] flags=0 text="~" val=""
+  KindAtToken [140..141] flags=0 text="@" val=""
+  KindEndOfFile [141..141] flags=0 text="" val=""
+=== errors ===
+  ERR 1121 @0+4: Octal literals are not allowed. Use the syntax '0o777'.
+  KindNumericLiteral [0..4] flags=32 text="0777" val="511"
+  ERR 1489 @5+4: Decimals with leading zeros are not allowed.
+  KindNumericLiteral [5..9] flags=8192 text="0888" val="888"
+  ERR 6188 @11+1: Numeric separators are not allowed here.
+  KindNumericLiteral [10..13] flags=16896 text="0_1" val="1"
+  ERR 6189 @16+1: Multiple consecutive numeric separators are not permitted.
+  KindNumericLiteral [14..18] flags=16896 text="1__2" val="12"
+  ERR 6188 @20+1: Numeric separators are not allowed here.
+  KindNumericLiteral [19..21] flags=16896 text="1_" val="1"
+  ERR 1353 @22+4: A bigint literal must be an integer.
+  KindNumericLiteral [22..26] flags=0 text="1.5n" val="1.5"
+  ERR 1352 @27+4: A bigint literal cannot use exponential notation.
+  KindNumericLiteral [27..31] flags=16 text="1e2n" val="100"
+  ERR 1351 @35+3: An identifier or keyword cannot immediately follow a numeric literal.
+  KindNumericLiteral [32..35] flags=0 text="123" val="123"
+  KindIdentifier [35..38] flags=0 text="abc" val="abc"
+  ERR 1002 @46+0: Unterminated string literal.
+  KindStringLiteral [39..46] flags=4 text="\"unterm" val="unterm"
+  ERR 1487 @48+3: Octal escape sequences are not allowed. Use the syntax '\x01'.
+  KindStringLiteral [47..52] flags=2049 text="\"\\01\"" val="\x01"
+  ERR 1488 @54+2: Escape sequence '\8' is not allowed.
+  KindStringLiteral [53..57] flags=2048 text="\"\\8\"" val="8"
+  ERR 1125 @61+0: Hexadecimal digit expected.
+  KindStringLiteral [58..64] flags=2048 text="\"\\xZZ\"" val="\\xZZ"
+  ERR 1198 @69+6: An extended Unicode escape value must be between 0x0 and 0x10FFFF inclusive.
+  KindStringLiteral [65..77] flags=2048 text="\"\\u{110000}\"" val="\\u{110000}"
+  ERR 1010 @89+0: '*/' expected.
+  KindEndOfFile [89..89] flags=0 text="" val="\\u{110000}"
+=== trivia ===
+  KindWhitespaceTrivia [0..2] flags=0 text="  " val=""
+  KindSingleLineCommentTrivia [2..7] flags=0 text="// hi" val=""
+  KindNewLineTrivia [7..9] flags=1 text="\r\n" val=""
+  KindMultiLineCommentTrivia [9..16] flags=0 text="/* a */" val=""
+  KindWhitespaceTrivia [16..17] flags=0 text=" " val=""
+  KindIdentifier [17..18] flags=0 text="x" val="x"
+  KindEndOfFile [18..18] flags=0 text="" val="x"
+=== rescans ===
+lt: KindLessThanLessThanToken -> KindLessThanToken
+gt1: KindGreaterThanToken -> KindGreaterThanGreaterThanEqualsToken
+gt2: KindGreaterThanToken -> KindGreaterThanGreaterThanGreaterThanEqualsToken
+gt3: KindGreaterThanToken -> KindGreaterThanGreaterThanGreaterThanToken
+gt4: KindGreaterThanToken -> KindGreaterThanEqualsToken
+ae: KindAsteriskEqualsToken -> KindEqualsToken
+hash: KindPrivateIdentifier -> KindHashToken
+qq: KindQuestionQuestionToken -> KindQuestionToken
+tpl1: KindTemplateHead val="a"
+tpl2: KindTemplateMiddle val="b"
+tpl3: KindTemplateTail val="c"
+rx: KindRegularExpressionLiteral val="/ab[c/d]e/gi"
+=== jsx ===
+KindLessThanToken
+KindIdentifier my-el
+KindIdentifier attr
+KindEqualsToken
+KindStringLiteral a\nb
+KindGreaterThanToken
+KindJsxText hello 
+KindOpenBraceToken
+KindIdentifier x
+KindCloseBraceToken
+KindLessThanSlashToken
+=== helpers ===
+tok2str: const =>
+str2tok: KindConstKeyword KindEqualsGreaterThanToken KindUnknown
+validId: true false true false
+skip: 13
+shebang: #!/bin/sh

@@ -1,0 +1,168 @@
+// Scanner tests; test/scanner.expected is what the Go code prints
+// (tools/goref.sh scanner).
+uses io, alloc
+
+const ast = @import("tsegg/ast/kind_generated")
+const core_lv = @import("tsegg/core/languagevariant")
+const diag = @import("tsegg/diagnostics/diagnostics")
+const sc = @import("tsegg/scanner/scanner")
+const tok = @import("tsegg/scanner/tokens")
+
+const HEX_LOWER = "0123456789abcdef"
+
+fn go_quote(a: Allocator, s: []u8) Buf(u8) {
+    var out: Buf(u8) = .empty
+    a.push(&out, '"')
+    var i: i64 = 0
+    while (i < @len(s)) {
+        const b = s[i]
+        switch (b) {
+            '"' => {
+                a.append_str(&out, "\\\"")
+            }
+            '\\' => {
+                a.append_str(&out, "\\\\")
+            }
+            '\n' => {
+                a.append_str(&out, "\\n")
+            }
+            '\r' => {
+                a.append_str(&out, "\\r")
+            }
+            '\t' => {
+                a.append_str(&out, "\\t")
+            }
+            else => {
+                if (b >= 0x20 and b <= 0x7E) {
+                    a.push(&out, b)
+                } else if (b < 0x20 or b == 0x7F) {
+                    a.append_str(&out, "\\x")
+                    a.push(&out, HEX_LOWER[@as(i64, b >> 4)])
+                    a.push(&out, HEX_LOWER[@as(i64, b & 0xF)])
+                } else {
+                    a.push(&out, b)
+                }
+            }
+        }
+        i = i + 1
+    }
+    a.push(&out, '"')
+    return out
+}
+
+fn scan_all(io: Io, a: Allocator, label: str, src: str, skip_trivia: bool, lv: core_lv.LanguageVariant) void {
+    io.print("=== ", label, " ===")
+    var s = sc.new_scanner()
+    defer s.free(a)
+    s.set_skip_trivia(skip_trivia)
+    s.set_language_variant(lv)
+    s.set_record_errors(true)
+    s.set_text(a, src)
+    var err_idx: i64 = 0
+    while (true) {
+        const t = s.scan(a)
+        while (err_idx < @len(s.errors)) {
+            const e = s.errors[err_idx]
+            const msg_text = if (e.has_arg)
+                e.message.localize(a, [_]str{ e.arg }[0..])
+            else
+                e.message.localize(a, [_]str{ "" }[0..0])
+            defer a.free(msg_text)
+            io.print("  ERR ", e.message.code(), " @", e.pos, "+", e.length, ": ", msg_text)
+            err_idx = err_idx + 1
+        }
+        const qt = go_quote(a, s.token_text())
+        defer a.free(qt)
+        const qv = go_quote(a, s.token_value())
+        defer a.free(qv)
+        io.print("  ", t.string(a), " [", s.token_start(), "..", s.token_end(), "] flags=", @as(i32, s.token_flags()), " text=", qt, " val=", qv)
+        if (t == ast.KIND_END_OF_FILE) {
+            break
+        }
+    }
+    var di: i64 = 0
+    while (di < @len(s.comment_directives)) {
+        const d = s.comment_directives[di]
+        io.print("  DIR kind=", @as(i32, d.kind), " [", d.loc.pos(), "..", d.loc.end(), "]")
+        di = di + 1
+    }
+}
+
+fn main(io: Io, a: Allocator) void {
+    scan_all(io, a, "basic", "#!/usr/bin/env node\n// @ts-expect-error test\n/** @deprecated see {@link Foo} */\nexport const x: number = 1_000 + 0xFF + 0b1010 + 0o755 + 42n + 0b1010n + 0o755n + 0xFFn;\nconst s = \"a\\nb\\x41\\u0042\\u{1F600}\\uD83D\\uDE00\" + 'hi';\nconst id\\u0031 = a?.b ?? c?.1;\n#priv;\n", true, core_lv.LANGUAGE_VARIANT_STANDARD)
+
+    scan_all(io, a, "operators", "! != !== % %= & && &&= &= ( ) * *= ** **= + += ++ , - -= -- . ... / /= : ; < <= << <<= = == === => > ? ?. ?? ??= [ ] ^ ^= { | |= || ||= } ~ @", true, core_lv.LANGUAGE_VARIANT_STANDARD)
+
+    scan_all(io, a, "errors", "0777 0888 0_1 1__2 1_ 1.5n 1e2n 123abc \"unterm\n\"\\01\" \"\\8\" \"\\xZZ\" \"\\u{110000}\" /* unclosed", true, core_lv.LANGUAGE_VARIANT_STANDARD)
+
+    scan_all(io, a, "trivia", "  // hi\r\n/* a */ x", false, core_lv.LANGUAGE_VARIANT_STANDARD)
+
+    io.print("=== rescans ===")
+    var s = sc.new_scanner()
+    defer s.free(a)
+    s.set_text(a, "<< >>= >>>= >>> >= *= #a ?? `a${1}b${2}c` /ab[c/d]e/gi")
+    const r0 = s.scan(a)
+    io.print("lt: ", r0.string(a), " -> ", s.re_scan_less_than_token().string(a))
+    _ = s.scan(a)
+    const g1 = s.scan(a)
+    io.print("gt1: ", g1.string(a), " -> ", s.re_scan_greater_than_token().string(a))
+    const g2 = s.scan(a)
+    io.print("gt2: ", g2.string(a), " -> ", s.re_scan_greater_than_token().string(a))
+    const g3 = s.scan(a)
+    io.print("gt3: ", g3.string(a), " -> ", s.re_scan_greater_than_token().string(a))
+    const g4 = s.scan(a)
+    io.print("gt4: ", g4.string(a), " -> ", s.re_scan_greater_than_token().string(a))
+    const ae = s.scan(a)
+    io.print("ae: ", ae.string(a), " -> ", s.re_scan_asterisk_equals_token().string(a))
+    _ = s.scan(a)
+    const hs = s.scan(a)
+    io.print("hash: ", hs.string(a), " -> ", s.re_scan_hash_token().string(a))
+    _ = s.scan(a)
+    const qq = s.scan(a)
+    io.print("qq: ", qq.string(a), " -> ", s.re_scan_question_token().string(a))
+    _ = s.scan(a)
+    const t1 = s.scan(a)
+    const qt1 = go_quote(a, s.token_value())
+    defer a.free(qt1)
+    io.print("tpl1: ", t1.string(a), " val=", qt1)
+    _ = s.scan(a)
+    _ = s.scan(a)
+    const t2 = s.re_scan_template_token(a, false)
+    const qt2 = go_quote(a, s.token_value())
+    defer a.free(qt2)
+    io.print("tpl2: ", t2.string(a), " val=", qt2)
+    _ = s.scan(a)
+    _ = s.scan(a)
+    const t3 = s.re_scan_template_token(a, false)
+    const qt3 = go_quote(a, s.token_value())
+    defer a.free(qt3)
+    io.print("tpl3: ", t3.string(a), " val=", qt3)
+    _ = s.scan(a)
+    const rx = s.re_scan_slash_token(a)
+    const qrx = go_quote(a, s.token_value())
+    defer a.free(qrx)
+    io.print("rx: ", rx.string(a), " val=", qrx)
+
+    io.print("=== jsx ===")
+    s.set_language_variant(core_lv.LANGUAGE_VARIANT_JSX)
+    s.set_text(a, "<my-el attr=\"a\\nb\">hello {x}</my-el>")
+    io.print(s.scan(a).string(a))
+    _ = s.scan(a)
+    io.print(s.scan_jsx_identifier(a).string(a), " ", s.token_value())
+    io.print(s.scan(a).string(a), " ", s.token_value())
+    io.print(s.scan(a).string(a))
+    io.print(s.scan_jsx_attribute_value(a).string(a), " ", s.token_value())
+    io.print(s.scan(a).string(a))
+    io.print(s.scan_jsx_token(a).string(a), " ", s.token_value())
+    io.print(s.scan_jsx_token(a).string(a))
+    io.print(s.scan(a).string(a), " ", s.token_value())
+    io.print(s.scan(a).string(a))
+    io.print(s.scan_jsx_token(a).string(a))
+
+    io.print("=== helpers ===")
+    io.print("tok2str: ", tok.token_to_string(ast.KIND_CONST_KEYWORD), " ", tok.token_to_string(ast.KIND_EQUALS_GREATER_THAN_TOKEN))
+    io.print("str2tok: ", tok.string_to_token("const").string(a), " ", tok.string_to_token("=>").string(a), " ", tok.string_to_token("foo").string(a))
+    io.print("validId: ", tok.is_valid_identifier("foo1"), " ", tok.is_valid_identifier("1foo"), " ", tok.is_valid_identifier("αβ"), " ", tok.is_valid_identifier(""))
+    io.print("skip: ", tok.skip_trivia("  // hi\n/*x*/abc", 0))
+    io.print("shebang: ", tok.get_shebang("#!/bin/sh\nx"))
+}

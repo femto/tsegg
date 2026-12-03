@@ -1,0 +1,78 @@
+// Port of tsc/internal/core/text.go.
+const TextPos = distinct i32
+
+const TextRange = struct {
+    pos_: TextPos
+    end_: TextPos
+
+    fn pos(self: TextRange) i64 {
+        return @as(i64, @as(i32, self.pos_))
+    }
+
+    fn end(self: TextRange) i64 {
+        return @as(i64, @as(i32, self.end_))
+    }
+
+    fn len(self: TextRange) i64 {
+        return @as(i64, @as(i32, self.end_) - @as(i32, self.pos_))
+    }
+
+    fn is_valid(self: TextRange) bool {
+        return @as(i32, self.pos_) >= 0 or @as(i32, self.end_) >= 0
+    }
+
+    fn contains(self: TextRange, p: i64) bool {
+        return p >= self.pos() and p < self.end()
+    }
+
+    fn contains_inclusive(self: TextRange, p: i64) bool {
+        return p >= self.pos() and p <= self.end()
+    }
+
+    fn contains_exclusive(self: TextRange, p: i64) bool {
+        return self.pos() < p and p < self.end()
+    }
+
+    fn with_pos(self: TextRange, p: i64) TextRange {
+        return TextRange{ .pos_ = @as(TextPos, @as(i32, p)), .end_ = self.end_ }
+    }
+
+    fn with_end(self: TextRange, e: i64) TextRange {
+        return TextRange{ .pos_ = self.pos_, .end_ = @as(TextPos, @as(i32, e)) }
+    }
+
+    fn contained_by(self: TextRange, t2: TextRange) bool {
+        return @as(i32, t2.pos_) <= @as(i32, self.pos_) and @as(i32, t2.end_) >= @as(i32, self.end_)
+    }
+
+    fn overlaps(self: TextRange, t2: TextRange) bool {
+        const start = if (self.pos() > t2.pos()) self.pos() else t2.pos()
+        const end_ = if (self.end() < t2.end()) self.end() else t2.end()
+        return start < end_
+    }
+
+    fn intersects(self: TextRange, t2: TextRange) bool {
+        const start = if (self.pos() > t2.pos()) self.pos() else t2.pos()
+        const end_ = if (self.end() < t2.end()) self.end() else t2.end()
+        return start <= end_
+    }
+}
+
+fn new_text_range(pos: i64, end: i64) TextRange {
+    return TextRange{
+        .pos_ = @as(TextPos, @as(i32, pos)),
+        .end_ = @as(TextPos, @as(i32, end)),
+    }
+}
+
+fn undefined_text_range() TextRange {
+    return TextRange{ .pos_ = -1, .end_ = -1 }
+}
+
+fn compare_text_ranges(r1: TextRange, r2: TextRange) i64 {
+    const c = r1.pos() - r2.pos()
+    if (c != 0) {
+        return c
+    }
+    return r1.end() - r2.end()
+}

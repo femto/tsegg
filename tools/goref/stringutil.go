@@ -62,7 +62,12 @@ func main() {
 	for _, raw := range []string{"", "\x80", "\xC2", "\xE2\x82", "\xF0\x9F\x98", "\xC0\xAF", "\xE0\x80\xAF", "\xF4\x90\x80\x80", "\xED\xA0\x80"} {
 		r1, sz1 := utf8.DecodeRuneInString(raw)
 		r2, sz2 := stringutil.DecodeJSStringRune(raw)
-		fmt.Printf("invalid utf8=%d,%d js=%d,%d\n", r1, sz1, r2, sz2)
+		r3, sz3 := utf8.DecodeLastRuneInString(raw)
+		fmt.Printf("invalid utf8=%d,%d js=%d,%d last=%d,%d\n", r1, sz1, r2, sz2, r3, sz3)
+	}
+	for _, s := range []string{"A", "aé", "a€", "a😀", "a\x80"} {
+		r, sz := utf8.DecodeLastRuneInString(s)
+		fmt.Printf("last %d,%d\n", r, sz)
 	}
 
 	hi := stringutil.EncodeJSStringRune(0xD83D)

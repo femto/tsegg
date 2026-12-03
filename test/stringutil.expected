@@ -26,15 +26,20 @@ enc 56832 dec=56832 sz=3: ed b8 80
 enc 128512 dec=128512 sz=4: f0 9f 98 80
 enc -1 dec=65533 sz=3: ef bf bd
 enc 1114112 dec=65533 sz=3: ef bf bd
-invalid utf8=65533,0 js=65533,0
-invalid utf8=65533,1 js=65533,1
-invalid utf8=65533,1 js=65533,1
-invalid utf8=65533,1 js=65533,1
-invalid utf8=65533,1 js=65533,1
-invalid utf8=65533,1 js=65533,1
-invalid utf8=65533,1 js=65533,1
-invalid utf8=65533,1 js=65533,1
-invalid utf8=65533,1 js=55296,3
+invalid utf8=65533,0 js=65533,0 last=65533,0
+invalid utf8=65533,1 js=65533,1 last=65533,1
+invalid utf8=65533,1 js=65533,1 last=65533,1
+invalid utf8=65533,1 js=65533,1 last=65533,1
+invalid utf8=65533,1 js=65533,1 last=65533,1
+invalid utf8=65533,1 js=65533,1 last=65533,1
+invalid utf8=65533,1 js=65533,1 last=65533,1
+invalid utf8=65533,1 js=65533,1 last=65533,1
+invalid utf8=65533,1 js=55296,3 last=65533,1
+last 65,1
+last 233,2
+last 8364,3
+last 128512,4
+last 65533,1
 combine pair: 61 f0 9f 98 80 62
 combine lone_hi: 61 ed a0 bd 62
 combine lone_lo: 61 ed b8 80 62

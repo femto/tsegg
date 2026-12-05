@@ -1,0 +1,44 @@
+// Port of tsc/internal/ast/ast.go (so far: the SourceFile data and the
+// hand-written visitors ast_generated.egg calls).
+
+uses alloc
+
+const g = @import("ast_generated.egg")
+const mf = @import("modifierflags.egg")
+const utilities = @import("utilities.egg")
+
+// ModifierList: a NodeList with the flags of its modifiers.
+fn new_modifier_list(inout f: g.AstStore, a: Allocator, nodes: []g.NodeId) g.NodeListId {
+    const list = f.new_node_list(a, nodes)
+    f.set_modifier_list_flags(list, utilities.modifiers_to_flags(f, nodes))
+    return list
+}
+
+// SourceFile (so far: its schema fields; the rest of ast.go's SourceFile
+// comes with the parser).
+const SourceFileData = struct {
+    symbol: g.SymbolId
+    locals: u32
+    next_container: g.NodeId
+    facts: u32
+    statements: g.NodeListId
+    end_of_file_token: g.NodeId
+}
+
+fn for_each_child_source_file(f: g.AstStore, node: g.NodeId, v: fn(g.NodeId) bool) bool {
+    const d = f.source_file(node)
+    return f.visit_node_list(v, d.statements) or g.visit(v, d.end_of_file_token)
+}
+
+// Hand-written visitor implementations for nodes with runtime-dependent
+// child ordering. Generated code in ast_generated.go delegates to these.
+
+fn for_each_child_jsdoc_parameter_or_property_tag(f: g.AstStore, node: g.NodeId, v: fn(g.NodeId) bool) bool {
+    const d = f.jsdoc_parameter_or_property_tag(node)
+    return g.visit(v, d.tag_name) or
+        (d.is_name_first and
+            (g.visit(v, d.name) or g.visit(v, d.type_expression))) or
+        (!d.is_name_first and
+            (g.visit(v, d.type_expression) or g.visit(v, d.name))) or
+        f.visit_node_list(v, d.comment)
+}

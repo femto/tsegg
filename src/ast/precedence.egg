@@ -1,0 +1,167 @@
+// Port of tsc/internal/ast/precedence.go (so far: OperatorPrecedence,
+// GetOperatorPrecedence and GetBinaryOperatorPrecedence; the precedences
+// of expressions and type nodes come with the node accessors of ast.go).
+
+const k = @import("kind_generated.egg")
+
+const OperatorPrecedence = distinct i64
+
+const OPERATOR_PRECEDENCE_COMMA: OperatorPrecedence = 0
+const OPERATOR_PRECEDENCE_SPREAD: OperatorPrecedence = 1
+const OPERATOR_PRECEDENCE_YIELD: OperatorPrecedence = 2
+const OPERATOR_PRECEDENCE_ASSIGNMENT: OperatorPrecedence = 3
+const OPERATOR_PRECEDENCE_CONDITIONAL: OperatorPrecedence = 4
+const OPERATOR_PRECEDENCE_LOGICAL_OR: OperatorPrecedence = 5
+const OPERATOR_PRECEDENCE_LOGICAL_AND: OperatorPrecedence = 6
+const OPERATOR_PRECEDENCE_BITWISE_OR: OperatorPrecedence = 7
+const OPERATOR_PRECEDENCE_BITWISE_XOR: OperatorPrecedence = 8
+const OPERATOR_PRECEDENCE_BITWISE_AND: OperatorPrecedence = 9
+const OPERATOR_PRECEDENCE_EQUALITY: OperatorPrecedence = 10
+const OPERATOR_PRECEDENCE_RELATIONAL: OperatorPrecedence = 11
+const OPERATOR_PRECEDENCE_SHIFT: OperatorPrecedence = 12
+const OPERATOR_PRECEDENCE_ADDITIVE: OperatorPrecedence = 13
+const OPERATOR_PRECEDENCE_MULTIPLICATIVE: OperatorPrecedence = 14
+const OPERATOR_PRECEDENCE_EXPONENTIATION: OperatorPrecedence = 15
+const OPERATOR_PRECEDENCE_UNARY: OperatorPrecedence = 16
+const OPERATOR_PRECEDENCE_UPDATE: OperatorPrecedence = 17
+const OPERATOR_PRECEDENCE_LEFT_HAND_SIDE: OperatorPrecedence = 18
+const OPERATOR_PRECEDENCE_OPTIONAL_CHAIN: OperatorPrecedence = 19
+const OPERATOR_PRECEDENCE_MEMBER: OperatorPrecedence = 20
+const OPERATOR_PRECEDENCE_PRIMARY: OperatorPrecedence = 21
+const OPERATOR_PRECEDENCE_PARENTHESES: OperatorPrecedence = 22
+const OPERATOR_PRECEDENCE_LOWEST: OperatorPrecedence = OPERATOR_PRECEDENCE_COMMA
+const OPERATOR_PRECEDENCE_HIGHEST: OperatorPrecedence = OPERATOR_PRECEDENCE_PARENTHESES
+const OPERATOR_PRECEDENCE_DISALLOW_COMMA: OperatorPrecedence = OPERATOR_PRECEDENCE_YIELD
+
+const OPERATOR_PRECEDENCE_COALESCE: OperatorPrecedence = OPERATOR_PRECEDENCE_LOGICAL_OR
+
+const OPERATOR_PRECEDENCE_INVALID: OperatorPrecedence = -1
+
+const OperatorPrecedenceFlags = distinct i64
+
+const OPERATOR_PRECEDENCE_FLAGS_NONE: OperatorPrecedenceFlags = 0
+const OPERATOR_PRECEDENCE_FLAGS_NEW_WITHOUT_ARGUMENTS: OperatorPrecedenceFlags = 1 << 0
+const OPERATOR_PRECEDENCE_FLAGS_OPTIONAL_CHAIN: OperatorPrecedenceFlags = 1 << 1
+
+// Gets the precedence of an operator
+fn get_operator_precedence(node_kind: k.Kind, operator_kind: k.Kind, flags: OperatorPrecedenceFlags) OperatorPrecedence {
+    switch (node_kind) {
+        k.KIND_SPREAD_ELEMENT => {
+            return OPERATOR_PRECEDENCE_SPREAD
+        }
+        k.KIND_YIELD_EXPRESSION => {
+            return OPERATOR_PRECEDENCE_YIELD
+        }
+        // !!! By necessity, this differs from the old compiler to better align with ParenthesizerRules. consider backporting
+        k.KIND_ARROW_FUNCTION => {
+            return OPERATOR_PRECEDENCE_ASSIGNMENT
+        }
+        k.KIND_CONDITIONAL_EXPRESSION => {
+            return OPERATOR_PRECEDENCE_CONDITIONAL
+        }
+        k.KIND_BINARY_EXPRESSION => {
+            switch (operator_kind) {
+                k.KIND_COMMA_TOKEN => {
+                    return OPERATOR_PRECEDENCE_COMMA
+                }
+                k.KIND_EQUALS_TOKEN, k.KIND_PLUS_EQUALS_TOKEN, k.KIND_MINUS_EQUALS_TOKEN, k.KIND_ASTERISK_ASTERISK_EQUALS_TOKEN, k.KIND_ASTERISK_EQUALS_TOKEN, k.KIND_SLASH_EQUALS_TOKEN, k.KIND_PERCENT_EQUALS_TOKEN, k.KIND_LESS_THAN_LESS_THAN_EQUALS_TOKEN, k.KIND_GREATER_THAN_GREATER_THAN_EQUALS_TOKEN, k.KIND_GREATER_THAN_GREATER_THAN_GREATER_THAN_EQUALS_TOKEN, k.KIND_AMPERSAND_EQUALS_TOKEN, k.KIND_CARET_EQUALS_TOKEN, k.KIND_BAR_EQUALS_TOKEN, k.KIND_BAR_BAR_EQUALS_TOKEN, k.KIND_AMPERSAND_AMPERSAND_EQUALS_TOKEN, k.KIND_QUESTION_QUESTION_EQUALS_TOKEN => {
+                    return OPERATOR_PRECEDENCE_ASSIGNMENT
+                }
+                else => {
+                    return get_binary_operator_precedence(operator_kind)
+                }
+            }
+        }
+        // TODO: Should prefix `++` and `--` be moved to the `Update` precedence?
+        k.KIND_TYPE_ASSERTION_EXPRESSION, k.KIND_NON_NULL_EXPRESSION, k.KIND_PREFIX_UNARY_EXPRESSION, k.KIND_TYPE_OF_EXPRESSION, k.KIND_VOID_EXPRESSION, k.KIND_DELETE_EXPRESSION, k.KIND_AWAIT_EXPRESSION => {
+            return OPERATOR_PRECEDENCE_UNARY
+        }
+        k.KIND_POSTFIX_UNARY_EXPRESSION => {
+            return OPERATOR_PRECEDENCE_UPDATE
+        }
+        // !!! By necessity, this differs from the old compiler to better align with ParenthesizerRules. consider backporting
+        k.KIND_PROPERTY_ACCESS_EXPRESSION, k.KIND_ELEMENT_ACCESS_EXPRESSION => {
+            if (flags & OPERATOR_PRECEDENCE_FLAGS_OPTIONAL_CHAIN != 0) {
+                return OPERATOR_PRECEDENCE_OPTIONAL_CHAIN
+            }
+            return OPERATOR_PRECEDENCE_MEMBER
+        }
+        k.KIND_CALL_EXPRESSION => {
+            if (flags & OPERATOR_PRECEDENCE_FLAGS_OPTIONAL_CHAIN != 0) {
+                return OPERATOR_PRECEDENCE_OPTIONAL_CHAIN
+            }
+            return OPERATOR_PRECEDENCE_MEMBER
+        }
+        // !!! By necessity, this differs from the old compiler to better align with ParenthesizerRules. consider backporting
+        k.KIND_NEW_EXPRESSION => {
+            if (flags & OPERATOR_PRECEDENCE_FLAGS_NEW_WITHOUT_ARGUMENTS != 0) {
+                return OPERATOR_PRECEDENCE_LEFT_HAND_SIDE
+            }
+            return OPERATOR_PRECEDENCE_MEMBER
+        }
+        // !!! By necessity, this differs from the old compiler to better align with ParenthesizerRules. consider backporting
+        k.KIND_TAGGED_TEMPLATE_EXPRESSION, k.KIND_META_PROPERTY, k.KIND_EXPRESSION_WITH_TYPE_ARGUMENTS => {
+            return OPERATOR_PRECEDENCE_MEMBER
+        }
+        k.KIND_AS_EXPRESSION, k.KIND_SATISFIES_EXPRESSION => {
+            return OPERATOR_PRECEDENCE_RELATIONAL
+        }
+        k.KIND_THIS_KEYWORD, k.KIND_SUPER_KEYWORD, k.KIND_IMPORT_KEYWORD, k.KIND_IDENTIFIER, k.KIND_PRIVATE_IDENTIFIER, k.KIND_NULL_KEYWORD, k.KIND_TRUE_KEYWORD, k.KIND_FALSE_KEYWORD, k.KIND_NUMERIC_LITERAL, k.KIND_BIG_INT_LITERAL, k.KIND_STRING_LITERAL, k.KIND_ARRAY_LITERAL_EXPRESSION, k.KIND_OBJECT_LITERAL_EXPRESSION, k.KIND_FUNCTION_EXPRESSION, k.KIND_CLASS_EXPRESSION, k.KIND_REGULAR_EXPRESSION_LITERAL, k.KIND_NO_SUBSTITUTION_TEMPLATE_LITERAL, k.KIND_TEMPLATE_EXPRESSION, k.KIND_OMITTED_EXPRESSION, k.KIND_JSX_ELEMENT, k.KIND_JSX_SELF_CLOSING_ELEMENT, k.KIND_JSX_FRAGMENT, k.KIND_MISSING_DECLARATION => {
+            return OPERATOR_PRECEDENCE_PRIMARY
+        }
+        // !!! By necessity, this differs from the old compiler to support emit. consider backporting
+        k.KIND_PARENTHESIZED_EXPRESSION => {
+            return OPERATOR_PRECEDENCE_PARENTHESES
+        }
+        else => {
+            return OPERATOR_PRECEDENCE_INVALID
+        }
+    }
+}
+
+// Gets the precedence of a binary operator
+fn get_binary_operator_precedence(operator_kind: k.Kind) OperatorPrecedence {
+    switch (operator_kind) {
+        k.KIND_QUESTION_QUESTION_TOKEN => {
+            return OPERATOR_PRECEDENCE_COALESCE
+        }
+        k.KIND_BAR_BAR_TOKEN => {
+            return OPERATOR_PRECEDENCE_LOGICAL_OR
+        }
+        k.KIND_AMPERSAND_AMPERSAND_TOKEN => {
+            return OPERATOR_PRECEDENCE_LOGICAL_AND
+        }
+        k.KIND_BAR_TOKEN => {
+            return OPERATOR_PRECEDENCE_BITWISE_OR
+        }
+        k.KIND_CARET_TOKEN => {
+            return OPERATOR_PRECEDENCE_BITWISE_XOR
+        }
+        k.KIND_AMPERSAND_TOKEN => {
+            return OPERATOR_PRECEDENCE_BITWISE_AND
+        }
+        k.KIND_EQUALS_EQUALS_TOKEN, k.KIND_EXCLAMATION_EQUALS_TOKEN, k.KIND_EQUALS_EQUALS_EQUALS_TOKEN, k.KIND_EXCLAMATION_EQUALS_EQUALS_TOKEN => {
+            return OPERATOR_PRECEDENCE_EQUALITY
+        }
+        k.KIND_LESS_THAN_TOKEN, k.KIND_GREATER_THAN_TOKEN, k.KIND_LESS_THAN_EQUALS_TOKEN, k.KIND_GREATER_THAN_EQUALS_TOKEN, k.KIND_INSTANCE_OF_KEYWORD, k.KIND_IN_KEYWORD, k.KIND_AS_KEYWORD, k.KIND_SATISFIES_KEYWORD => {
+            return OPERATOR_PRECEDENCE_RELATIONAL
+        }
+        k.KIND_LESS_THAN_LESS_THAN_TOKEN, k.KIND_GREATER_THAN_GREATER_THAN_TOKEN, k.KIND_GREATER_THAN_GREATER_THAN_GREATER_THAN_TOKEN => {
+            return OPERATOR_PRECEDENCE_SHIFT
+        }
+        k.KIND_PLUS_TOKEN, k.KIND_MINUS_TOKEN => {
+            return OPERATOR_PRECEDENCE_ADDITIVE
+        }
+        k.KIND_ASTERISK_TOKEN, k.KIND_SLASH_TOKEN, k.KIND_PERCENT_TOKEN => {
+            return OPERATOR_PRECEDENCE_MULTIPLICATIVE
+        }
+        k.KIND_ASTERISK_ASTERISK_TOKEN => {
+            return OPERATOR_PRECEDENCE_EXPONENTIATION
+        }
+        else => {
+            // -1 is lower than all other precedences.  Returning it will cause binary expression
+            // parsing to stop.
+            return OPERATOR_PRECEDENCE_INVALID
+        }
+    }
+}

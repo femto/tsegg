@@ -1,0 +1,95 @@
+// ast.Diagnostic (diagnostic.go) and the operator precedences
+// (precedence.go): test/ast_diagnostic.expected is what the Go code prints
+// (tools/goref.sh ast_diagnostic).
+uses io, alloc
+
+const ast = @import("tsegg/ast/ast_generated")
+const diag = @import("tsegg/ast/diagnostic")
+const prec = @import("tsegg/ast/precedence")
+const k = @import("tsegg/ast/kind_generated")
+const core_text = @import("tsegg/core/text")
+const diagnostics = @import("tsegg/diagnostics/diagnostics")
+const msg = @import("tsegg/diagnostics/diagnostics_generated")
+
+const NONE = ast.NODE_ID_NONE
+
+fn show(io: Io, a: Allocator, s: diag.DiagnosticStore, name: str, d: diag.DiagnosticId) void {
+    var args: Buf(u8) = .empty
+    defer a.free(args)
+    var i: i64 = 0
+    for (s.message_args(d)) |arg| {
+        if (i > 0) {
+            a.push(&args, '|')
+        }
+        a.append_str(&args, arg)
+        i = i + 1
+    }
+    const text = s.localize(a, d)
+    defer a.free(text)
+    io.print(name, ": [", s.pos(d), ",", s.end(d), ") len=", s.len(d), " code=", s.code(d), " cat=", diagnostics.category_name(s.category(d)), " key=", s.message_key(d), " args=", args, " unnecessary=", s.reports_unnecessary(d), " deprecated=", s.reports_deprecated(d), " noemit=", s.skipped_on_no_emit(d), " source=", s.source(d))
+    io.print("  ", text)
+    for (s.message_chain(d)) |c| {
+        const t = s.localize(a, c)
+        defer a.free(t)
+        io.print("  chain: ", s.code(c), " ", t)
+    }
+    for (s.related_information(d)) |r| {
+        const t = s.localize(a, r)
+        defer a.free(t)
+        io.print("  related: [", s.pos(r), ",", s.end(r), ") ", s.code(r), " ", t)
+    }
+}
+
+fn main(io: Io, a: Allocator) void {
+    var s = diag.new_diagnostic_store(a)
+    defer s.free(a)
+    const d = diag.new_diagnostic(&s, a, NONE, core_text.new_text_range(3, 7), msg.X_0_EXPECTED, [_]str{ "{" }[0..])
+    const r1 = diag.new_diagnostic(&s, a, NONE, core_text.new_text_range(1, 1), msg.THE_PARSER_EXPECTED_TO_FIND_A_1_TO_MATCH_THE_0_TOKEN_HERE, [_]str{ "{", "}" }[0..])
+    _ = s.add_related_info(a, d, r1)
+    const other = diag.new_diagnostic(&s, a, NONE, core_text.new_text_range(9, 12), msg.PROPERTY_ASSIGNMENT_EXPECTED, [_]str{ "" }[0..0])
+    _ = s.add_related_info(a, d, diag.DIAGNOSTIC_ID_NONE)
+    _ = s.add_related_info(a, d, other)
+    show(io, a, s, "d", d)
+    const c = diag.new_diagnostic_chain(&s, a, d, msg.CANNOT_FIND_NAME_0, [_]str{ "x" }[0..])
+    show(io, a, s, "chain", c)
+    const c2 = diag.new_diagnostic_chain(&s, a, diag.DIAGNOSTIC_ID_NONE, msg.CANNOT_FIND_NAME_0, [_]str{ "y" }[0..])
+    show(io, a, s, "chain nil", c2)
+    const cc = diag.new_compiler_diagnostic(&s, a, msg.X_0_IS_DECLARED_BUT_ITS_VALUE_IS_NEVER_READ, [_]str{ "z" }[0..])
+    s.set_skipped_on_no_emit(cc)
+    s.set_category(cc, .warning)
+    s.set_location(cc, core_text.new_text_range(5, 6))
+    show(io, a, s, "compiler", cc)
+    const ext = diag.new_external_diagnostic(&s, a, NONE, core_text.new_text_range(0, 2), "vue", .suggestion, 42, "external text")
+    show(io, a, s, "external", ext)
+    const cl = s.clone(a, d)
+    _ = s.add_related_info(a, cl, c2)
+    show(io, a, s, "clone", cl)
+    show(io, a, s, "d again", d)
+    const m = diag.new_diagnostic(&s, a, NONE, core_text.new_text_range(0, 0), msg.CANNOT_FIND_NAME_0, [_]str{ "a" }[0..])
+    _ = s.set_message_chain(a, m, [_]diag.DiagnosticId{ c2, other }[0..])
+    _ = s.add_message_chain(a, m, cc)
+    _ = s.add_message_chain(a, m, diag.DIAGNOSTIC_ID_NONE)
+    show(io, a, s, "chains", m)
+    var flags: prec.OperatorPrecedenceFlags = 0
+    while (flags <= 2) {
+        var b: Buf(u8) = .empty
+        defer a.free(b)
+        var kind: k.Kind = 0
+        while (kind < k.KIND_COUNT) {
+            a.append_int(&b, @as(i64, prec.get_operator_precedence(kind, k.KIND_PLUS_TOKEN, flags)))
+            a.push(&b, ',')
+            kind = kind + 1
+        }
+        io.print("node ", flags, " ", b)
+        flags = flags + 1
+    }
+    var b: Buf(u8) = .empty
+    defer a.free(b)
+    var kind: k.Kind = 0
+    while (kind < k.KIND_COUNT) {
+        a.append_int(&b, @as(i64, prec.get_operator_precedence(k.KIND_BINARY_EXPRESSION, kind, 0)))
+        a.push(&b, ',')
+        kind = kind + 1
+    }
+    io.print("binary ", b)
+}

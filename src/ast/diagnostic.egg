@@ -1,0 +1,359 @@
+// Port of tsc/internal/ast/diagnostic.go (so far: the Diagnostic, its
+// constructors and accessors). A *Diagnostic is a DiagnosticId into the
+// program's DiagnosticStore, since Go changes diagnostics after they are
+// made (AddRelatedInfo). Not yet ported: NewDiagnosticFromText (ad hoc
+// messages), the DiagnosticsCollection and the comparisons, which come with
+// the program and the checker, and displayMessageArgs' span-map aliases.
+uses alloc
+
+const g = @import("ast_generated.egg")
+const core_text = @import("../core/text.egg")
+const diagnostics = @import("../diagnostics/diagnostics.egg")
+
+// RepopulateDiagnosticKind indicates the kind of repopulation for a diagnostic chain entry.
+const RepopulateDiagnosticKind = distinct i64
+
+const REPOPULATE_MODE_MISMATCH: RepopulateDiagnosticKind = 1
+const REPOPULATE_MODULE_NOT_FOUND: RepopulateDiagnosticKind = 2
+
+// RepopulateDiagnosticInfo stores information needed to recompute a diagnostic chain entry
+// during incremental builds when the program state may have changed.
+const RepopulateDiagnosticInfo = struct {
+    kind: RepopulateDiagnosticKind
+    module_reference: str
+    // core.ResolutionMode (a ModuleKind), a plain i32 until the compiler
+    // options are ported.
+    mode: i32
+    package_name: str
+}
+
+// Diagnostic
+const DiagnosticId = distinct u32
+
+const DIAGNOSTIC_ID_NONE: DiagnosticId = 0
+
+// Go's []string and []*Diagnostic in a diagnostic: a range of the store's
+// texts or ids. Appending to one moves it to the end of its buffer unless it
+// is there already.
+const Span = struct {
+    start: u32
+    count: u32
+}
+
+fn empty_span() Span {
+    return Span{ .start = 0, .count = 0 }
+}
+
+const DiagnosticData = struct {
+    file: g.NodeId
+    loc: core_text.TextRange
+    code: i32
+    category: diagnostics.Category
+    // source, when non-empty, is a custom prefix (e.g. a content mapper's name) shown instead of "TS"
+    // before the code. It marks the diagnostic as coming from an external source whose ranges point
+    // into the file's original, untransformed text.
+    source: str
+    // Original message; may be nil (0).
+    message: diagnostics.Message
+    // messageText is an already-localized message used when message is nil, e.g. a diagnostic
+    // deserialized from an external process that owns its own localization.
+    message_text: str
+    message_key: str
+    message_args: Span
+    message_chain: Span
+    related_information: Span
+    reports_unnecessary: bool
+    reports_deprecated: bool
+    skipped_on_no_emit: bool
+    // Go's *RepopulateDiagnosticInfo: nil is null.
+    repopulate_info: ?RepopulateDiagnosticInfo
+}
+
+const DiagnosticStore = struct {
+    data: Buf(DiagnosticData)
+    texts: Buf(str)
+    ids: Buf(DiagnosticId)
+
+    fn free(sink self: DiagnosticStore, a: Allocator) void {
+        a.free(self.data)
+        a.free(self.texts)
+        a.free(self.ids)
+    }
+
+    fn get(self: DiagnosticStore, d: DiagnosticId) DiagnosticData {
+        return self.data[@as(i64, @as(u32, d))]
+    }
+
+    fn file(self: DiagnosticStore, d: DiagnosticId) g.NodeId {
+        return self.get(d).file
+    }
+
+    fn pos(self: DiagnosticStore, d: DiagnosticId) i64 {
+        return self.get(d).loc.pos()
+    }
+
+    fn end(self: DiagnosticStore, d: DiagnosticId) i64 {
+        return self.get(d).loc.end()
+    }
+
+    fn len(self: DiagnosticStore, d: DiagnosticId) i64 {
+        return self.get(d).loc.len()
+    }
+
+    fn loc(self: DiagnosticStore, d: DiagnosticId) core_text.TextRange {
+        return self.get(d).loc
+    }
+
+    fn code(self: DiagnosticStore, d: DiagnosticId) i32 {
+        return self.get(d).code
+    }
+
+    fn category(self: DiagnosticStore, d: DiagnosticId) diagnostics.Category {
+        return self.get(d).category
+    }
+
+    fn source(self: DiagnosticStore, d: DiagnosticId) str {
+        return self.get(d).source
+    }
+
+    fn message_text(self: DiagnosticStore, d: DiagnosticId) str {
+        return self.get(d).message_text
+    }
+
+    fn message_key(self: DiagnosticStore, d: DiagnosticId) str {
+        return self.get(d).message_key
+    }
+
+    fn message_args(self: DiagnosticStore, d: DiagnosticId) []str from self {
+        const s = self.get(d).message_args
+        return self.texts[@as(i64, s.start)..@as(i64, s.start) + @as(i64, s.count)]
+    }
+
+    fn message_chain(self: DiagnosticStore, d: DiagnosticId) []DiagnosticId from self {
+        const s = self.get(d).message_chain
+        return self.ids[@as(i64, s.start)..@as(i64, s.start) + @as(i64, s.count)]
+    }
+
+    fn related_information(self: DiagnosticStore, d: DiagnosticId) []DiagnosticId from self {
+        const s = self.get(d).related_information
+        return self.ids[@as(i64, s.start)..@as(i64, s.start) + @as(i64, s.count)]
+    }
+
+    fn reports_unnecessary(self: DiagnosticStore, d: DiagnosticId) bool {
+        return self.get(d).reports_unnecessary
+    }
+
+    fn reports_deprecated(self: DiagnosticStore, d: DiagnosticId) bool {
+        return self.get(d).reports_deprecated
+    }
+
+    fn skipped_on_no_emit(self: DiagnosticStore, d: DiagnosticId) bool {
+        return self.get(d).skipped_on_no_emit
+    }
+
+    fn repopulate_info(self: DiagnosticStore, d: DiagnosticId) ?RepopulateDiagnosticInfo {
+        return self.get(d).repopulate_info
+    }
+
+    fn set_file(inout self: DiagnosticStore, d: DiagnosticId, file: g.NodeId) void {
+        self.data[@as(i64, @as(u32, d))].file = file
+    }
+
+    fn set_location(inout self: DiagnosticStore, d: DiagnosticId, loc: core_text.TextRange) void {
+        self.data[@as(i64, @as(u32, d))].loc = loc
+    }
+
+    fn set_category(inout self: DiagnosticStore, d: DiagnosticId, category: diagnostics.Category) void {
+        self.data[@as(i64, @as(u32, d))].category = category
+    }
+
+    fn set_skipped_on_no_emit(inout self: DiagnosticStore, d: DiagnosticId) void {
+        self.data[@as(i64, @as(u32, d))].skipped_on_no_emit = true
+    }
+
+    fn set_repopulate_info(inout self: DiagnosticStore, d: DiagnosticId, info: ?RepopulateDiagnosticInfo) void {
+        self.data[@as(i64, @as(u32, d))].repopulate_info = info
+    }
+
+    fn set_external_data(inout self: DiagnosticStore, d: DiagnosticId, source: str, message_text: str) DiagnosticId {
+        const i = @as(i64, @as(u32, d))
+        self.data[i].source = source
+        self.data[i].message_text = message_text
+        return d
+    }
+
+    fn set_message_chain(inout self: DiagnosticStore, a: Allocator, d: DiagnosticId, message_chain: []DiagnosticId) DiagnosticId {
+        const span = self.new_ids(a, message_chain)
+        self.data[@as(i64, @as(u32, d))].message_chain = span
+        return d
+    }
+
+    fn add_message_chain(inout self: DiagnosticStore, a: Allocator, d: DiagnosticId, message_chain: DiagnosticId) DiagnosticId {
+        if (message_chain != DIAGNOSTIC_ID_NONE) {
+            const i = @as(i64, @as(u32, d))
+            const span = self.append_id(a, self.data[i].message_chain, message_chain)
+            self.data[i].message_chain = span
+        }
+        return d
+    }
+
+    fn set_related_info(inout self: DiagnosticStore, a: Allocator, d: DiagnosticId, related_information: []DiagnosticId) DiagnosticId {
+        const span = self.new_ids(a, related_information)
+        self.data[@as(i64, @as(u32, d))].related_information = span
+        return d
+    }
+
+    fn add_related_info(inout self: DiagnosticStore, a: Allocator, d: DiagnosticId, related_information: DiagnosticId) DiagnosticId {
+        if (related_information != DIAGNOSTIC_ID_NONE) {
+            const i = @as(i64, @as(u32, d))
+            const span = self.append_id(a, self.data[i].related_information, related_information)
+            self.data[i].related_information = span
+        }
+        return d
+    }
+
+    fn clone(inout self: DiagnosticStore, a: Allocator, d: DiagnosticId) DiagnosticId {
+        const result = self.get(d)
+        return self.push(a, result)
+    }
+
+    // The message in English (diagnostics.egg: only English is ported).
+    fn localize(self: DiagnosticStore, a: Allocator, d: DiagnosticId) Buf(u8) {
+        const data = self.get(d)
+        if (data.message == 0 and @len(data.message_text) != 0) {
+            return a.concat(data.message_text, "")
+        }
+        return diagnostics.localize(a, data.message, data.message_key, self.message_args(d))
+    }
+
+    // For debugging only.
+    fn string(self: DiagnosticStore, a: Allocator, d: DiagnosticId) Buf(u8) {
+        return self.localize(a, d)
+    }
+
+    fn push(inout self: DiagnosticStore, a: Allocator, data: DiagnosticData) DiagnosticId {
+        a.push(&self.data, data)
+        return @as(DiagnosticId, @as(u32, @len(self.data) - 1))
+    }
+
+    fn new_texts(inout self: DiagnosticStore, a: Allocator, texts: []str) Span {
+        const start = @as(u32, @len(self.texts))
+        for (texts) |t| {
+            a.push(&self.texts, t)
+        }
+        return Span{ .start = start, .count = @as(u32, @len(texts)) }
+    }
+
+    fn new_ids(inout self: DiagnosticStore, a: Allocator, ids: []DiagnosticId) Span {
+        const start = @as(u32, @len(self.ids))
+        for (ids) |id| {
+            a.push(&self.ids, id)
+        }
+        return Span{ .start = start, .count = @as(u32, @len(ids)) }
+    }
+
+    // span with id at its end: in place if span ends the buffer, else a
+    // copy of it at the end (as Go's append to a full slice).
+    fn append_id(inout self: DiagnosticStore, a: Allocator, span: Span, id: DiagnosticId) Span {
+        const start = @as(i64, span.start)
+        const n = @as(i64, span.count)
+        if (n == 0 or start + n == @len(self.ids)) {
+            a.push(&self.ids, id)
+            const s = if (n == 0) @as(u32, @len(self.ids) - 1) else span.start
+            return Span{ .start = s, .count = span.count + 1 }
+        }
+        const new_start = @as(u32, @len(self.ids))
+        var i: i64 = 0
+        while (i < n) {
+            const x = self.ids[start + i]
+            a.push(&self.ids, x)
+            i = i + 1
+        }
+        a.push(&self.ids, id)
+        return Span{ .start = new_start, .count = span.count + 1 }
+    }
+}
+
+fn new_diagnostic_store(a: Allocator) DiagnosticStore {
+    var s = DiagnosticStore{ .data = .empty, .texts = .empty, .ids = .empty }
+    // Id 0 is nil.
+    _ = s.push(a, DiagnosticData{
+        .file = g.NODE_ID_NONE,
+        .loc = core_text.undefined_text_range(),
+        .code = 0,
+        .category = .error_,
+        .source = "",
+        .message = 0,
+        .message_text = "",
+        .message_key = "",
+        .message_args = empty_span(),
+        .message_chain = empty_span(),
+        .related_information = empty_span(),
+        .reports_unnecessary = false,
+        .reports_deprecated = false,
+        .skipped_on_no_emit = false,
+        .repopulate_info = null,
+    })
+    return s
+}
+
+// args are Go's diagnostics.StringifyArgs(args): texts already (PORTING.md).
+fn new_diagnostic(inout s: DiagnosticStore, a: Allocator, file: g.NodeId, loc: core_text.TextRange, message: diagnostics.Message, args: []str) DiagnosticId {
+    const message_args = s.new_texts(a, args)
+    return s.push(a, DiagnosticData{
+        .file = file,
+        .loc = loc,
+        .code = message.code(),
+        .category = message.category(),
+        .source = "",
+        .message = message,
+        .message_text = "",
+        .message_key = message.key(),
+        .message_args = message_args,
+        .message_chain = empty_span(),
+        .related_information = empty_span(),
+        .reports_unnecessary = message.reports_unnecessary(),
+        .reports_deprecated = message.reports_deprecated(),
+        .skipped_on_no_emit = false,
+        .repopulate_info = null,
+    })
+}
+
+fn new_diagnostic_chain(inout s: DiagnosticStore, a: Allocator, chain: DiagnosticId, message: diagnostics.Message, args: []str) DiagnosticId {
+    if (chain != DIAGNOSTIC_ID_NONE) {
+        const c = s.get(chain)
+        const d = new_diagnostic(&s, a, c.file, c.loc, message, args)
+        _ = s.add_message_chain(a, d, chain)
+        s.data[@as(i64, @as(u32, d))].related_information = c.related_information
+        return d
+    }
+    return new_diagnostic(&s, a, g.NODE_ID_NONE, core_text.new_text_range(0, 0), message, args)
+}
+
+fn new_compiler_diagnostic(inout s: DiagnosticStore, a: Allocator, message: diagnostics.Message, args: []str) DiagnosticId {
+    return new_diagnostic(&s, a, g.NODE_ID_NONE, core_text.undefined_text_range(), message, args)
+}
+
+// NewExternalDiagnostic creates a diagnostic reported by an external source such as a content mapper.
+// The message text is already localized (the external source owns localization) and the code is shown
+// with the given source prefix (e.g. "vue") instead of "TS". The location refers to the file's original,
+// untransformed content.
+fn new_external_diagnostic(inout s: DiagnosticStore, a: Allocator, file: g.NodeId, loc: core_text.TextRange, source: str, category: diagnostics.Category, code: i32, message_text: str) DiagnosticId {
+    return s.push(a, DiagnosticData{
+        .file = file,
+        .loc = loc,
+        .code = code,
+        .category = category,
+        .source = source,
+        .message = 0,
+        .message_text = message_text,
+        .message_key = "",
+        .message_args = empty_span(),
+        .message_chain = empty_span(),
+        .related_information = empty_span(),
+        .reports_unnecessary = false,
+        .reports_deprecated = false,
+        .skipped_on_no_emit = false,
+        .repopulate_info = null,
+    })
+}

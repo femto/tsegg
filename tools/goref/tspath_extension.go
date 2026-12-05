@@ -1,5 +1,6 @@
 // What test/tspath_extension.egg must print, from the Go code it ports:
-// tspath/extension.go and the script kinds of core.go.
+// tspath/extension.go, RootedFilePath.AnyExtension of rooted_path.go, the
+// script kinds of core.go and the Tristate methods of tristate.go.
 package main
 
 import (

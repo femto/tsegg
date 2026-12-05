@@ -1,4 +1,5 @@
-// tspath/extension.go and the script kinds of core.go:
+// tspath/extension.go, RootedFilePath.AnyExtension, the script kinds of
+// core.go and the Tristate methods:
 // test/tspath_extension.expected is what the Go code prints
 // (tools/goref.sh tspath_extension).
 uses io, alloc

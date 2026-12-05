@@ -1,0 +1,6 @@
+// Port of tsc/internal/tspath/dynamic.go (so far: its constants).
+
+const DYNAMIC_URI_FILE_NAME_PREFIX = "^/~ts-uri~/"
+const DYNAMIC_URI_PATH_SEGMENT_ESCAPE_PREFIX = "~ts-uri-escape~"
+const DYNAMIC_URI_MODULE_SPECIFIER_ESCAPE_PREFIX = "~ts-uri-spec~"
+const DYNAMIC_URI_NO_PATH_ESCAPE_PREFIX = "~ts-uri-no-path~"

@@ -1,0 +1,1217 @@
+// Port of tsc/internal/tspath/path.go. Not yet ported, until a caller
+// needs them: ForEachAncestorDirectoryStoppingAtGlobalCache,
+// ForEachAncestorDirectory, SplitVolumePath, getCommonParents and
+// getCommonParentsWorker.
+uses alloc
+
+const builtin = @import("../go/builtin.egg")
+const cmp = @import("../go/cmp.egg")
+const strings = @import("../go/strings.egg")
+const unicode = @import("../go/unicode.egg")
+const stringutil = @import("../stringutil/compare.egg")
+const util = @import("../stringutil/util.egg")
+const utf8 = @import("../go/utf8.egg")
+const dynamic = @import("dynamic.egg")
+const rooted_path = @import("rooted_path.egg")
+
+// Internally, we represent paths as strings with '/' as the directory separator.
+// When we make system calls (eg: LanguageServiceHost.getDirectory()),
+// we expect the host to correctly handle paths in our specified format.
+const DIRECTORY_SEPARATOR: u8 = '/'
+const URL_SCHEME_SEPARATOR = "://"
+
+//// Path Tests
+
+// Determines whether a byte corresponds to `/` or `\`.
+fn is_any_directory_separator(char: u8) bool {
+    return char == '/' or char == '\\'
+}
+
+// Determines whether a path starts with a URL scheme (e.g. starts with `http://`, `ftp://`, `file://`, etc.).
+fn is_url(path: []u8) bool {
+    return get_encoded_root_length(path) < 0
+}
+
+// Determines whether a path is an absolute disk path (e.g. starts with `/`, or a dos path
+// like `c:`, `c:\` or `c:/`).
+fn is_rooted_disk_path(path: []u8) bool {
+    return get_encoded_root_length(path) > 0
+}
+
+// IsDynamicFileName returns true if the file name represents a dynamic/virtual file
+// that doesn't exist on disk (e.g., untitled files with paths like "^/untitled/...").
+fn is_dynamic_file_name(file_name: []u8) bool {
+    return strings.has_prefix(file_name, "^/")
+}
+
+// Determines whether a path starts with an absolute path component (i.e. `/`, `c:/`, `file://`, etc.).
+fn path_is_absolute(path: []u8) bool {
+    return get_encoded_root_length(path) != 0
+}
+
+fn has_trailing_directory_separator(path: []u8) bool {
+    return @len(path) > 0 and is_any_directory_separator(path[@len(path) - 1])
+}
+
+// Combines paths. If a path is absolute, it replaces any previous path. Relative paths are not simplified.
+//
+//	// Non-rooted
+//	CombinePaths("path", "to", "file.ext") === "path/to/file.ext"
+//	CombinePaths("path", "dir", "..", "to", "file.ext") === "path/dir/../to/file.ext"
+//	// POSIX
+//	CombinePaths("/path", "to", "file.ext") === "/path/to/file.ext"
+//	CombinePaths("/path", "/to", "file.ext") === "/to/file.ext"
+fn combine_paths(a: Allocator, first_path: []u8, paths: [][]u8) Buf(u8) {
+    // TODO (drosen): There is potential for a fast path here.
+    // In the case where we find the last absolute path and just path.Join from there.
+    var b = normalize_slashes(a, first_path)
+
+    // To provide a way to "set" the path, keep track of the start and then slice.
+    // This will waste some memory each time we do it, but saving memory is more common.
+    var start: i64 = 0
+
+    for (paths) |p| {
+        if (@len(p) == 0) {
+            continue
+        }
+        const trailing_path = normalize_slashes(a, p)
+        defer a.free(trailing_path)
+        const result_is_empty = @len(b) == start
+        const trailing_path_is_rooted = !result_is_empty and get_root_length(trailing_path) != 0
+        if (result_is_empty or trailing_path_is_rooted) {
+            // `trailingPath` is absolute.
+            start = @len(b)
+            a.append_str(&b, trailing_path)
+        } else {
+            if (!has_trailing_directory_separator(b[start..])) {
+                a.push(&b, DIRECTORY_SEPARATOR)
+            }
+            a.append_str(&b, trailing_path)
+        }
+    }
+    if (start == 0) {
+        return b
+    }
+    const result = a.concat(b[start..], "")
+    a.free(b)
+    return result
+}
+
+fn get_path_components(a: Allocator, path: []u8) Buf(Buf(u8)) {
+    const p = normalize_slashes(a, path)
+    defer a.free(p)
+    return path_components(a, p, get_root_length(p))
+}
+
+fn resolve_path_components(a: Allocator, path: []u8, current_directory: []u8) Buf(Buf(u8)) {
+    const p = combine_paths(a, current_directory, [_][]u8{ path }[0..])
+    defer a.free(p)
+    return path_components(a, p, get_root_length(p))
+}
+
+fn path_components(a: Allocator, path: []u8, root_length: i64) Buf(Buf(u8)) {
+    var components: Buf(Buf(u8)) = .empty
+    a.push(&components, a.concat(path[0..root_length], ""))
+    // strings.Split(path[rootLength:], "/"), without a last ""
+    const rest = path[root_length..]
+    var start: i64 = 0
+    var i: i64 = 0
+    while (i <= @len(rest)) {
+        if (i == @len(rest) or rest[i] == '/') {
+            a.push(&components, a.concat(rest[start..i], ""))
+            start = i + 1
+        }
+        i = i + 1
+    }
+    if (@len(components[@len(components) - 1]) == 0) {
+        if (a.pop(&components)) |last| {
+            a.free(last)
+        }
+    }
+    return components
+}
+
+fn is_volume_character(char: u8) bool {
+    return char >= 'a' and char <= 'z' or char >= 'A' and char <= 'Z'
+}
+
+fn get_file_url_volume_separator_end(url: []u8, start: i64) i64 {
+    if (@len(url) <= start) {
+        return -1
+    }
+    const ch0 = url[start]
+    if (ch0 == ':') {
+        return start + 1
+    }
+    if (ch0 == '%' and @len(url) > start + 2 and url[start + 1] == '3') {
+        const ch2 = url[start + 2]
+        if (ch2 == 'a' or ch2 == 'A') {
+            return start + 3
+        }
+    }
+    return -1
+}
+
+fn get_encoded_root_length(path: []u8) i64 {
+    const ln = @len(path)
+    if (ln == 0) {
+        return 0
+    }
+    const ch0 = path[0]
+
+    // POSIX or UNC
+    if (ch0 == '/' or ch0 == '\\') {
+        if (ln == 1 or path[1] != ch0) {
+            return 1 // POSIX: "/" (or non-normalized "\")
+        }
+
+        const offset: i64 = 2
+        const p1 = strings.index_byte(path[offset..], ch0)
+        if (p1 < 0) {
+            return ln // UNC: "//server" or "\\server"
+        }
+
+        return p1 + offset + 1 // UNC: "//server/" or "\\server\"
+    }
+
+    // DOS
+    if (is_volume_character(ch0) and ln > 1 and path[1] == ':') {
+        if (ln == 2) {
+            return 2 // DOS: "c:" (but not "c:d")
+        }
+        const ch2 = path[2]
+        if (ch2 == '/' or ch2 == '\\') {
+            return 3 // DOS: "c:/" or "c:\"
+        }
+    }
+
+    // Untitled paths (e.g., "^/untitled/ts-nul-authority/Untitled-1")
+    if (ch0 == '^' and ln > 1 and path[1] == '/') {
+        if (strings.has_prefix(path, dynamic.DYNAMIC_URI_FILE_NAME_PREFIX)) {
+            const scheme_end = strings.index_byte(path[@len(dynamic.DYNAMIC_URI_FILE_NAME_PREFIX)..], '/')
+            if (scheme_end != -1) {
+                const authority_start = @len(dynamic.DYNAMIC_URI_FILE_NAME_PREFIX) + scheme_end + 1
+                const authority_end = strings.index_byte(path[authority_start..], '/')
+                if (authority_end != -1) {
+                    return authority_start + authority_end + 1
+                }
+                return ~ln
+            }
+        }
+        return 2 // Untitled: "^/"
+    }
+
+    // URL
+    const scheme_end = strings.index(path, URL_SCHEME_SEPARATOR)
+    if (scheme_end != -1) {
+        const authority_start = scheme_end + @len(URL_SCHEME_SEPARATOR)
+        const authority_length = strings.index(path[authority_start..], "/")
+        if (authority_length != -1) { // URL: "file:///", "file://server/", "file://server/path"
+            const authority_end = authority_start + authority_length
+
+            // For local "file" URLs, include the leading DOS volume (if present).
+            // Per https://www.ietf.org/rfc/rfc1738.txt, a host of "" or "localhost" is a
+            // special case interpreted as "the machine from which the URL is being interpreted".
+            const scheme = path[0..scheme_end]
+            const authority = path[authority_start..authority_end]
+            if (stringutil.equate_string_case_insensitive(scheme, "file") and
+                (@len(authority) == 0 or stringutil.equate_string_case_insensitive(authority, "localhost")) and
+                (@len(path) > authority_end + 2) and
+                is_volume_character(path[authority_end + 1])) {
+                const volume_separator_end = get_file_url_volume_separator_end(path, authority_end + 2)
+                if (volume_separator_end != -1) {
+                    if (volume_separator_end == @len(path)) {
+                        // URL: "file:///c:", "file://localhost/c:", "file:///c$3a", "file://localhost/c%3a"
+                        // but not "file:///c:d" or "file:///c%3ad"
+                        return ~volume_separator_end
+                    }
+                    if (path[volume_separator_end] == '/') {
+                        // URL: "file:///c:/", "file://localhost/c:/", "file:///c%3a/", "file://localhost/c%3a/"
+                        return ~(volume_separator_end + 1)
+                    }
+                }
+            }
+            return ~(authority_end + 1) // URL: "file://server/", "http://server/"
+        }
+        return ~ln // URL: "file://server", "http://server"
+    }
+
+    // relative
+    return 0
+}
+
+fn get_root_length(path: []u8) i64 {
+    const root_length = get_encoded_root_length(path)
+    if (root_length < 0) {
+        return ~root_length
+    }
+    return root_length
+}
+
+fn get_directory_path(a: Allocator, path: []u8) Buf(u8) {
+    const p = normalize_slashes(a, path)
+    defer a.free(p)
+    return a.concat(get_directory_path_from_normalized(p), "")
+}
+
+fn get_directory_path_from_normalized(path: []u8) []u8 from path {
+    // If the path provided is itself a root, then return it.
+    const root_length = get_root_length(path)
+    if (root_length == @len(path)) {
+        return path
+    }
+
+    // return the leading portion of the path up to the last (non-terminal) directory separator
+    // but not including any trailing directory separator.
+    const p = remove_trailing_directory_separator(path)
+    return p[0..builtin.max(root_length, strings.last_index(p, "/"))]
+}
+
+fn get_path_from_path_components(a: Allocator, path_components_: []Buf(u8)) Buf(u8) {
+    if (@len(path_components_) == 0) {
+        return .empty
+    }
+
+    var result = a.concat(path_components_[0], "")
+    if (@len(result) != 0 and !has_trailing_directory_separator(result)) {
+        a.push(&result, '/')
+    }
+
+    var i: i64 = 1
+    while (i < @len(path_components_)) {
+        if (i > 1) {
+            a.push(&result, '/')
+        }
+        a.append_str(&result, path_components_[i])
+        i = i + 1
+    }
+    return result
+}
+
+fn normalize_slashes(a: Allocator, path: []u8) Buf(u8) {
+    return strings.replace_all(a, path, "\\", "/")
+}
+
+fn reduce_path_components(a: Allocator, components: []Buf(u8)) Buf(Buf(u8)) {
+    var reduced: Buf(Buf(u8)) = .empty
+    if (@len(components) == 0) {
+        return reduced
+    }
+    a.push(&reduced, a.concat(components[0], ""))
+    var i: i64 = 1
+    while (i < @len(components)) {
+        const component = components[i][0..]
+        i = i + 1
+        if (@len(component) == 0) {
+            continue
+        }
+        if (component == ".") {
+            continue
+        }
+        if (component == "..") {
+            if (@len(reduced) > 1) {
+                if (reduced[@len(reduced) - 1] != "..") {
+                    if (a.pop(&reduced)) |last| {
+                        a.free(last)
+                    }
+                    continue
+                }
+            } else if (@len(reduced[0]) != 0) {
+                continue
+            }
+        }
+        a.push(&reduced, a.concat(component, ""))
+    }
+    return reduced
+}
+
+// Combines and resolves paths. If a path is absolute, it replaces any previous path. Any
+// `.` and `..` path components are resolved. Trailing directory separators are preserved.
+//
+// resolvePath("/path", "to", "file.ext") == "path/to/file.ext"
+// resolvePath("/path", "to", "file.ext/") == "path/to/file.ext/"
+// resolvePath("/path", "dir", "..", "to", "file.ext") == "path/to/file.ext"
+fn resolve_path(a: Allocator, path: []u8, paths: [][]u8) Buf(u8) {
+    const combined_path = if (@len(paths) > 0) combine_paths(a, path, paths) else normalize_slashes(a, path)
+    defer a.free(combined_path)
+    return normalize_path(a, combined_path)
+}
+
+fn resolve_path_without_trailing_directory_separator(a: Allocator, path: []u8, paths: [][]u8) Buf(u8) {
+    const resolved = resolve_path(a, path, paths)
+    if (@len(resolved) > get_root_length(resolved)) {
+        const result = a.concat(remove_trailing_directory_separator(resolved), "")
+        a.free(resolved)
+        return result
+    }
+    return resolved
+}
+
+fn get_normalized_path_components(a: Allocator, path: []u8, current_directory: []u8) Buf(Buf(u8)) {
+    const combined = combine_paths(a, current_directory, [_][]u8{ path }[0..])
+    defer a.free(combined)
+    return get_normalized_path_components_from_combined(a, combined)
+}
+
+fn get_normalized_path_components_from_combined(a: Allocator, path: []u8) Buf(Buf(u8)) {
+    const root_length = get_root_length(path)
+    // Always include the root component (empty string for relative paths).
+    var components: Buf(Buf(u8)) = .empty
+    a.push(&components, a.concat(path[0..root_length], ""))
+
+    var i = root_length
+    while (i < @len(path)) {
+        // Skip directory separators (handles consecutive separators and trailing '/').
+        while (i < @len(path) and path[i] == '/') {
+            i = i + 1
+        }
+        if (i >= @len(path)) {
+            break
+        }
+
+        const start = i
+        while (i < @len(path) and path[i] != '/') {
+            i = i + 1
+        }
+        const component = path[start..i]
+
+        if (@len(component) == 0 or component == ".") {
+            continue
+        }
+        if (component == "..") {
+            if (@len(components) > 1) {
+                if (components[@len(components) - 1] != "..") {
+                    if (a.pop(&components)) |last| {
+                        a.free(last)
+                    }
+                    continue
+                }
+            } else if (@len(components[0]) != 0) {
+                // If this is an absolute path, we can't go above the root.
+                continue
+            }
+        }
+
+        a.push(&components, a.concat(component, ""))
+    }
+
+    return components
+}
+
+fn get_normalized_absolute_path(a: Allocator, file_name: []u8, current_directory: rooted_path.RootedDirectoryPath) Buf(u8) {
+    const root_length = get_root_length(file_name)
+    // CombinePaths normalizes slashes, so not necessary in other branch
+    const name = if (root_length == 0 and current_directory != "") combine_paths(a, current_directory.as_string(), [_][]u8{ file_name }[0..]) else normalize_slashes(a, file_name)
+    defer a.free(name)
+    return get_normalized_absolute_path_from_normalized_slashes(a, name)
+}
+
+fn get_normalized_absolute_path_from_directory(a: Allocator, file_name: []u8, current_directory: rooted_path.RootedDirectoryPath) Buf(u8) {
+    const root_length = get_root_length(file_name)
+    var name: Buf(u8) = .empty
+    defer a.free(name)
+    if (root_length == 0 and current_directory != "") {
+        if (@len(file_name) == 0) {
+            a.append_str(&name, current_directory.as_string())
+        } else {
+            const slashes = normalize_slashes(a, file_name)
+            defer a.free(slashes)
+            a.free(name)
+            name = rooted_path.append_path_to_directory(a, current_directory, slashes)
+        }
+    } else {
+        // CombinePaths normalizes slashes, so not necessary in other branch
+        a.free(name)
+        name = normalize_slashes(a, file_name)
+    }
+    return get_normalized_absolute_path_from_normalized_slashes(a, name)
+}
+
+// normalized = text, in place.
+fn set_text(a: Allocator, inout b: Buf(u8), text: []u8) void {
+    a.resize(&b, 0, 0)
+    a.append_str(&b, text)
+}
+
+fn get_normalized_absolute_path_from_normalized_slashes(a: Allocator, file_name: []u8) Buf(u8) {
+    const root_length = get_root_length(file_name)
+    if (simple_normalize_path(a, file_name)) |simple_normalized| {
+        const length = @len(simple_normalized)
+        if (length > root_length) {
+            const result = a.concat(remove_trailing_directory_separator(simple_normalized), "")
+            a.free(simple_normalized)
+            return result
+        }
+        if (length == root_length and root_length != 0) {
+            const result = ensure_trailing_directory_separator(a, simple_normalized)
+            a.free(simple_normalized)
+            return result
+        }
+        return simple_normalized
+    }
+
+    const length = @len(file_name)
+    const root = file_name[0..root_length]
+    // `normalized` is only initialized once `fileName` is determined to be non-normalized.
+    // `changed` is set at the same time.
+    var changed = false
+    var normalized: Buf(u8) = .empty
+    var segment_start: i64 = 0
+    var index = root_length
+    var normalized_up_to = index
+    var seen_non_dot_dot_segment = root_length != 0
+    while (index < length) {
+        // At beginning of segment
+        segment_start = index
+        var ch = file_name[index]
+        while (ch == '/') {
+            index = index + 1
+            if (index < length) {
+                ch = file_name[index]
+            } else {
+                break
+            }
+        }
+        if (index > segment_start) {
+            // Seen superfluous separator
+            if (!changed) {
+                set_text(a, &normalized, file_name[0..builtin.max(root_length, segment_start - 1)])
+                changed = true
+            }
+            if (index == length) {
+                break
+            }
+            segment_start = index
+        }
+        // Past any superfluous separators
+        var segment_end = strings.index_byte(file_name[index + 1..], '/')
+        if (segment_end == -1) {
+            segment_end = length
+        } else {
+            segment_end = segment_end + index + 1
+        }
+        const segment_length = segment_end - segment_start
+        if (segment_length == 1 and file_name[index] == '.') {
+            // "." segment (skip)
+            if (!changed) {
+                set_text(a, &normalized, file_name[0..normalized_up_to])
+                changed = true
+            }
+        } else if (segment_length == 2 and file_name[index] == '.' and file_name[index + 1] == '.') {
+            // ".." segment
+            if (!seen_non_dot_dot_segment) {
+                if (changed) {
+                    if (@len(normalized) == root_length) {
+                        a.append_str(&normalized, "..")
+                    } else {
+                        a.append_str(&normalized, "/..")
+                    }
+                } else {
+                    normalized_up_to = index + 2
+                }
+            } else if (!changed) {
+                if (normalized_up_to - 1 >= 0) {
+                    set_text(a, &normalized, file_name[0..builtin.max(root_length, strings.last_index_byte(file_name[0..normalized_up_to - 1], '/'))])
+                } else {
+                    set_text(a, &normalized, file_name[0..normalized_up_to])
+                }
+                changed = true
+                seen_non_dot_dot_segment = (@len(normalized) != root_length or root_length != 0) and normalized != ".." and !strings.has_suffix(normalized, "/..")
+            } else {
+                const last_slash = strings.last_index_byte(normalized, '/')
+                if (last_slash != -1) {
+                    a.resize(&normalized, builtin.max(root_length, last_slash), 0)
+                } else {
+                    set_text(a, &normalized, root)
+                }
+                seen_non_dot_dot_segment = (@len(normalized) != root_length or root_length != 0) and normalized != ".." and !strings.has_suffix(normalized, "/..")
+            }
+        } else if (changed) {
+            if (@len(normalized) != root_length) {
+                a.push(&normalized, '/')
+            }
+            seen_non_dot_dot_segment = true
+            a.append_str(&normalized, file_name[segment_start..segment_end])
+        } else {
+            seen_non_dot_dot_segment = true
+            normalized_up_to = segment_end
+        }
+        index = segment_end + 1
+    }
+    if (changed) {
+        return normalized
+    }
+    a.free(normalized)
+    if (length > root_length) {
+        return a.concat(remove_trailing_directory_separators(file_name), "")
+    }
+    if (length == root_length) {
+        return ensure_trailing_directory_separator(a, file_name)
+    }
+    return a.concat(file_name, "")
+}
+
+// Go's (string, bool): the path, or null for false.
+fn simple_normalize_path(a: Allocator, path: []u8) ?Buf(u8) {
+    // Most paths don't require normalization
+    if (!has_relative_path_segment(path)) {
+        return a.concat(path, "")
+    }
+    // Some paths only require cleanup of `/./` or leading `./`
+    const simplified = strings.replace_all(a, path, "/./", "/")
+    defer a.free(simplified)
+    const trimmed = strings.trim_prefix(simplified, "./")
+    if (trimmed != path and !has_relative_path_segment(trimmed) and !(trimmed != simplified and strings.has_prefix(trimmed, "/"))) {
+        // If we trimmed a leading "./" and the path now starts with "/", we changed the meaning
+        return a.concat(trimmed, "")
+    }
+    return null
+}
+
+// hasRelativePathSegment reports whether p contains ".", "..", "./", "../", "/.", "/..", "//", "/./", or "/../".
+fn has_relative_path_segment(p: []u8) bool {
+    const n = @len(p)
+    if (n == 0) {
+        return false
+    }
+
+    if (p == "." or p == "..") {
+        return true
+    }
+
+    // Leading "./" OR "../"
+    if (p[0] == '.') {
+        if (n >= 2 and p[1] == '/') {
+            return true
+        }
+        // Leading "../"
+        if (n >= 3 and p[1] == '.' and p[2] == '/') {
+            return true
+        }
+    }
+    // Trailing "/." OR "/.."
+    if (p[n - 1] == '.') {
+        if (n >= 2 and p[n - 2] == '/') {
+            return true
+        }
+        if (n >= 3 and p[n - 2] == '.' and p[n - 3] == '/') {
+            return true
+        }
+    }
+
+    // Now look for any `//` or `/./` or `/../`
+
+    var prev_slash = false
+    var seg_len: i64 = 0 // length of current segment since last slash
+    var dot_count: i64 = 0 // consecutive dots at start of the current segment; -1 => not only dots
+
+    for (p) |c| {
+        if (c == '/') {
+            // "//"
+            if (prev_slash) {
+                return true
+            }
+            // "/./" or "/../"
+            if ((seg_len == 1 and dot_count == 1) or (seg_len == 2 and dot_count == 2)) {
+                return true
+            }
+            prev_slash = true
+            seg_len = 0
+            dot_count = 0
+            continue
+        }
+
+        if (c == '.') {
+            if (dot_count >= 0) {
+                dot_count = dot_count + 1
+            }
+        } else {
+            dot_count = -1
+        }
+        seg_len = seg_len + 1
+        prev_slash = false
+    }
+
+    // Trailing "/." or "/.."
+    return (seg_len == 1 and dot_count == 1) or (seg_len == 2 and dot_count == 2)
+}
+
+fn normalize_path(a: Allocator, path: []u8) Buf(u8) {
+    const p = normalize_slashes(a, path)
+    defer a.free(p)
+    const normalized = get_normalized_absolute_path_from_normalized_slashes(a, p)
+    if (@len(normalized) != 0 and has_trailing_directory_separator(p)) {
+        const result = ensure_trailing_directory_separator(a, normalized)
+        a.free(normalized)
+        return result
+    }
+    return normalized
+}
+
+// trimRuneCount returns the suffix of s after skipping up to runeCount runes,
+// clamping to the end of s if it has fewer runes than runeCount.
+fn trim_rune_count(s: []u8, rune_count: i64) []u8 from s {
+    var i: i64 = 0
+    var n: i64 = 0
+    while (n < rune_count) {
+        if (i >= @len(s)) {
+            break
+        }
+        i = i + util.decode_rune(s[i..]).size
+        n = n + 1
+    }
+    return s[i..]
+}
+
+// We convert the file names to lower case as key for file name on case insensitive file system
+// While doing so we need to handle special characters (eg \u0130) to ensure that we dont convert
+// it to lower case, fileName with its lowercase form can exist along side it.
+// Handle special characters and make those case sensitive instead
+//
+// |-#--|-Unicode--|-Char code-|-Desc-------------------------------------------------------------------|
+// | 1. | i        | 105       | Ascii i                                                                |
+// | 2. | I        | 73        | Ascii I                                                                |
+// |-------- Special characters ------------------------------------------------------------------------|
+// | 3. | \u0130   | 304       | Upper case I with dot above                                            |
+// | 4. | i,\u0307 | 105,775   | i, followed by 775: Lower case of (3rd item)                           |
+// | 5. | I,\u0307 | 73,775    | I, followed by 775: Upper case of (4th item), lower case is (4th item) |
+// | 6. | \u0131   | 305       | Lower case i without dot, upper case is I (2nd item)                   |
+// | 7. | \u00DF   | 223       | Lower case sharp s                                                     |
+//
+// Because item 3 is special where in its lowercase character has its own
+// upper case form we cant convert its case.
+// Rest special characters are either already in lower case format or
+// they have corresponding upper case character so they dont need special handling
+fn to_file_name_lower_case(a: Allocator, file_name: []u8) Buf(u8) {
+    const I_WITH_DOT: i32 = 0x130
+
+    var ascii = true
+    var needs_lower = false
+    for (file_name) |c| {
+        if (c >= 0x80) {
+            ascii = false
+            break
+        }
+        if ('A' <= c and c <= 'Z') {
+            needs_lower = true
+        }
+    }
+    if (ascii) {
+        if (!needs_lower) {
+            return a.concat(file_name, "")
+        }
+        var b: Buf(u8) = .empty
+        for (file_name) |c| {
+            if ('A' <= c and c <= 'Z') {
+                a.push(&b, c + ('a' - 'A')) // +32
+            } else {
+                a.push(&b, c)
+            }
+        }
+        return b
+    }
+
+    return strings.map(a, fn(r: i32) i32 {
+        if (r == I_WITH_DOT) {
+            return r
+        }
+        return unicode.to_lower(r)
+    }, file_name)
+}
+
+fn remove_trailing_directory_separator(path: []u8) []u8 from path {
+    if (has_trailing_directory_separator(path)) {
+        return path[0..@len(path) - 1]
+    }
+    return path
+}
+
+fn remove_trailing_directory_separators(path: []u8) []u8 from path {
+    var n = @len(path)
+    while (has_trailing_directory_separator(path[0..n])) {
+        n = n - 1
+    }
+    return path[0..n]
+}
+
+fn ensure_trailing_directory_separator(a: Allocator, path: []u8) Buf(u8) {
+    if (!has_trailing_directory_separator(path)) {
+        return a.concat(path, "/")
+    }
+
+    return a.concat(path, "")
+}
+
+//// Relative Paths
+
+fn get_path_components_relative_to(a: Allocator, from: []u8, to: []u8, case_sensitivity: CaseSensitivity) Buf(Buf(u8)) {
+    const from_all = get_path_components(a, from)
+    defer a.free(from_all)
+    const from_components = reduce_path_components(a, from_all[0..])
+    defer a.free(from_components)
+    const to_all = get_path_components(a, to)
+    defer a.free(to_all)
+    const to_components = reduce_path_components(a, to_all[0..])
+    defer a.free(to_components)
+    return get_path_components_relative_to_(a, from_components[0..], to_components[0..], case_sensitivity)
+}
+
+fn resolve_path_components_relative_to(a: Allocator, from: []u8, to: []u8, current_directory: rooted_path.RootedDirectoryPath, case_sensitivity: CaseSensitivity) Buf(Buf(u8)) {
+    const from_all = resolve_path_components(a, from, current_directory.as_string())
+    defer a.free(from_all)
+    const from_components = reduce_path_components(a, from_all[0..])
+    defer a.free(from_components)
+    const to_all = resolve_path_components(a, to, current_directory.as_string())
+    defer a.free(to_all)
+    const to_components = reduce_path_components(a, to_all[0..])
+    defer a.free(to_components)
+    return get_path_components_relative_to_(a, from_components[0..], to_components[0..], case_sensitivity)
+}
+
+fn get_path_components_relative_to_(a: Allocator, from_components: []Buf(u8), to_components: []Buf(u8), case_sensitivity: CaseSensitivity) Buf(Buf(u8)) {
+    var start: i64 = 0
+    const max_common_components = builtin.min(@len(from_components), @len(to_components))
+    const string_equaler = case_sensitivity.get_equality_comparer()
+    while (start < max_common_components) {
+        const from_component = from_components[start][0..]
+        const to_component = to_components[start][0..]
+        if (start == 0) {
+            if (!stringutil.equate_string_case_insensitive(from_component, to_component)) {
+                break
+            }
+        } else {
+            if (!string_equaler(from_component, to_component)) {
+                break
+            }
+        }
+        start = start + 1
+    }
+
+    var result: Buf(Buf(u8)) = .empty
+    if (start == 0) {
+        for (to_components) |component| {
+            a.push(&result, a.concat(component, ""))
+        }
+        return result
+    }
+
+    const num_dot_dot_slashes = @len(from_components) - start
+
+    a.push(&result, .empty)
+    // Add all the relative components until we hit a common directory.
+    var i: i64 = 0
+    while (i < num_dot_dot_slashes) {
+        a.push(&result, a.concat("..", ""))
+        i = i + 1
+    }
+    // Now add all the remaining components of the "to" path.
+    for (to_components[start..]) |component| {
+        a.push(&result, a.concat(component, ""))
+    }
+
+    return result
+}
+
+fn get_relative_path_from_directory(a: Allocator, from_directory: []u8, to: []u8, case_sensitivity: CaseSensitivity) Buf(u8) {
+    if ((get_root_length(from_directory) > 0) != (get_root_length(to) > 0)) {
+        @panic("paths must either both be absolute or both be relative")
+    }
+    const path_components_ = get_path_components_relative_to(a, from_directory, to, case_sensitivity)
+    defer a.free(path_components_)
+    return get_path_from_path_components(a, path_components_[0..])
+}
+
+fn resolve_relative_path_from_directory(a: Allocator, from_directory: []u8, to: []u8, current_directory: rooted_path.RootedDirectoryPath, case_sensitivity: CaseSensitivity) Buf(u8) {
+    if ((get_root_length(from_directory) > 0) != (get_root_length(to) > 0)) {
+        @panic("paths must either both be absolute or both be relative")
+    }
+    const path_components_ = resolve_path_components_relative_to(a, from_directory, to, current_directory, case_sensitivity)
+    defer a.free(path_components_)
+    return get_path_from_path_components(a, path_components_[0..])
+}
+
+fn get_relative_path_from_file(a: Allocator, from: []u8, to: []u8, case_sensitivity: CaseSensitivity) Buf(u8) {
+    const directory = get_directory_path(a, from)
+    defer a.free(directory)
+    const relative = get_relative_path_from_directory(a, directory, to, case_sensitivity)
+    defer a.free(relative)
+    return ensure_path_is_non_module_name(a, relative)
+}
+
+fn convert_to_relative_path(a: Allocator, absolute_or_relative_path: []u8, current_directory: rooted_path.RootedDirectoryPath, case_sensitivity: CaseSensitivity) Buf(u8) {
+    if (!is_rooted_disk_path(absolute_or_relative_path)) {
+        return a.concat(absolute_or_relative_path, "")
+    }
+
+    return resolve_relative_path_to_directory_or_url(a, current_directory.as_string(), absolute_or_relative_path, false, current_directory, case_sensitivity)
+}
+
+fn get_relative_path_to_directory_or_url(a: Allocator, directory_path_or_url: []u8, relative_or_absolute_path: []u8, is_absolute_path_an_url: bool, case_sensitivity: CaseSensitivity) Buf(u8) {
+    var path_components_ = get_path_components_relative_to(a, directory_path_or_url, relative_or_absolute_path, case_sensitivity)
+    defer a.free(path_components_)
+    return get_relative_path_to_directory_or_url_(a, &path_components_, is_absolute_path_an_url)
+}
+
+fn resolve_relative_path_to_directory_or_url(a: Allocator, directory_path_or_url: []u8, relative_or_absolute_path: []u8, is_absolute_path_an_url: bool, current_directory: rooted_path.RootedDirectoryPath, case_sensitivity: CaseSensitivity) Buf(u8) {
+    var path_components_ = resolve_path_components_relative_to(a, directory_path_or_url, relative_or_absolute_path, current_directory, case_sensitivity)
+    defer a.free(path_components_)
+    return get_relative_path_to_directory_or_url_(a, &path_components_, is_absolute_path_an_url)
+}
+
+fn get_relative_path_to_directory_or_url_(a: Allocator, inout path_components_: Buf(Buf(u8)), is_absolute_path_an_url: bool) Buf(u8) {
+    if (is_absolute_path_an_url and is_rooted_disk_path(path_components_[0])) {
+        const prefix = if (path_components_[0][0] == DIRECTORY_SEPARATOR) "file://" else "file:///"
+        const first_component = a.concat(prefix, path_components_[0])
+        a.free(@replace(&path_components_[0], first_component))
+    }
+
+    return get_path_from_path_components(a, path_components_[0..])
+}
+
+// Gets the portion of a path following the last (non-terminal) separator (`/`).
+// Semantics align with NodeJS's `path.basename` except that we support URL's as well.
+// If the base name has any one of the provided extensions, it is removed.
+//
+//	// POSIX
+//	GetBaseFileName("/path/to/file.ext") == "file.ext"
+//	GetBaseFileName("/path/to/") == "to"
+//	GetBaseFileName("/") == ""
+//	// DOS
+//	GetBaseFileName("c:/path/to/file.ext") == "file.ext"
+//	GetBaseFileName("c:/path/to/") == "to"
+//	GetBaseFileName("c:/") == ""
+//	GetBaseFileName("c:") == ""
+//	// URL
+//	GetBaseFileName("http://typescriptlang.org/path/to/file.ext") == "file.ext"
+//	GetBaseFileName("http://typescriptlang.org/path/to/") == "to"
+//	GetBaseFileName("http://typescriptlang.org/") == ""
+//	GetBaseFileName("http://typescriptlang.org") == ""
+//	GetBaseFileName("file://server/path/to/file.ext") == "file.ext"
+//	GetBaseFileName("file://server/path/to/") == "to"
+//	GetBaseFileName("file://server/") == ""
+//	GetBaseFileName("file://server") == ""
+//	GetBaseFileName("file:///path/to/file.ext") == "file.ext"
+//	GetBaseFileName("file:///path/to/") == "to"
+//	GetBaseFileName("file:///") == ""
+//	GetBaseFileName("file://") == ""
+fn get_base_file_name(a: Allocator, path: []u8) Buf(u8) {
+    const p = normalize_slashes(a, path)
+    defer a.free(p)
+    return a.concat(get_base_file_name_from_normalized(p), "")
+}
+
+fn get_base_file_name_from_normalized(path: []u8) []u8 from path {
+    // if the path provided is itself the root, then it has no file name.
+    const root_length = get_root_length(path)
+    if (root_length == @len(path)) {
+        return ""
+    }
+
+    // return the trailing portion of the path starting after the last (non-terminal) directory
+    // separator but not including any trailing directory separator.
+    const p = remove_trailing_directory_separator(path)
+    return p[builtin.max(get_root_length(p), strings.last_index(p, "/") + 1)..]
+}
+
+// Gets the file extension for a path.
+// If extensions are provided, gets the file extension for a path, provided it is one of the provided extensions.
+//
+//	GetAnyExtensionFromPath("/path/to/file.ext", nil, CaseSensitive) == ".ext"
+//	GetAnyExtensionFromPath("/path/to/file.ext/", nil, CaseSensitive) == ".ext"
+//	GetAnyExtensionFromPath("/path/to/file", nil, CaseSensitive) == ""
+//	GetAnyExtensionFromPath("/path/to.ext/file", nil, CaseSensitive) == ""
+//	GetAnyExtensionFromPath("/path/to/file.ext", ".ext", CaseInsensitive) === ".ext"
+//	GetAnyExtensionFromPath("/path/to/file.js", ".ext", CaseInsensitive) === ""
+//	GetAnyExtensionFromPath("/path/to/file.js", [".ext", ".js"], CaseInsensitive) === ".js"
+//	GetAnyExtensionFromPath("/path/to/file.ext", ".EXT", CaseSensitive) === ""
+fn get_any_extension_from_path(a: Allocator, path: []u8, extensions: []str, case_sensitivity: CaseSensitivity) Buf(u8) {
+    // Retrieves any string from the final "." onwards from a base file name.
+    // Unlike extensionFromPath, which throws an exception on unrecognized extensions.
+    if (@len(extensions) > 0) {
+        return a.concat(get_any_extension_from_path_worker(a, remove_trailing_directory_separator(path), extensions, case_sensitivity.get_equality_comparer()), "")
+    }
+
+    const p = normalize_slashes(a, path)
+    defer a.free(p)
+    return a.concat(get_any_extension_from_normalized_path(p), "")
+}
+
+fn get_any_extension_from_normalized_path(path: []u8) []u8 from path {
+    const base_file_name = get_base_file_name_from_normalized(path)
+    const extension_index = strings.last_index(base_file_name, ".")
+    if (extension_index >= 0) {
+        return base_file_name[extension_index..]
+    }
+    return ""
+}
+
+fn get_longest_extension_from_path(a: Allocator, path: []u8, extensions: []str, case_sensitivity: CaseSensitivity) []u8 from path {
+    const p = remove_trailing_directory_separator(path)
+    const comparer = case_sensitivity.get_equality_comparer()
+    // longest, as its length: it is always a suffix of p
+    var longest: i64 = 0
+    for (extensions) |extension| {
+        if (@len(extension) > longest) {
+            const matched = try_get_extension_from_path(a, p, extension, comparer)
+            if (@len(matched) != 0) {
+                longest = @len(matched)
+            }
+        }
+    }
+    return p[@len(p) - longest..]
+}
+
+fn get_any_extension_from_path_worker(a: Allocator, path: []u8, extensions: []str, string_equality_comparer: fn([]u8, []u8) bool) []u8 from path {
+    for (extensions) |extension| {
+        const result = try_get_extension_from_path(a, path, extension, string_equality_comparer)
+        if (@len(result) != 0) {
+            return result
+        }
+    }
+    return ""
+}
+
+fn try_get_extension_from_path(a: Allocator, path: []u8, extension: []u8, string_equality_comparer: fn([]u8, []u8) bool) []u8 from path {
+    const ext = if (!strings.has_prefix(extension, ".")) a.concat(".", extension) else a.concat(extension, "")
+    defer a.free(ext)
+    if (@len(path) >= @len(ext) and path[@len(path) - @len(ext)] == '.') {
+        const path_extension = path[@len(path) - @len(ext)..]
+        if (string_equality_comparer(path_extension, ext)) {
+            return path_extension
+        }
+    }
+    return ""
+}
+
+fn path_is_relative(path: []u8) bool {
+    // True if path is ".", "..", or starts with "./", "../", ".\\", or "..\\".
+
+    if (path == "." or path == "..") {
+        return true
+    }
+
+    if (@len(path) >= 2 and path[0] == '.' and (path[1] == '/' or path[1] == '\\')) {
+        return true
+    }
+
+    if (@len(path) >= 3 and path[0] == '.' and path[1] == '.' and (path[2] == '/' or path[2] == '\\')) {
+        return true
+    }
+
+    return false
+}
+
+// EnsurePathIsNonModuleName ensures a path is either absolute (prefixed with `/` or `c:`) or dot-relative (prefixed
+// with `./` or `../`) so as not to be confused with an unprefixed module name.
+fn ensure_path_is_non_module_name(a: Allocator, path: []u8) Buf(u8) {
+    if (!path_is_absolute(path) and !path_is_relative(path)) {
+        return a.concat("./", path)
+    }
+    return a.concat(path, "")
+}
+
+fn is_external_module_name_relative(module_name: []u8) bool {
+    // TypeScript 1.0 spec (April 2014): 11.2.1
+    // An external module name is "relative" if the first term is "." or "..".
+    // Update: We also consider a path like `C:\foo.ts` "relative" because we do not search for it in `node_modules` or treat it as an ambient module.
+    return path_is_relative(module_name) or is_rooted_disk_path(module_name)
+}
+
+// CaseSensitivity controls canonical path identity and comparison.
+// Its zero value is CaseInsensitive.
+const CaseSensitivity = distinct u8 {
+    fn is_case_sensitive(self: CaseSensitivity) bool {
+        return self == CASE_SENSITIVE
+    }
+
+    fn is_case_insensitive(self: CaseSensitivity) bool {
+        return self == CASE_INSENSITIVE
+    }
+
+    // Canonicalize applies c to text used for path comparison or keys.
+    fn canonicalize(self: CaseSensitivity, a: Allocator, text: []u8) Buf(u8) {
+        if (self.is_case_sensitive()) {
+            return a.concat(text, "")
+        }
+        return to_file_name_lower_case(a, text)
+    }
+
+    // TrimPrefix removes prefix from text according to c. It
+    // returns null (Go: text unchanged and false) when the prefix does not match.
+    //
+    // This must not slice text using len(prefix): canonicalization can change a
+    // string's UTF-8 byte length without changing its rune count.
+    fn trim_prefix(self: CaseSensitivity, a: Allocator, text: []u8, prefix: []u8) ?[]u8 from text {
+        if (self.is_case_sensitive()) {
+            if (strings.has_prefix(text, prefix)) {
+                return text[@len(prefix)..]
+            }
+            return null
+        }
+        const canonical_prefix = self.canonicalize(a, prefix)
+        defer a.free(canonical_prefix)
+        const canonical_text = self.canonicalize(a, text)
+        defer a.free(canonical_text)
+        if (!strings.has_prefix(canonical_text, canonical_prefix)) {
+            return null
+        }
+        return trim_rune_count(text, utf8.rune_count_in_string(canonical_prefix))
+    }
+
+    fn string(self: CaseSensitivity) str {
+        switch (self) {
+            CASE_INSENSITIVE => {
+                return "false"
+            }
+            CASE_SENSITIVE => {
+                return "true"
+            }
+            else => {
+                return "unknown"
+            }
+        }
+    }
+
+    fn get_comparer(self: CaseSensitivity) fn([]u8, []u8) i64 {
+        return stringutil.get_string_comparer(!self.is_case_sensitive())
+    }
+
+    fn get_equality_comparer(self: CaseSensitivity) fn([]u8, []u8) bool {
+        return stringutil.get_string_equality_comparer(!self.is_case_sensitive())
+    }
+}
+
+const CASE_INSENSITIVE: CaseSensitivity = 0
+const CASE_SENSITIVE: CaseSensitivity = 1
+
+fn compare_paths_relative_to(a: Allocator, x: []u8, y: []u8, current_directory: rooted_path.RootedDirectoryPath, case_sensitivity: CaseSensitivity) i64 {
+    const cx = combine_paths(a, current_directory.as_string(), [_][]u8{ x }[0..])
+    defer a.free(cx)
+    const cy = combine_paths(a, current_directory.as_string(), [_][]u8{ y }[0..])
+    defer a.free(cy)
+    return compare_paths(a, cx, cy, case_sensitivity)
+}
+
+fn compare_paths(a: Allocator, x: []u8, y: []u8, case_sensitivity: CaseSensitivity) i64 {
+    const cx = combine_paths(a, "", [_][]u8{ x }[0..])
+    defer a.free(cx)
+    const cy = combine_paths(a, "", [_][]u8{ y }[0..])
+    defer a.free(cy)
+    if (cx == cy) {
+        return 0
+    }
+    if (@len(cx) == 0) {
+        return -1
+    }
+    if (@len(cy) == 0) {
+        return 1
+    }
+
+    // NOTE: Performance optimization - shortcut if the root segments differ as there would be no
+    //       need to perform path reduction.
+    const x_root = cx[0..get_root_length(cx)]
+    const y_root = cy[0..get_root_length(cy)]
+    const result = stringutil.compare_strings_case_insensitive(x_root, y_root)
+    if (result != 0) {
+        return result
+    }
+
+    // NOTE: Performance optimization - shortcut if there are no relative path segments in
+    //       the non-root portion of the path
+    const x_rest = cx[@len(x_root)..]
+    const y_rest = cy[@len(y_root)..]
+    const comparer = case_sensitivity.get_comparer()
+    if (!has_relative_path_segment(x_rest) and !has_relative_path_segment(y_rest)) {
+        return comparer(x_rest, y_rest)
+    }
+
+    // The path contains a relative path segment. Normalize the paths and perform a slower component
+    // by component comparison.
+    const x_all = get_path_components(a, cx)
+    defer a.free(x_all)
+    const x_components = reduce_path_components(a, x_all[0..])
+    defer a.free(x_components)
+    const y_all = get_path_components(a, cy)
+    defer a.free(y_all)
+    const y_components = reduce_path_components(a, y_all[0..])
+    defer a.free(y_components)
+    const shared_length = builtin.min(@len(x_components), @len(y_components))
+    var i: i64 = 1
+    while (i < shared_length) {
+        const r = comparer(x_components[i], y_components[i])
+        if (r != 0) {
+            return r
+        }
+        i = i + 1
+    }
+    return cmp.compare(@len(x_components), @len(y_components))
+}
+
+fn contains_path(a: Allocator, parent: []u8, child: []u8, case_sensitivity: CaseSensitivity) bool {
+    const p = combine_paths(a, "", [_][]u8{ parent }[0..])
+    defer a.free(p)
+    const c = combine_paths(a, "", [_][]u8{ child }[0..])
+    defer a.free(c)
+    if (@len(p) == 0 or @len(c) == 0) {
+        return false
+    }
+    if (p == c) {
+        return true
+    }
+    const parent_all = get_path_components(a, p)
+    defer a.free(parent_all)
+    const parent_components = reduce_path_components(a, parent_all[0..])
+    defer a.free(parent_components)
+    const child_all = get_path_components(a, c)
+    defer a.free(child_all)
+    const child_components = reduce_path_components(a, child_all[0..])
+    defer a.free(child_components)
+    if (@len(child_components) < @len(parent_components)) {
+        return false
+    }
+
+    const component_comparer = case_sensitivity.get_equality_comparer()
+    var i: i64 = 0
+    while (i < @len(parent_components)) {
+        const comparer = if (i == 0) stringutil.equate_string_case_insensitive else component_comparer
+        if (!comparer(parent_components[i], child_components[i])) {
+            return false
+        }
+        i = i + 1
+    }
+
+    return true
+}
+
+fn file_extension_is(path: []u8, extension: []u8) bool {
+    return @len(path) > @len(extension) and strings.has_suffix(path, extension)
+}
+
+fn has_extension(a: Allocator, file_name: []u8) bool {
+    const base = get_base_file_name(a, file_name)
+    defer a.free(base)
+    return strings.contains(base, ".")
+}
+
+fn starts_with_directory(a: Allocator, file_name: []u8, directory_name: []u8, case_sensitivity: CaseSensitivity) bool {
+    if (@len(directory_name) == 0) {
+        return false
+    }
+
+    const canonical_file_name = case_sensitivity.canonicalize(a, file_name)
+    defer a.free(canonical_file_name)
+    const canonical = case_sensitivity.canonicalize(a, directory_name)
+    defer a.free(canonical)
+    const canonical_directory_name = strings.trim_suffix(strings.trim_suffix(canonical, "/"), "\\")
+
+    const with_slash = a.concat(canonical_directory_name, "/")
+    defer a.free(with_slash)
+    const with_backslash = a.concat(canonical_directory_name, "\\")
+    defer a.free(with_backslash)
+    return strings.has_prefix(canonical_file_name, with_slash) or
+        strings.has_prefix(canonical_file_name, with_backslash)
+}
+
+fn compare_number_of_directory_separators(path1: []u8, path2: []u8) i64 {
+    return cmp.compare(strings.count(path1, "/"), strings.count(path2, "/"))
+}

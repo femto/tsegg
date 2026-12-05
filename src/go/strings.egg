@@ -1,6 +1,5 @@
 // Port of the parts of Go's strings package (src/strings/strings.go,
-// src/strings/compare.go) that tsgo uses and Egg's std/text has no match
-// for: EqualFold, ToLower and Compare.
+// src/strings/compare.go) that tsgo uses.
 uses alloc
 
 const unicode = @import("unicode.egg")
@@ -125,4 +124,130 @@ fn compare(a: []u8, b: []u8) i64 {
         return -1
     }
     return 1
+}
+
+// Index of the first c in s, or -1.
+fn index_byte(s: []u8, c: u8) i64 {
+    var i: i64 = 0
+    while (i < @len(s)) {
+        if (s[i] == c) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+// Index of the last c in s, or -1.
+fn last_index_byte(s: []u8, c: u8) i64 {
+    var i = @len(s) - 1
+    while (i >= 0) {
+        if (s[i] == c) {
+            return i
+        }
+        i = i - 1
+    }
+    return -1
+}
+
+// Index of the first substr in s, or -1.
+fn index(s: []u8, substr: []u8) i64 {
+    const n = @len(substr)
+    var i: i64 = 0
+    while (i + n <= @len(s)) {
+        if (s[i..i + n] == substr) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+// Index of the last substr in s, or -1.
+fn last_index(s: []u8, substr: []u8) i64 {
+    const n = @len(substr)
+    var i = @len(s) - n
+    while (i >= 0) {
+        if (s[i..i + n] == substr) {
+            return i
+        }
+        i = i - 1
+    }
+    return -1
+}
+
+fn contains(s: []u8, substr: []u8) bool {
+    return index(s, substr) >= 0
+}
+
+fn has_prefix(s: []u8, prefix: []u8) bool {
+    return @len(s) >= @len(prefix) and s[0..@len(prefix)] == prefix
+}
+
+fn has_suffix(s: []u8, suffix: []u8) bool {
+    return @len(s) >= @len(suffix) and s[@len(s) - @len(suffix)..] == suffix
+}
+
+// s without a leading prefix (all of s if it has none).
+fn trim_prefix(s: []u8, prefix: []u8) []u8 from s {
+    if (has_prefix(s, prefix)) {
+        return s[@len(prefix)..]
+    }
+    return s
+}
+
+// s without a trailing suffix (all of s if it has none).
+fn trim_suffix(s: []u8, suffix: []u8) []u8 from s {
+    if (has_suffix(s, suffix)) {
+        return s[0..@len(s) - @len(suffix)]
+    }
+    return s
+}
+
+// How many substrs, not overlapping, s holds (a non-empty substr).
+fn count(s: []u8, substr: []u8) i64 {
+    var n: i64 = 0
+    var i: i64 = 0
+    while (true) {
+        const j = index(s[i..], substr)
+        if (j < 0) {
+            return n
+        }
+        n = n + 1
+        i = i + j + @len(substr)
+    }
+    @panic("unreachable")
+}
+
+// s with every old replaced by new (a non-empty old).
+fn replace_all(a: Allocator, s: []u8, old: []u8, new: []u8) Buf(u8) {
+    var out: Buf(u8) = .empty
+    var i: i64 = 0
+    while (true) {
+        const j = index(s[i..], old)
+        if (j < 0) {
+            a.append_str(&out, s[i..])
+            return out
+        }
+        a.append_str(&out, s[i..i + j])
+        a.append_str(&out, new)
+        i = i + j + @len(old)
+    }
+    @panic("unreachable")
+}
+
+// s with every rune r replaced by mapping(r); a negative one drops it. As
+// Go's, a byte that is not UTF-8 is U+FFFD to mapping.
+fn map(a: Allocator, mapping: fn(i32) i32, s: []u8) Buf(u8) {
+    var out: Buf(u8) = .empty
+    var i: i64 = 0
+    while (i < @len(s)) {
+        const d = util.decode_rune(s[i..])
+        const r = mapping(d.r)
+        if (r >= 0) {
+            util.append_utf8_rune(a, &out, r)
+        }
+        i = i + d.size
+    }
+    return out
 }

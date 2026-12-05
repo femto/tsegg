@@ -1,0 +1,15 @@
+// Go's built-in functions that Egg has no match for.
+
+fn max(x: i64, y: i64) i64 {
+    if (x > y) {
+        return x
+    }
+    return y
+}
+
+fn min(x: i64, y: i64) i64 {
+    if (x < y) {
+        return x
+    }
+    return y
+}

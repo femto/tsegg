@@ -169,6 +169,18 @@ again.
   (`NodeId` is a `distinct u32`, id 0 is nil). A node is a `NodeId`. Its header (kind,
   flags, position, end, parent) is a row of a `MultiArrayList`, and the data
   of each kind of node is a store of its own, which the header indexes.
+  The `AstStore`, one per program, is Go's `NodeFactory`:
+  `f.NewIfStatement(e, t, nil)` is `f.new_if_statement(a, e, t, ast.NODE_ID_NONE)`,
+  with Go's parameters in Go's order; `n.AsIfStatement()` is
+  `f.if_statement(n)`, a copy of the node's data (with Go's kind check),
+  and a field is written with `f.set_if_statement_expression(n, v)`. A
+  `*NodeList` is a `NodeListId` (`f.new_node_list(a, nodes)` copies the
+  nodes in), `ForEachChild(v)` is `f.for_each_child(n, v)` with a closure,
+  and `IsIfStatement`, `Name()`, `Modifiers()` and the kind guards
+  (`IsTokenKind`) are generated too. `Update*`, `VisitEachChild`, `Clone`
+  and the subtree facts come with the transformers. Nodes Go writes by hand
+  (`SourceFile`) are in `src/ast/ast.egg`. `tools/check_gen_ast.rb` checks
+  every `New*` and `ForEachChild` against Go's generated file.
 - `internal/diagnostics/diagnostics_generated.go`, from
   `diagnosticMessages.json`: `tools/gen_diagnostics.rb`.
 - `internal/stringutil/identifier_parts_generated.go` (Unicode 15.1.0

@@ -1,0 +1,127 @@
+// Nodes made by the AstStore (Go's NodeFactory), walked with
+// for_each_child, with name(), modifiers(), the is_* functions and the kind
+// guards: test/ast_factory.expected is what the Go code prints
+// (tools/goref.sh ast_factory).
+uses io, alloc
+
+const k = @import("tsegg/ast/kind_generated")
+const ast = @import("tsegg/ast/ast_generated")
+const hand = @import("tsegg/ast/ast")
+const nf = @import("tsegg/ast/nodeflags")
+const tf = @import("tsegg/ast/tokenflags")
+const core_text = @import("tsegg/core/text")
+
+fn dump(io: Io, a: Allocator, f: ast.AstStore, n: ast.NodeId, depth: i64) void {
+    var line: Buf(u8) = .empty
+    defer a.free(line)
+    var i: i64 = 0
+    while (i < depth) {
+        a.append_str(&line, "  ")
+        i = i + 1
+    }
+    a.append_str(&line, f.kind(n).string(a))
+    a.append_str(&line, " [")
+    a.append_int(&line, f.pos(n))
+    a.append_str(&line, ",")
+    a.append_int(&line, f.end(n))
+    a.append_str(&line, "] flags=")
+    a.append_int(&line, @as(i64, @as(u32, f.flags(n))))
+    a.append_str(&line, " name=")
+    const name = f.name(n)
+    if (name != ast.NODE_ID_NONE) {
+        a.append_str(&line, f.kind(name).string(a))
+    } else {
+        a.append_str(&line, "-")
+    }
+    a.append_str(&line, " mods=")
+    const mods = f.modifiers(n)
+    if (mods != ast.NODE_LIST_ID_NONE) {
+        a.append_int(&line, f.node_list_len(mods))
+        a.append_str(&line, "/")
+        a.append_int(&line, @as(i64, @as(u32, f.modifier_list_flags(mods))))
+    } else {
+        a.append_str(&line, "-")
+    }
+    io.print(line)
+    _ = f.for_each_child(n, fn(c: ast.NodeId) bool {
+        dump(io, a, f, c, depth + 1)
+        return false
+    })
+}
+
+fn guard_line(a: Allocator, g: fn(k.Kind) bool) Buf(u8) {
+    var b: Buf(u8) = .empty
+    var kind: k.Kind = 0
+    while (kind < k.KIND_COUNT) {
+        a.push(&b, if (g(kind)) '1' else '0')
+        kind = kind + 1
+    }
+    return b
+}
+
+fn main(io: Io, a: Allocator) void {
+    var f = ast.new_ast_store(a)
+    defer f.free(a)
+    const x = f.new_identifier(a, "x")
+    f.set_loc(x, 0, 1)
+    const num = f.new_numeric_literal(a, "42", tf.TOKEN_FLAGS_SCIENTIFIC | tf.TOKEN_FLAGS_UNTERMINATED | tf.TOKEN_FLAGS_HEX_SPECIFIER)
+    io.print("numeric flags ", f.numeric_literal(num).token_flags)
+    const plus = f.new_token(a, k.KIND_PLUS_TOKEN)
+    const bin = f.new_binary_expression(a, ast.NODE_LIST_ID_NONE, x, ast.NODE_ID_NONE, plus, num)
+    f.set_loc(bin, 0, 6)
+    const true_kw = f.new_token(a, k.KIND_TRUE_KEYWORD)
+    const any_kw = f.new_token(a, k.KIND_ANY_KEYWORD)
+    const eof = f.new_token(a, k.KIND_END_OF_FILE)
+    const y = f.new_identifier(a, "y")
+    const qdot = f.new_token(a, k.KIND_QUESTION_DOT_TOKEN)
+    const pae = f.new_property_access_expression(a, bin, qdot, y, nf.NODE_FLAGS_OPTIONAL_CHAIN | nf.NODE_FLAGS_AMBIENT)
+    const ret = f.new_return_statement(a, pae)
+    const stmt = f.new_expression_statement(a, true_kw)
+    const stmts = f.new_node_list(a, [_]ast.NodeId{ ret, stmt }[0..])
+    const block = f.new_block(a, stmts, true)
+    const ifs = f.new_if_statement(a, true_kw, block, ast.NODE_ID_NONE)
+    const p = f.new_identifier(a, "p")
+    const param = f.new_parameter_declaration(a, ast.NODE_LIST_ID_NONE, ast.NODE_ID_NONE, p, ast.NODE_ID_NONE, any_kw, ast.NODE_ID_NONE)
+    const params = f.new_node_list(a, [_]ast.NodeId{ param }[0..])
+    f.set_node_list_loc(params, core_text.new_text_range(10, 20))
+    const export_kw = f.new_token(a, k.KIND_EXPORT_KEYWORD)
+    const async_kw = f.new_token(a, k.KIND_ASYNC_KEYWORD)
+    const mods = hand.new_modifier_list(&f, a, [_]ast.NodeId{ export_kw, async_kw }[0..])
+    const g = f.new_identifier(a, "g")
+    const body_stmts = f.new_node_list(a, [_]ast.NodeId{ ifs }[0..])
+    const body = f.new_block(a, body_stmts, false)
+    const fun = f.new_function_declaration(a, mods, ast.NODE_ID_NONE, g, ast.NODE_LIST_ID_NONE, params, ast.NODE_ID_NONE, ast.NODE_ID_NONE, body)
+    const i = f.new_identifier(a, "i")
+    const xs = f.new_identifier(a, "xs")
+    const empty = f.new_empty_statement(a)
+    const for_of = f.new_for_in_or_of_statement(a, k.KIND_FOR_OF_STATEMENT, ast.NODE_ID_NONE, i, xs, empty)
+    const t = f.new_identifier(a, "T")
+    const string_kw = f.new_token(a, k.KIND_STRING_KEYWORD)
+    const alias = f.new_js_type_alias_declaration(a, ast.NODE_LIST_ID_NONE, t, ast.NODE_LIST_ID_NONE, string_kw)
+    const tag1 = f.new_identifier(a, "param")
+    const pa = f.new_identifier(a, "a")
+    const n1 = f.new_token(a, k.KIND_NUMBER_KEYWORD)
+    const te1 = f.new_jsdoc_type_expression(a, n1)
+    const tag_first = f.new_jsdoc_parameter_or_property_tag(a, k.KIND_JSDOC_PARAMETER_TAG, tag1, pa, false, te1, true, ast.NODE_LIST_ID_NONE)
+    const tag2 = f.new_identifier(a, "param")
+    const pb = f.new_identifier(a, "b")
+    const n2 = f.new_token(a, k.KIND_NUMBER_KEYWORD)
+    const te2 = f.new_jsdoc_type_expression(a, n2)
+    const tag_last = f.new_jsdoc_parameter_or_property_tag(a, k.KIND_JSDOC_PROPERTY_TAG, tag2, pb, true, te2, false, ast.NODE_LIST_ID_NONE)
+    const tmpl = f.new_template_head(a, "a", "a", tf.TOKEN_FLAGS_UNTERMINATED | tf.TOKEN_FLAGS_SCIENTIFIC)
+    io.print("template flags ", f.template_head(tmpl).template_flags)
+    const args = f.new_node_list(a, [_]ast.NodeId{ x }[0..])
+    const call = f.new_call_expression(a, y, ast.NODE_ID_NONE, ast.NODE_LIST_ID_NONE, args, nf.NODE_FLAGS_OPTIONAL_CHAIN | nf.NODE_FLAGS_LET)
+    for ([_]ast.NodeId{ fun, for_of, alias, tag_first, tag_last, call, eof }) |n| {
+        dump(io, a, f, n, 0)
+    }
+    io.print("is ", f.is_if_statement(ifs), " ", f.is_if_statement(fun), " ", f.is_for_of_statement(for_of), " ", f.is_for_in_statement(for_of), " ", f.is_js_type_alias_declaration(alias), " ", f.is_type_alias_declaration(alias), " ", f.is_keyword_expression(true_kw), " ", f.is_keyword_type_node(any_kw), " ", f.is_token(plus), " ", f.is_token(true_kw), " ", f.is_jsdoc_parameter_tag(tag_first), " ", f.is_jsdoc_property_tag(tag_first))
+    io.print("trailing comma ", f.node_list_has_trailing_comma(params), " ", f.node_list_has_trailing_comma(f.block(block).statements))
+    io.print("counts ", f.node_count(), " ", f.text_count())
+    const guards = [_]fn(k.Kind) bool{ ast.is_token_kind, ast.is_keyword_kind, ast.is_modifier_kind, ast.is_keyword_type_kind, ast.is_literal_kind, ast.is_punctuation_kind, ast.is_trivia_kind, ast.is_binary_operator, ast.is_assignment_operator, ast.is_prefix_unary_operator, ast.is_jsdoc_node_kind }
+    for (guards) |gd| {
+        const line = guard_line(a, gd)
+        defer a.free(line)
+        io.print(line)
+    }
+}

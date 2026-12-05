@@ -98,97 +98,185 @@ TAIL
 write("src/ast/kind_generated.egg", kind_out)
 
 # ---------------------------------------------------------------------------
-# 2. src/ast/ast_generated.egg
+# 2. src/ast/ast_generated.egg, as generate-go-ast.ts with schema.ts: data
+#    structs, the factory (New*), field setters, ForEachChild, Is*, Name()
+#    and Modifiers(). Update*, VisitEachChild, Clone and subtree facts come
+#    later (PORTING.md).
 # ---------------------------------------------------------------------------
 
 BASES = SCHEMA["bases"]
 NODE_DEFS = SCHEMA["nodes"]["definitions"]
 LIST_ALIASES = SCHEMA["nodes"]["listAliases"] || {}
-KIND_SET = names.to_h { |n| [n, true] }
+KIND_ALIASES = SCHEMA["kinds"]["aliases"] || {}
+KIND_INDEX = names.each_with_index.to_h
+SCHEMA["kinds"]["markers"].each { |m| KIND_INDEX[m["name"]] = KIND_INDEX.fetch(m["value"]) }
+KIND_NAMES_LIST = names
 
-def map_field_type(type_spec, list_spec = nil)
-  return "NodeListId" if list_spec && list_spec != "raw"
-  return "str" if list_spec == "raw"
+def strip_kind(k) = k.delete_prefix("SyntaxKind.")
 
-  if type_spec.is_a?(Array)
-    if type_spec.all? { |x| x.is_a?(String) && x.start_with?("SyntaxKind.") }
-      return "kind_gen.Kind"
+# The kinds an alias stands for (schema.ts expandKindAliasMembers).
+def expand_kind_alias(name)
+  v = KIND_ALIASES.fetch(name)
+  if v.is_a?(Hash)
+    first, last = v["range"].map { |k| KIND_INDEX.fetch(strip_kind(k)) }
+    return KIND_NAMES_LIST[first..last]
+  end
+  v.flat_map { |k| k = strip_kind(k); KIND_ALIASES.key?(k) ? expand_kind_alias(k) : [k] }
+end
+
+# A base's field, looked for in the base and then in what it extends.
+def base_field(base, name)
+  b = BASES[base] or return nil
+  f = (b["fields"] || {})[name]
+  return f if f
+  (b["extends"] || []).each do |e|
+    r = base_field(e, name)
+    return r if r
+  end
+  nil
+end
+
+PRIMS = {
+  "string" => "str", "bool" => "bool", "TokenFlags" => "tf.TokenFlags", "NodeFlags" => "nf.NodeFlags",
+  "ModifierFlags" => "mf.ModifierFlags", "*Symbol" => "SymbolId", "*FlowNode" => "FlowNodeId",
+  "any" => "TypeId", "atomic.Uint32" => "u32", "SymbolTable" => nil,
+}.freeze
+
+ZERO = Hash.new("0").merge("str" => "\"\"", "bool" => "false").freeze
+
+# A member of a node or a field of a base, resolved as schema.ts MemberInfo.
+class Member
+  attr_reader :name, :raw, :list, :visit, :bitmask, :private, :no_factory, :no_go, :inherited
+
+  def initialize(name, src, node_def = nil)
+    @name = name
+    @node_def = node_def
+    inh = node_def && src["inherited"] ? NODE_DEFS_INHERITED.call(node_def, name) : nil
+    @inherited = !!(node_def && src["inherited"])
+    @raw = if !node_def || !src["inherited"] then src["type"]
+           elsif src["type"] then src["type"]
+           elsif inh then inh["type"]
+           else src["type"]
+           end
+    @list = node_def && src["inherited"] ? inh&.dig("list") : src["list"]
+    @visit = src["visit"] || inh&.dig("visit")
+    @private = !!(src["private"] || inh&.dig("private"))
+    @bitmask = node_def ? src["bitmask"] : nil
+    @no_go = !!src["noGo"]
+    @no_factory = !!(src["goOnly"] || src["noFactory"] || src["noGo"])
+  end
+
+  def type_params = ((@node_def && @node_def["typeParameters"]) || []).map { |t| t["name"] }
+
+  # :list, :text_list, :node, :kind or :prim (schema.ts baseKind).
+  def category
+    return(@list == "raw" && @raw == "string" ? :text_list : :list) if @list
+    return(@raw.all? { |t| t.start_with?("SyntaxKind.") } ? :kind : :node) if @raw.is_a?(Array)
+    return :prim if PRIMS.key?(@raw)
+    return :kind if type_params.include?(@raw) || KIND_ALIASES.key?(@raw) || @raw.start_with?("SyntaxKind.")
+    return :list if LIST_ALIASES.key?(@raw)
+    :node
+  end
+
+  def egg_type
+    case category
+    when :list then "NodeListId"
+    when :text_list then "TextListId"
+    when :node then "NodeId"
+    when :kind then "kind_gen.Kind"
+    else PRIMS[@raw]
     end
-    return "NodeId"
   end
 
-  case type_spec
-  when "string" then "str"
-  when "bool" then "bool"
-  when "TokenFlags" then "tf.TokenFlags"
-  when "NodeFlags" then "nf.NodeFlags"
-  when "ModifierFlags" then "mf.ModifierFlags"
-  when "*Symbol" then "SymbolId"
-  when "*FlowNode" then "FlowNodeId"
-  when "atomic.Uint32" then "u32"
-  when "any" then "TypeId"
-  when "ImportPhaseModifierSyntaxKind" then "kind_gen.Kind"
-  when "SymbolTable" then nil # lives in binder symbol tables, not AST node data
-  else
-    return "NodeListId" if LIST_ALIASES.key?(type_spec)
-    "NodeId"
+  def child? = %i[list node].include?(category)
+  def kind_param? = @node_def && %w[Kind kind].include?(@name) && category == :kind
+  def node_flags? = @raw == "NodeFlags"
+  def field = egg_ident(@name)
+
+  # goParamName (type is typeNode, default defaultNode, case caseNode), in
+  # snake_case.
+  def param
+    n = Names.snake(@name)
+    { "type" => "type_node", "default" => "default_node", "case" => "case_node" }.fetch(n) { egg_ident(n) }
   end
 end
 
-def collect_base_fields(base_name, visited = {}, fields = {})
-  return if visited[base_name]
-  visited[base_name] = true
-  b = BASES[base_name]
-  return unless b
-  (b["extends"] || []).each { |parent| collect_base_fields(parent, visited, fields) }
-  (b["fields"] || {}).each do |fname, fdef|
-    next if fname == "Flags" || fname == "Kind"
-    egg_ty = map_field_type(fdef["type"], fdef["list"])
-    next unless egg_ty
-    fields[egg_ident(fname)] = egg_ty
+NODE_DEFS_INHERITED = lambda do |node_def, name|
+  (node_def["extends"] || []).each do |b|
+    f = base_field(b, name)
+    return f if f
+  end
+  nil
+end
+
+def all_base_fields(base, out, seen = {})
+  return if seen[base]
+  seen[base] = true
+  b = BASES[base] or return
+  (b["extends"] || []).each { |e| all_base_fields(e, out, seen) }
+  (b["fields"] || {}).each { |n, f| out << Member.new(n, f) }
+end
+
+Node = Struct.new(:name, :defn, :members, :data_fields, :kinds, :aliases, :type_param_kind) do
+  def snake = Names.snake(name)
+  def data_type = "#{name}Data"
+  def hand_written = !!defn["handWritten"]
+  def hand_visitor = !!defn["handWrittenVisitor"]
+  def factory_members = members.reject(&:no_factory)
+  def children = factory_members.select(&:child?)
+  def data? = !data_fields.empty?
+  def primary_kind = (defn["kind"].is_a?(Array) ? defn["kind"][0] : defn["kind"]) || name
+  def all_kinds = kinds + aliases
+end
+
+NODES = NODE_DEFS.map do |name, ndef|
+  members = (ndef["members"] || []).map { |m| Member.new(m["name"], m, ndef) }
+  fields = []
+  (ndef["extends"] || []).each { |b| all_base_fields(b, fields) }
+  members.reject(&:inherited).each { |m| fields << m }
+  data_fields = {}
+  fields.each do |f|
+    next if f.no_go || %w[Flags Kind kind].include?(f.name) || f.egg_type.nil?
+    data_fields[f.field] = f.egg_type
+  end
+  kind_member = members.find { |m| %w[Kind kind].include?(m.name) }
+  type_param_kind = false
+  kinds =
+    if kind_member && kind_member.raw.is_a?(Array)
+      kind_member.raw.map { |k| strip_kind(k) }
+    elsif kind_member && (tp = (ndef["typeParameters"] || []).find { |t| t["name"] == kind_member.raw })
+      type_param_kind = true
+      expand_kind_alias(tp["constraint"])
+    else
+      [(ndef["kind"].is_a?(Array) ? ndef["kind"][0] : ndef["kind"]) || name].map { |k| strip_kind(k) }
+    end
+  aliases = ndef["kind"].is_a?(Array) ? ndef["kind"][1..] : []
+  Node.new(name, ndef, members, data_fields, kinds.uniq, aliases, type_param_kind)
+end
+
+# canonicalNodesByKind: the last node to claim a kind owns it.
+CANONICAL = {}
+NODES.each { |n| n.all_kinds.each { |k| CANONICAL[k] = n } }
+def canonical_kinds(node) = CANONICAL.select { |_, n| n.equal?(node) }.keys
+
+def flag_const(mask)
+  if mask.start_with?("NodeFlags") then "nf.NODE_FLAGS_#{Names.screaming(mask.delete_prefix('NodeFlags'))}"
+  elsif mask.start_with?("TokenFlags") then "tf.TOKEN_FLAGS_#{Names.screaming(mask.delete_prefix('TokenFlags'))}"
+  else abort "gen_ast: bitmask #{mask}"
   end
 end
 
-def collect_node_fields(node_def)
-  fields = {}
-  visited = {}
-  (node_def["extends"] || []).each { |b| collect_base_fields(b, visited, fields) }
-  (node_def["members"] || []).each do |m|
-    mname = m["name"]
-    next if mname == "Kind" || mname == "Flags"
-    next if m["inherited"] && !m["type"]
-    egg_ty = map_field_type(m["type"], m["list"])
-    next unless egg_ty
-    fields[egg_ident(mname)] = egg_ty
-  end
-  fields
-end
+def kind_list(kinds) = kinds.map { |k| "kind_gen.#{kind_const(k)}" }.join(", ")
 
-def fixed_kind_for(node_name, node_def)
-  km = (node_def["members"] || []).find { |m| m["name"] == "Kind" }
-  return nil if km
-  k = node_def["kind"] || node_name
-  k = k.delete_prefix("SyntaxKind.") if k.is_a?(String)
-  KIND_SET[k] ? kind_const(k) : nil
-end
-
-node_specs = NODE_DEFS.map do |name, ndef|
-  fields = collect_node_fields(ndef)
-  {
-    name: name,
-    snake: Names.snake(name),
-    data_type: "#{name}Data",
-    fields: fields,
-    fixed_kind: fixed_kind_for(name, ndef),
-  }
-end
-
-ast_out = +<<~HEAD
+out = +<<~HEAD
   // Code generated by tools/gen_ast.rb from tools/scripts/tsc/ast.json; DO NOT EDIT.
   //
-  // The port of tsc/internal/ast/ast_generated.go: NodeId / NodeListId handles,
-  // a MultiArrayList(NodeHeader) table for all nodes (id 0 is nil), and one
-  // typed data store per node kind that carries payload fields.
+  // The port of tsc/internal/ast/ast_generated.go. A node is a NodeId (0 is
+  // Go's nil) into the AstStore, which is Go's NodeFactory: a header row
+  // per node (kind, flags, pos, end, parent) and one data store per kind of
+  // node. f.new_if_statement(a, ...) is f.NewIfStatement(...); a node's data
+  // is read with f.if_statement(n) (Go's n.AsIfStatement()) and written a
+  // field at a time with f.set_if_statement_expression(n, v).
   uses alloc
 
   const kind_gen = @import("kind_generated.egg")
@@ -196,9 +284,11 @@ ast_out = +<<~HEAD
   const mf = @import("modifierflags.egg")
   const tf = @import("tokenflags.egg")
   const core_text = @import("../core/text.egg")
+  const hand = @import("ast.egg")
 
   const NodeId = distinct u32
   const NodeListId = distinct u32
+  const TextListId = distinct u32
   const SymbolId = distinct u32
   const FlowNodeId = distinct u32
   const TypeId = distinct u32
@@ -215,247 +305,437 @@ ast_out = +<<~HEAD
       data_idx: u32
   }
 
+  // A NodeList, or a ModifierList (with its modifier_flags), or Go's raw
+  // []*Node: its nodes are list_items[start..start + count].
   const NodeListHeader = struct {
       pos: core_text.TextPos
       end: core_text.TextPos
       start: u32
       count: u32
-      has_trailing_comma: bool
+      modifier_flags: mf.ModifierFlags
+  }
+
+  // Go's []string in a node: text_items[start..start + count].
+  const TextListHeader = struct {
+      start: u32
+      count: u32
   }
 
 HEAD
 
-node_specs.each do |spec|
-  next if spec[:fields].empty?
-  ast_out << "const #{spec[:data_type]} = struct {\n"
-  spec[:fields].each do |fname, ftype|
-    ast_out << "    #{fname}: #{ftype}\n"
-  end
-  ast_out << "}\n\n"
+NODES.each do |n|
+  next if n.hand_written || !n.data?
+  out << "const #{n.data_type} = struct {\n"
+  n.data_fields.each { |f, t| out << "    #{f}: #{t}\n" }
+  out << "}\n\n"
 end
 
-ast_out << "const AstStore = struct {\n"
-ast_out << "    headers: MultiArrayList(NodeHeader)\n"
-ast_out << "    lists: MultiArrayList(NodeListHeader)\n"
-ast_out << "    list_items: Buf(NodeId)\n"
-node_specs.each do |spec|
-  next if spec[:fields].empty?
-  ast_out << "    #{spec[:snake]}_data: Buf(#{spec[:data_type]})\n"
+stored = NODES.select { |n| n.hand_written || n.data? }
+out << "const AstStore = struct {\n"
+out << "    headers: MultiArrayList(NodeHeader)\n"
+out << "    lists: MultiArrayList(NodeListHeader)\n"
+out << "    list_items: Buf(NodeId)\n"
+out << "    text_lists: Buf(TextListHeader)\n"
+out << "    text_items: Buf(str)\n"
+out << "    text_count_: i64\n"
+stored.each do |n|
+  t = n.hand_written ? "hand.#{n.data_type}" : n.data_type
+  out << "    #{n.snake}_data: Buf(#{t})\n"
 end
 
-ast_out << <<~METHODS
+out << "\n    fn free(sink self: AstStore, a: Allocator) void {\n"
+%w[headers lists list_items text_lists text_items].each { |f| out << "        a.free(self.#{f})\n" }
+stored.each { |n| out << "        a.free(self.#{n.snake}_data)\n" }
+out << "    }\n"
 
-    fn free(sink self: AstStore, a: Allocator) void {
-        a.free(self.headers)
-        a.free(self.lists)
-        a.free(self.list_items)
-METHODS
-node_specs.each do |spec|
-  next if spec[:fields].empty?
-  ast_out << "        a.free(self.#{spec[:snake]}_data)\n"
-end
-ast_out << "    }\n\n"
+out << <<~CORE.gsub(/^/, "    ")
 
-ast_out << <<~CORE_METHODS
-    fn node_count(self: AstStore) i64 {
-        return self.headers.len() - 1
-    }
+  // Go's NodeCount and TextCount.
+  fn node_count(self: AstStore) i64 {
+      return self.headers.len() - 1
+  }
 
-    fn kind(self: AstStore, id: NodeId) kind_gen.Kind {
-        return self.headers.get(@as(i64, @as(u32, id))).kind
-    }
+  fn text_count(self: AstStore) i64 {
+      return self.text_count_
+  }
 
-    fn flags(self: AstStore, id: NodeId) nf.NodeFlags {
-        return self.headers.get(@as(i64, @as(u32, id))).flags
-    }
+  fn kind(self: AstStore, id: NodeId) kind_gen.Kind {
+      return self.headers.get(@as(i64, @as(u32, id))).kind
+  }
 
-    fn set_flags(inout self: AstStore, id: NodeId, f: nf.NodeFlags) void {
-        const idx = @as(i64, @as(u32, id))
-        var h = self.headers.get(idx)
-        h.flags = f
-        self.headers.set(idx, h)
-    }
+  fn flags(self: AstStore, id: NodeId) nf.NodeFlags {
+      return self.headers.get(@as(i64, @as(u32, id))).flags
+  }
 
-    fn pos(self: AstStore, id: NodeId) i64 {
-        return @as(i64, @as(i32, self.headers.get(@as(i64, @as(u32, id))).pos))
-    }
+  fn set_flags(inout self: AstStore, id: NodeId, f: nf.NodeFlags) void {
+      const idx = @as(i64, @as(u32, id))
+      var h = self.headers.get(idx)
+      h.flags = f
+      self.headers.set(idx, h)
+  }
 
-    fn end(self: AstStore, id: NodeId) i64 {
-        return @as(i64, @as(i32, self.headers.get(@as(i64, @as(u32, id))).end))
-    }
+  fn pos(self: AstStore, id: NodeId) i64 {
+      return @as(i64, @as(i32, self.headers.get(@as(i64, @as(u32, id))).pos))
+  }
 
-    fn loc(self: AstStore, id: NodeId) core_text.TextRange {
-        const h = self.headers.get(@as(i64, @as(u32, id)))
-        return core_text.new_text_range(@as(i64, @as(i32, h.pos)), @as(i64, @as(i32, h.end)))
-    }
+  fn end(self: AstStore, id: NodeId) i64 {
+      return @as(i64, @as(i32, self.headers.get(@as(i64, @as(u32, id))).end))
+  }
 
-    fn set_loc(inout self: AstStore, id: NodeId, pos: i64, end: i64) void {
-        const idx = @as(i64, @as(u32, id))
-        var h = self.headers.get(idx)
-        h.pos = @as(core_text.TextPos, @as(i32, pos))
-        h.end = @as(core_text.TextPos, @as(i32, end))
-        self.headers.set(idx, h)
-    }
+  fn loc(self: AstStore, id: NodeId) core_text.TextRange {
+      const h = self.headers.get(@as(i64, @as(u32, id)))
+      return core_text.new_text_range(@as(i64, @as(i32, h.pos)), @as(i64, @as(i32, h.end)))
+  }
 
-    fn parent(self: AstStore, id: NodeId) NodeId {
-        return self.headers.get(@as(i64, @as(u32, id))).parent
-    }
+  fn set_loc(inout self: AstStore, id: NodeId, pos: i64, end: i64) void {
+      const idx = @as(i64, @as(u32, id))
+      var h = self.headers.get(idx)
+      h.pos = @as(core_text.TextPos, @as(i32, pos))
+      h.end = @as(core_text.TextPos, @as(i32, end))
+      self.headers.set(idx, h)
+  }
 
-    fn set_parent(inout self: AstStore, id: NodeId, p: NodeId) void {
-        const idx = @as(i64, @as(u32, id))
-        var h = self.headers.get(idx)
-        h.parent = p
-        self.headers.set(idx, h)
-    }
+  fn parent(self: AstStore, id: NodeId) NodeId {
+      return self.headers.get(@as(i64, @as(u32, id))).parent
+  }
 
-    fn data_idx(self: AstStore, id: NodeId) u32 {
-        return self.headers.get(@as(i64, @as(u32, id))).data_idx
-    }
+  fn set_parent(inout self: AstStore, id: NodeId, p: NodeId) void {
+      const idx = @as(i64, @as(u32, id))
+      var h = self.headers.get(idx)
+      h.parent = p
+      self.headers.set(idx, h)
+  }
 
-    fn alloc_header(inout self: AstStore, a: Allocator, kind: kind_gen.Kind, flags: nf.NodeFlags, pos: i64, end: i64, data_idx: u32) NodeId {
-        const id = @as(NodeId, @as(u32, self.headers.len()))
-        self.headers.append(a, NodeHeader{
-            .kind = kind,
-            .flags = flags,
-            .pos = @as(core_text.TextPos, @as(i32, pos)),
-            .end = @as(core_text.TextPos, @as(i32, end)),
-            .parent = NODE_ID_NONE,
-            .data_idx = data_idx,
-        })
-        return id
-    }
+  fn data_idx(self: AstStore, id: NodeId) i64 {
+      return @as(i64, self.headers.get(@as(i64, @as(u32, id))).data_idx)
+  }
 
-    fn new_node_list(inout self: AstStore, a: Allocator, items: []NodeId, pos: i64, end: i64, has_trailing_comma: bool) NodeListId {
-        const start = @as(u32, @len(self.list_items))
-        var i: i64 = 0
-        while (i < @len(items)) {
-            a.push(&self.list_items, items[i])
-            i = i + 1
-        }
-        const id = @as(NodeListId, @as(u32, self.lists.len()))
-        self.lists.append(a, NodeListHeader{
-            .pos = @as(core_text.TextPos, @as(i32, pos)),
-            .end = @as(core_text.TextPos, @as(i32, end)),
-            .start = start,
-            .count = @as(u32, @len(items)),
-            .has_trailing_comma = has_trailing_comma,
-        })
-        return id
-    }
+  // Go's newNode: a node of the kind, with its data at data_idx, its
+  // position undefined (-1, -1).
+  fn new_node(inout self: AstStore, a: Allocator, kind: kind_gen.Kind, data_idx: u32) NodeId {
+      const id = @as(NodeId, @as(u32, self.headers.len()))
+      self.headers.append(a, NodeHeader{
+          .kind = kind,
+          .flags = nf.NODE_FLAGS_NONE,
+          .pos = -1,
+          .end = -1,
+          .parent = NODE_ID_NONE,
+          .data_idx = data_idx,
+      })
+      return id
+  }
 
-    fn node_list_len(self: AstStore, id: NodeListId) i64 {
-        if (id == NODE_LIST_ID_NONE) {
-            return 0
-        }
-        return @as(i64, self.lists.get(@as(i64, @as(u32, id))).count)
-    }
-
-    fn node_list_items(self: AstStore, id: NodeListId) []NodeId {
-        if (id == NODE_LIST_ID_NONE) {
-            return self.list_items[0..0]
-        }
-        const h = self.lists.get(@as(i64, @as(u32, id)))
-        const s = @as(i64, h.start)
-        return self.list_items[s..s + @as(i64, h.count)]
-    }
-
-    fn node_list_loc(self: AstStore, id: NodeListId) core_text.TextRange {
-        const h = self.lists.get(@as(i64, @as(u32, id)))
-        return core_text.new_text_range(@as(i64, @as(i32, h.pos)), @as(i64, @as(i32, h.end)))
-    }
-
-    fn node_list_has_trailing_comma(self: AstStore, id: NodeListId) bool {
-        if (id == NODE_LIST_ID_NONE) {
-            return false
-        }
-        return self.lists.get(@as(i64, @as(u32, id))).has_trailing_comma
-    }
-CORE_METHODS
-
-node_specs.each do |spec|
-  sn = spec[:snake]
-  fk = spec[:fixed_kind]
-  has_data = !spec[:fields].empty?
-
-  if has_data
-    if fk
-      ast_out << <<~M
-
-        fn new_#{sn}(inout self: AstStore, a: Allocator, data: #{spec[:data_type]}, flags: nf.NodeFlags, pos: i64, end: i64) NodeId {
-            const idx = @as(u32, @len(self.#{sn}_data))
-            a.push(&self.#{sn}_data, data)
-            return self.alloc_header(a, kind_gen.#{fk}, flags, pos, end, idx)
-        }
-      M
-    else
-      ast_out << <<~M
-
-        fn new_#{sn}(inout self: AstStore, a: Allocator, kind: kind_gen.Kind, data: #{spec[:data_type]}, flags: nf.NodeFlags, pos: i64, end: i64) NodeId {
-            const idx = @as(u32, @len(self.#{sn}_data))
-            a.push(&self.#{sn}_data, data)
-            return self.alloc_header(a, kind, flags, pos, end, idx)
-        }
-      M
-    end
-    ast_out << <<~M
-
-      fn #{sn}(self: AstStore, id: NodeId) #{spec[:data_type]} {
-          return self.#{sn}_data[@as(i64, self.data_idx(id))]
+  // Go's NewNodeList (and NewModifierList's list, ast.egg): the nodes are
+  // copied; the position is undefined (-1, -1).
+  fn new_node_list(inout self: AstStore, a: Allocator, nodes: []NodeId) NodeListId {
+      const start = @as(u32, @len(self.list_items))
+      for (nodes) |n| {
+          a.push(&self.list_items, n)
       }
+      const id = @as(NodeListId, @as(u32, self.lists.len()))
+      self.lists.append(a, NodeListHeader{
+          .pos = -1,
+          .end = -1,
+          .start = start,
+          .count = @as(u32, @len(nodes)),
+          .modifier_flags = mf.MODIFIER_FLAGS_NONE,
+      })
+      return id
+  }
 
-      fn set_#{sn}(inout self: AstStore, id: NodeId, data: #{spec[:data_type]}) void {
-          self.#{sn}_data[@as(i64, self.data_idx(id))] = data
+  fn node_list_len(self: AstStore, id: NodeListId) i64 {
+      if (id == NODE_LIST_ID_NONE) {
+          return 0
       }
-    M
+      return @as(i64, self.lists.get(@as(i64, @as(u32, id))).count)
+  }
+
+  // list.Nodes
+  fn node_list_nodes(self: AstStore, id: NodeListId) []NodeId from self {
+      if (id == NODE_LIST_ID_NONE) {
+          return self.list_items[0..0]
+      }
+      const h = self.lists.get(@as(i64, @as(u32, id)))
+      const s = @as(i64, h.start)
+      return self.list_items[s..s + @as(i64, h.count)]
+  }
+
+  fn node_list_loc(self: AstStore, id: NodeListId) core_text.TextRange {
+      const h = self.lists.get(@as(i64, @as(u32, id)))
+      return core_text.new_text_range(@as(i64, @as(i32, h.pos)), @as(i64, @as(i32, h.end)))
+  }
+
+  fn set_node_list_loc(inout self: AstStore, id: NodeListId, loc: core_text.TextRange) void {
+      const idx = @as(i64, @as(u32, id))
+      var h = self.lists.get(idx)
+      h.pos = @as(core_text.TextPos, @as(i32, loc.pos()))
+      h.end = @as(core_text.TextPos, @as(i32, loc.end()))
+      self.lists.set(idx, h)
+  }
+
+  // list.HasTrailingComma(): the list ends after its last node.
+  fn node_list_has_trailing_comma(self: AstStore, id: NodeListId) bool {
+      const nodes = self.node_list_nodes(id)
+      if (@len(nodes) == 0) {
+          return false
+      }
+      const last = nodes[@len(nodes) - 1]
+      return self.end(last) < self.node_list_loc(id).end()
+  }
+
+  fn modifier_list_flags(self: AstStore, id: NodeListId) mf.ModifierFlags {
+      if (id == NODE_LIST_ID_NONE) {
+          return mf.MODIFIER_FLAGS_NONE
+      }
+      return self.lists.get(@as(i64, @as(u32, id))).modifier_flags
+  }
+
+  fn set_modifier_list_flags(inout self: AstStore, id: NodeListId, v: mf.ModifierFlags) void {
+      const idx = @as(i64, @as(u32, id))
+      var h = self.lists.get(idx)
+      h.modifier_flags = v
+      self.lists.set(idx, h)
+  }
+
+  // A Go []string kept in a node; the texts are kept as they are (str).
+  fn new_text_list(inout self: AstStore, a: Allocator, texts: []str) TextListId {
+      const start = @as(u32, @len(self.text_items))
+      for (texts) |t| {
+          a.push(&self.text_items, t)
+      }
+      a.push(&self.text_lists, TextListHeader{ .start = start, .count = @as(u32, @len(texts)) })
+      return @as(TextListId, @as(u32, @len(self.text_lists) - 1))
+  }
+
+  fn text_list(self: AstStore, id: TextListId) []str from self {
+      if (@as(u32, id) == 0) {
+          return self.text_items[0..0]
+      }
+      const h = self.text_lists[@as(i64, @as(u32, id))]
+      const s = @as(i64, h.start)
+      return self.text_items[s..s + @as(i64, h.count)]
+  }
+CORE
+
+def kind_check(n, expr, message)
+  kinds = canonical_kinds(n)
+  if kinds.length == 1
+    "        if (#{expr} != kind_gen.#{kind_const(kinds[0])}) {\n            @panic(\"#{message}\")\n        }\n"
   else
-    if fk
-      ast_out << <<~M
+    "        switch (#{expr}) {\n            #{kind_list(kinds)} => {}\n            else => {\n                @panic(\"#{message}\")\n            }\n        }\n"
+  end
+end
 
-        fn new_#{sn}(inout self: AstStore, a: Allocator, flags: nf.NodeFlags, pos: i64, end: i64) NodeId {
-            return self.alloc_header(a, kind_gen.#{fk}, flags, pos, end, 0)
-        }
-      M
+def data_literal(n, assigned)
+  "#{n.data_type}{ #{n.data_fields.map { |f, t| ".#{f} = #{assigned.fetch(f, ZERO[t])}" }.join(', ')} }"
+end
+
+def emit_new(out, n, func, kind_expr)
+  ms = n.factory_members
+  kind_m = ms.find(&:kind_param?)
+  params = ms.map { |m| "#{m.param}: #{m.egg_type}" }
+  out << "\n    fn #{func}(#{(['inout self: AstStore', 'a: Allocator'] + params).join(', ')}) NodeId {\n"
+  out << kind_check(n, kind_m.param, "Invalid node kind for #{n.name}") if kind_m
+  assigned = {}
+  ms.each do |m|
+    next if m.kind_param? || m.node_flags?
+    assigned[m.field] = m.bitmask ? "#{m.param} & #{flag_const(m.bitmask)}" : m.param
+  end
+  idx = "0"
+  if n.data?
+    out << "        const idx = @as(u32, @len(self.#{n.snake}_data))\n"
+    out << "        a.push(&self.#{n.snake}_data, #{data_literal(n, assigned)})\n"
+    idx = "idx"
+  end
+  out << "        self.text_count_ = self.text_count_ + 1\n" if ms.any? { |m| m.raw == "string" || m.category == :text_list }
+  kind_arg = kind_m ? kind_m.param : kind_expr
+  flags = ms.select(&:node_flags?)
+  if flags.empty?
+    out << "        return self.new_node(a, #{kind_arg}, #{idx})\n"
+  else
+    out << "        const node = self.new_node(a, #{kind_arg}, #{idx})\n"
+    flags.each do |m|
+      out << (m.bitmask ? "        self.set_flags(node, self.flags(node) | (#{m.param} & #{flag_const(m.bitmask)}))\n" : "        self.set_flags(node, #{m.param})\n")
+    end
+    out << "        return node\n"
+  end
+  out << "    }\n"
+end
+
+token = NODES.find { |n| n.name == "Token" }
+NODES.each do |n|
+  out << "\n    // #{n.name}\n"
+  unless n.hand_written
+    if n.equal?(token)
+      out << "\n    fn new_token(inout self: AstStore, a: Allocator, kind: kind_gen.Kind) NodeId {\n"
+      out << "        if (!is_token_kind(kind)) {\n            @panic(\"Invalid token kind\")\n        }\n"
+      out << "        switch (kind) {\n"
+      tk = n.all_kinds
+      NODES.each do |c|
+        next if c.equal?(n)
+        overlap = canonical_kinds(c) & tk
+        next if overlap.empty?
+        out << "            #{kind_list(overlap)} => {\n"
+        if c.data?
+          out << "                const idx = @as(u32, @len(self.#{c.snake}_data))\n"
+          out << "                a.push(&self.#{c.snake}_data, #{data_literal(c, {})})\n"
+          out << "                return self.new_node(a, kind, idx)\n"
+        else
+          out << "                return self.new_node(a, kind, 0)\n"
+        end
+        out << "            }\n"
+      end
+      out << "            else => {\n"
+      if n.data?
+        out << "                const idx = @as(u32, @len(self.#{n.snake}_data))\n"
+        out << "                a.push(&self.#{n.snake}_data, #{data_literal(n, {})})\n"
+        out << "                return self.new_node(a, kind, idx)\n"
+      else
+        out << "                return self.new_node(a, kind, 0)\n"
+      end
+      out << "            }\n        }\n    }\n"
     else
-      ast_out << <<~M
+      emit_new(out, n, "new_#{n.snake}", "kind_gen.#{kind_const(n.primary_kind)}")
+    end
+    n.aliases.each { |al| emit_new(out, n, "new_#{Names.snake(al)}", "kind_gen.#{kind_const(al)}") }
+  end
 
-        fn new_#{sn}(inout self: AstStore, a: Allocator, kind: kind_gen.Kind, flags: nf.NodeFlags, pos: i64, end: i64) NodeId {
-            return self.alloc_header(a, kind, flags, pos, end, 0)
-        }
-      M
+  # As<Name>: the node's data, with Go's kind check.
+  if n.data? || n.hand_written
+    t = n.hand_written ? "hand.#{n.data_type}" : n.data_type
+    out << "\n    fn #{n.snake}(self: AstStore, id: NodeId) #{t} {\n"
+    out << kind_check(n, "self.kind(id)", "Invalid node cast to #{n.name}")
+    out << "        return self.#{n.snake}_data[self.data_idx(id)]\n    }\n"
+    unless n.hand_written
+      n.data_fields.each do |f, ft|
+        out << "\n    fn set_#{n.snake}_#{f.delete_suffix('_')}(inout self: AstStore, id: NodeId, v: #{ft}) void {\n"
+        out << "        const i = self.data_idx(id)\n"
+        out << "        self.#{n.snake}_data[i].#{f} = v\n    }\n"
+      end
+    end
+  end
+
+  # Is<Name>
+  if n.type_param_kind
+    out << "\n    fn is_#{n.snake}(self: AstStore, node: NodeId) bool {\n"
+    out << "        switch (self.kind(node)) {\n            #{kind_list(n.kinds)} => {\n                return true\n            }\n            else => {\n                return false\n            }\n        }\n    }\n"
+  elsif n.kinds.length > 1
+    n.kinds.each do |k|
+      out << "\n    fn is_#{Names.snake(k)}(self: AstStore, node: NodeId) bool {\n        return self.kind(node) == kind_gen.#{kind_const(k)}\n    }\n"
+    end
+  else
+    out << "\n    fn is_#{n.snake}(self: AstStore, node: NodeId) bool {\n        return self.kind(node) == kind_gen.#{kind_const(n.primary_kind)}\n    }\n"
+    n.aliases.each do |al|
+      out << "\n    fn is_#{Names.snake(al)}(self: AstStore, node: NodeId) bool {\n        return self.kind(node) == kind_gen.#{kind_const(al)}\n    }\n"
     end
   end
 end
 
-ast_out << "}\n\n"
-ast_out << "fn new_ast_store(a: Allocator) AstStore {\n"
-ast_out << "    var s = AstStore{\n"
-ast_out << "        .headers = .empty,\n"
-ast_out << "        .lists = .empty,\n"
-ast_out << "        .list_items = .empty,\n"
-node_specs.each do |spec|
-  next if spec[:fields].empty?
-  ast_out << "        .#{spec[:snake]}_data = .empty,\n"
+# ForEachChild, per node and dispatched on kind.
+def visit_expr(m)
+  access = "d.#{m.field}"
+  case m.list
+  when "raw", "ModifierList", "NodeList" then "self.visit_node_list(v, #{access})"
+  else m.category == :list ? "self.visit_node_list(v, #{access})" : "visit(v, #{access})"
+  end
 end
-ast_out << "    }\n"
-ast_out << <<~SENTINELS
-    // Reserve index 0 as the nil sentinel for NodeId and NodeListId.
-    s.headers.append(a, NodeHeader{
-        .kind = kind_gen.KIND_UNKNOWN,
-        .flags = nf.NODE_FLAGS_NONE,
-        .pos = -1,
-        .end = -1,
-        .parent = NODE_ID_NONE,
-        .data_idx = 0,
-    })
-    s.lists.append(a, NodeListHeader{
-        .pos = -1,
-        .end = -1,
-        .start = 0,
-        .count = 0,
-        .has_trailing_comma = false,
-    })
-    return s
-}
-SENTINELS
 
-write("src/ast/ast_generated.egg", ast_out)
+out << "\n    // ForEachChild\n"
+NODES.each do |n|
+  next if n.hand_written || n.children.empty?
+  out << "\n    fn for_each_child_#{n.snake}(self: AstStore, node: NodeId, v: fn(NodeId) bool) bool {\n"
+  if n.hand_visitor
+    out << "        return hand.for_each_child_#{n.snake}(self, node, v)\n    }\n"
+    next
+  end
+  out << "        const d = self.#{n.snake}(node)\n"
+  out << "        return #{n.children.map { |m| visit_expr(m) }.join(" or\n            ")}\n    }\n"
+end
+
+out << <<~VISIT.gsub(/^/, "    ")
+
+  fn visit_node_list(self: AstStore, v: fn(NodeId) bool, list: NodeListId) bool {
+      for (self.node_list_nodes(list)) |node| {
+          if (v(node)) {
+              return true
+          }
+      }
+      return false
+  }
+
+  fn for_each_child(self: AstStore, n: NodeId, v: fn(NodeId) bool) bool {
+      switch (self.kind(n)) {
+VISIT
+NODES.each do |n|
+  next unless n.hand_written || !n.children.empty?
+  call = n.hand_written ? "hand.for_each_child_#{n.snake}(self, n, v)" : "self.for_each_child_#{n.snake}(n, v)"
+  out << "            #{kind_list(n.all_kinds)} => {\n                return #{call}\n            }\n"
+end
+out << "            else => {\n                return false\n            }\n        }\n    }\n"
+
+# Name(), Modifiers(), SetModifiers()
+def dispatch(out, sig, member, ret_zero, &body)
+  out << "\n    #{sig} {\n        switch (self.kind(n)) {\n"
+  NODES.each do |n|
+    next unless n.factory_members.any? { |m| m.name == member }
+    next if n.all_kinds.empty?
+    out << "            #{kind_list(n.all_kinds)} => {\n#{body.call(n)}            }\n"
+  end
+  out << "            else => {\n#{ret_zero}            }\n        }\n    }\n"
+end
+
+dispatch(out, "fn name(self: AstStore, n: NodeId) NodeId", "name", "                return NODE_ID_NONE\n") do |n|
+  "                return self.#{n.snake}(n).name\n"
+end
+dispatch(out, "fn modifiers(self: AstStore, n: NodeId) NodeListId", "modifiers", "                return NODE_LIST_ID_NONE\n") do |n|
+  "                return self.#{n.snake}(n).modifiers\n"
+end
+dispatch(out, "fn set_modifiers(inout self: AstStore, n: NodeId, modifiers: NodeListId) void", "modifiers", "                return\n") do |n|
+  "                self.set_#{n.snake}_modifiers(n, modifiers)\n"
+end
+out << "}\n"
+
+out << <<~NEW
+
+  fn new_ast_store(a: Allocator) AstStore {
+      var s = AstStore{
+          .headers = .empty,
+          .lists = .empty,
+          .list_items = .empty,
+          .text_lists = .empty,
+          .text_items = .empty,
+          .text_count_ = 0,
+  #{stored.map { |n| "        .#{n.snake}_data = .empty,\n" }.join.rstrip}
+      }
+      // Index 0 of headers, lists and text lists is nil.
+      s.headers.append(a, NodeHeader{ .kind = kind_gen.KIND_UNKNOWN, .flags = nf.NODE_FLAGS_NONE, .pos = -1, .end = -1, .parent = NODE_ID_NONE, .data_idx = 0 })
+      s.lists.append(a, NodeListHeader{ .pos = -1, .end = -1, .start = 0, .count = 0, .modifier_flags = mf.MODIFIER_FLAGS_NONE })
+      a.push(&s.text_lists, TextListHeader{ .start = 0, .count = 0 })
+      return s
+  }
+
+  fn visit(v: fn(NodeId) bool, node: NodeId) bool {
+      if (node != NODE_ID_NONE) {
+          return v(node)
+      }
+      return false
+  }
+
+NEW
+
+# Kind alias guards (IsTokenKind, ...), but IsJSDocKind (utilities.go has its own).
+KIND_ALIASES.each_key do |alias_name|
+  fname = "is_#{Names.snake(alias_name.sub('Syntax', ''))}"
+  fname = "is_#{Names.snake(alias_name.sub('Syntax', ''))}"
+  next if alias_name.sub("Syntax", "") == "JSDocKind"
+  v = KIND_ALIASES[alias_name]
+  out << "fn #{fname}(kind: kind_gen.Kind) bool {\n"
+  if v.is_a?(Hash)
+    first, last = v["range"].map { |k| kind_const(strip_kind(k)) }
+    out << "    return kind >= kind_gen.#{first} and kind <= kind_gen.#{last}\n}\n\n"
+  else
+    out << "    switch (kind) {\n        #{kind_list(expand_kind_alias(alias_name))} => {\n            return true\n        }\n        else => {\n            return false\n        }\n    }\n}\n\n"
+  end
+end
+
+write("src/ast/ast_generated.egg", out.rstrip + "\n")

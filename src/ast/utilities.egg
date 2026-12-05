@@ -1,0 +1,70 @@
+// Port of tsc/internal/ast/utilities.go (so far: ModifierToFlag and
+// ModifiersToFlags).
+
+const g = @import("ast_generated.egg")
+const k = @import("kind_generated.egg")
+const mf = @import("modifierflags.egg")
+
+fn modifier_to_flag(token: k.Kind) mf.ModifierFlags {
+    switch (token) {
+        k.KIND_STATIC_KEYWORD => {
+            return mf.MODIFIER_FLAGS_STATIC
+        }
+        k.KIND_PUBLIC_KEYWORD => {
+            return mf.MODIFIER_FLAGS_PUBLIC
+        }
+        k.KIND_PROTECTED_KEYWORD => {
+            return mf.MODIFIER_FLAGS_PROTECTED
+        }
+        k.KIND_PRIVATE_KEYWORD => {
+            return mf.MODIFIER_FLAGS_PRIVATE
+        }
+        k.KIND_ABSTRACT_KEYWORD => {
+            return mf.MODIFIER_FLAGS_ABSTRACT
+        }
+        k.KIND_ACCESSOR_KEYWORD => {
+            return mf.MODIFIER_FLAGS_ACCESSOR
+        }
+        k.KIND_EXPORT_KEYWORD => {
+            return mf.MODIFIER_FLAGS_EXPORT
+        }
+        k.KIND_DECLARE_KEYWORD => {
+            return mf.MODIFIER_FLAGS_AMBIENT
+        }
+        k.KIND_CONST_KEYWORD => {
+            return mf.MODIFIER_FLAGS_CONST
+        }
+        k.KIND_DEFAULT_KEYWORD => {
+            return mf.MODIFIER_FLAGS_DEFAULT
+        }
+        k.KIND_ASYNC_KEYWORD => {
+            return mf.MODIFIER_FLAGS_ASYNC
+        }
+        k.KIND_READONLY_KEYWORD => {
+            return mf.MODIFIER_FLAGS_READONLY
+        }
+        k.KIND_OVERRIDE_KEYWORD => {
+            return mf.MODIFIER_FLAGS_OVERRIDE
+        }
+        k.KIND_IN_KEYWORD => {
+            return mf.MODIFIER_FLAGS_IN
+        }
+        k.KIND_OUT_KEYWORD => {
+            return mf.MODIFIER_FLAGS_OUT
+        }
+        k.KIND_DECORATOR => {
+            return mf.MODIFIER_FLAGS_DECORATOR
+        }
+        else => {
+            return mf.MODIFIER_FLAGS_NONE
+        }
+    }
+}
+
+fn modifiers_to_flags(f: g.AstStore, modifiers: []g.NodeId) mf.ModifierFlags {
+    var flags: mf.ModifierFlags = mf.MODIFIER_FLAGS_NONE
+    for (modifiers) |modifier| {
+        flags = flags | modifier_to_flag(f.kind(modifier))
+    }
+    return flags
+}

@@ -70,6 +70,7 @@ jobs:
         run: |
           ruby tools/gen_diagnostics.rb
           ruby tools/gen_ast.rb
+          ruby tools/check_gen_ast.rb
           go run tools/gen/go_unicode.go > src/go/unicode_generated.egg
           ruby tools/gen_unicode.rb
           for f in tools/goref/*.go; do tools/goref.sh "$(basename "$f" .go)"; done

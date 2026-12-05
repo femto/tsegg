@@ -1,0 +1,61 @@
+// stringutil/compare.go and the Go strings functions under it;
+// test/stringutil_compare.expected is what the Go code prints
+// (tools/goref.sh stringutil_compare). Text is printed as hex bytes.
+uses io, alloc
+
+const cmp = @import("tsegg/stringutil/compare")
+const strings = @import("tsegg/go/strings")
+
+const DIGITS = "0123456789abcdef"
+
+fn hex(a: Allocator, inout out: Buf(u8), s: []u8) void {
+    for (s) |c| {
+        a.push(&out, DIGITS[@as(i64, c >> 4)])
+        a.push(&out, DIGITS[@as(i64, c & 15)])
+    }
+}
+
+fn show(io: Io, a: Allocator, x: []u8, y: []u8) void {
+    var out: Buf(u8) = .empty
+    defer a.free(out)
+    hex(a, &out, x)
+    a.append_str(&out, " ")
+    hex(a, &out, y)
+    a.append_str(&out, if (cmp.equate_string_case_insensitive(x, y)) " eq=true ci=" else " eq=false ci=")
+    a.append_int(&out, cmp.compare_strings_case_insensitive(x, y))
+    a.append_str(&out, " cs=")
+    a.append_int(&out, cmp.compare_strings_case_sensitive(x, y))
+    a.append_str(&out, " cits=")
+    a.append_int(&out, cmp.compare_strings_case_insensitive_then_sensitive(x, y))
+    a.append_str(&out, " esl=")
+    a.append_int(&out, cmp.compare_strings_case_insensitive_eslint_compatible(a, x, y))
+    a.append_str(&out, if (cmp.has_prefix(x, y, false)) " pre=true" else " pre=false")
+    a.append_str(&out, if (cmp.has_suffix(x, y, false)) " suf=true lower=" else " suf=false lower=")
+    const lower = strings.to_lower(a, x)
+    defer a.free(lower)
+    hex(a, &out, lower)
+    io.print(out)
+}
+
+fn main(io: Io, a: Allocator) void {
+    show(io, a, "ABC", "abc")
+    show(io, a, "abc", "abd")
+    show(io, a, "", "x")
+    show(io, a, "x", "")
+    show(io, a, "", "")
+    show(io, a, "\u{212a}", "k")
+    show(io, a, "K", "\u{212a}")
+    show(io, a, "\u{17f}", "S")
+    show(io, a, "s", "\u{17f}")
+    show(io, a, "\u{df}", "\u{1e9e}")
+    show(io, a, "\u{3a3}", "\u{3c3}")
+    show(io, a, "\u{3c3}", "\u{3c2}")
+    show(io, a, "\u{130}", "i")
+    show(io, a, "I", "\u{131}")
+    show(io, a, "a\xffb", "A\xffB")
+    show(io, a, "\xff", "\xfe")
+    show(io, a, "__String", "Foo")
+    show(io, a, "Hello, W\u{f6}rld", "hello, w\u{d6}RLD")
+    show(io, a, "abc", "ABCD")
+    show(io, a, "file:///C:/x", "FILE:///c:/X")
+}

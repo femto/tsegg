@@ -1,0 +1,128 @@
+// Port of the parts of Go's strings package (src/strings/strings.go,
+// src/strings/compare.go) that tsgo uses and Egg's std/text has no match
+// for: EqualFold, ToLower and Compare.
+uses alloc
+
+const unicode = @import("unicode.egg")
+const util = @import("../stringutil/util.egg")
+
+const RUNE_SELF: i32 = 128
+
+// Whether s and t, as UTF-8, are equal under simple Unicode case folding.
+fn equal_fold(s: []u8, t: []u8) bool {
+    // ASCII fast path
+    var i: i64 = 0
+    const n = if (@len(s) < @len(t)) @len(s) else @len(t)
+    while (i < n) {
+        var sr = @as(i32, s[i])
+        var tr = @as(i32, t[i])
+        if ((sr | tr) >= RUNE_SELF) {
+            return equal_fold_unicode(s[i..], t[i..])
+        }
+        // Easy case.
+        if (tr == sr) {
+            i = i + 1
+            continue
+        }
+        // Make sr < tr to simplify what follows.
+        if (tr < sr) {
+            const x = tr
+            tr = sr
+            sr = x
+        }
+        // ASCII only, sr/tr must be upper/lower case
+        if ('A' <= sr and sr <= 'Z' and tr == sr + 'a' - 'A') {
+            i = i + 1
+            continue
+        }
+        return false
+    }
+    // Check if we've exhausted both strings.
+    return @len(s) == @len(t)
+}
+
+// EqualFold's hasUnicode part: s and t from the first byte that is not
+// ASCII on.
+fn equal_fold_unicode(s: []u8, t: []u8) bool {
+    var si: i64 = 0
+    var ti: i64 = 0
+    while (si < @len(s)) {
+        const d = util.decode_rune(s[si..])
+        var sr = d.r
+        si = si + d.size
+        // If t is exhausted the strings are not equal.
+        if (ti >= @len(t)) {
+            return false
+        }
+        // Extract first rune from second string.
+        const e = util.decode_rune(t[ti..])
+        var tr = e.r
+        ti = ti + e.size
+        // If they match, keep going; if not, return false.
+
+        // Easy case.
+        if (tr == sr) {
+            continue
+        }
+        // Make sr < tr to simplify what follows.
+        if (tr < sr) {
+            const x = tr
+            tr = sr
+            sr = x
+        }
+        // Fast check for ASCII.
+        if (tr < RUNE_SELF) {
+            // ASCII only, sr/tr must be upper/lower case
+            if ('A' <= sr and sr <= 'Z' and tr == sr + 'a' - 'A') {
+                continue
+            }
+            return false
+        }
+        // General case. SimpleFold(x) returns the next equivalent rune > x
+        // or wraps around to smaller values.
+        var r = unicode.simple_fold(sr)
+        while (r != sr and r < tr) {
+            r = unicode.simple_fold(r)
+        }
+        if (r == tr) {
+            continue
+        }
+        return false
+    }
+    // First string is exhausted, so check if the second one is too.
+    return ti >= @len(t)
+}
+
+// s with every Unicode letter in lower case. As Go's (by strings.Map), a
+// byte that is not UTF-8 becomes U+FFFD.
+fn to_lower(a: Allocator, s: []u8) Buf(u8) {
+    var out: Buf(u8) = .empty
+    var i: i64 = 0
+    while (i < @len(s)) {
+        const c = s[i]
+        if (c < 128) {
+            if ('A' <= c and c <= 'Z') {
+                a.push(&out, c + ('a' - 'A'))
+            } else {
+                a.push(&out, c)
+            }
+            i = i + 1
+            continue
+        }
+        const d = util.decode_rune(s[i..])
+        util.append_utf8_rune(a, &out, unicode.to_lower(d.r))
+        i = i + d.size
+    }
+    return out
+}
+
+// -1, 0 or 1 as a is before, equal to or after b, byte by byte.
+fn compare(a: []u8, b: []u8) i64 {
+    if (a == b) {
+        return 0
+    }
+    if (a < b) {
+        return -1
+    }
+    return 1
+}

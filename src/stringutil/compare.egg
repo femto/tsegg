@@ -1,0 +1,120 @@
+// Port of tsc/internal/stringutil/compare.go.
+uses alloc
+
+const strings = @import("../go/strings.egg")
+const unicode = @import("../go/unicode.egg")
+const util = @import("util.egg")
+
+fn equate_string_case_insensitive(a: []u8, b: []u8) bool {
+    // !!!
+    // return a == b || strings.ToUpper(a) == strings.ToUpper(b)
+    return strings.equal_fold(a, b)
+}
+
+fn equate_string_case_sensitive(a: []u8, b: []u8) bool {
+    return a == b
+}
+
+fn get_string_equality_comparer(ignore_case: bool) fn([]u8, []u8) bool {
+    if (ignore_case) {
+        return equate_string_case_insensitive
+    }
+    return equate_string_case_sensitive
+}
+
+// Go's Comparison, an int.
+const COMPARISON_LESS_THAN: i64 = -1
+const COMPARISON_EQUAL: i64 = 0
+const COMPARISON_GREATER_THAN: i64 = 1
+
+fn compare_strings_case_insensitive(a: []u8, b: []u8) i64 {
+    if (a == b) {
+        return COMPARISON_EQUAL
+    }
+    var i: i64 = 0
+    var j: i64 = 0
+    while (true) {
+        const da = util.decode_rune(a[i..])
+        const db = util.decode_rune(b[j..])
+        if (da.size == 0) {
+            if (db.size == 0) {
+                return COMPARISON_EQUAL
+            }
+            return COMPARISON_LESS_THAN
+        }
+        if (db.size == 0) {
+            return COMPARISON_GREATER_THAN
+        }
+        const lca = unicode.to_lower(da.r)
+        const lcb = unicode.to_lower(db.r)
+        if (lca != lcb) {
+            if (lca < lcb) {
+                return COMPARISON_LESS_THAN
+            }
+            return COMPARISON_GREATER_THAN
+        }
+        i = i + da.size
+        j = j + db.size
+    }
+    // Go's `for { }` needs no end: Egg's loops never end a path.
+    @panic("unreachable")
+}
+
+fn compare_strings_case_sensitive(a: []u8, b: []u8) i64 {
+    return strings.compare(a, b)
+}
+
+fn get_string_comparer(ignore_case: bool) fn([]u8, []u8) i64 {
+    if (ignore_case) {
+        return compare_strings_case_insensitive
+    }
+    return compare_strings_case_sensitive
+}
+
+fn has_prefix(s: []u8, prefix: []u8, case_sensitive: bool) bool {
+    if (@len(prefix) > @len(s)) {
+        return false
+    }
+    if (case_sensitive) {
+        return s[0..@len(prefix)] == prefix
+    }
+    return strings.equal_fold(s[0..@len(prefix)], prefix)
+}
+
+fn has_suffix(s: []u8, suffix: []u8, case_sensitive: bool) bool {
+    if (@len(suffix) > @len(s)) {
+        return false
+    }
+    if (case_sensitive) {
+        return s[@len(s) - @len(suffix)..] == suffix
+    }
+    return strings.equal_fold(s[@len(s) - @len(suffix)..], suffix)
+}
+
+fn has_prefix_and_suffix_without_overlap(s: []u8, prefix: []u8, suffix: []u8, case_sensitive: bool) bool {
+    if (@len(prefix) + @len(suffix) > @len(s)) {
+        return false
+    }
+    return has_prefix(s, prefix, case_sensitive) and has_suffix(s, suffix, case_sensitive)
+}
+
+fn compare_strings_case_insensitive_then_sensitive(a: []u8, b: []u8) i64 {
+    const cmp = compare_strings_case_insensitive(a, b)
+    if (cmp != COMPARISON_EQUAL) {
+        return cmp
+    }
+    return compare_strings_case_sensitive(a, b)
+}
+
+// A case-insensitive comparison with toLowerCase() instead of
+// toUpperCase(), for ESLint compatibility (see the Go source).
+fn compare_strings_case_insensitive_eslint_compatible(a: Allocator, x: []u8, y: []u8) i64 {
+    if (x == y) {
+        return COMPARISON_EQUAL
+    }
+    const lx = strings.to_lower(a, x)
+    defer a.free(lx)
+    const ly = strings.to_lower(a, y)
+    defer a.free(ly)
+    return strings.compare(lx, ly)
+}

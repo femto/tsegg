@@ -108,6 +108,17 @@ a change, it landed in Egg first, before the code that needs it is ported.
   `checker.go` and the same in `relater.go` become
   `c.get_type_of_symbol(s)` and `relater.get_type_of_symbol(&c, s)`,
   with `inout c: Checker`.
+- **Strings built at run time** (`CombinePaths`, `NormalizePath` and
+  the like, which Go's GC cleans up after): a function that builds a
+  string returns an owned `Buf(u8)`, which its caller frees or keeps, also
+  where Go returns its argument unchanged on a fast path; it takes text as
+  `[]u8` or `str`; one that only ever returns a part of its argument
+  returns a slice of it (`[]u8 from p`). A string kept for long (a source
+  file's name, a long-lived map's key) is made a `str` once, with
+  `a.leak`, where it is kept.
+- **Go's standard library**: what tsgo uses of it is ported too, under
+  `src/go/` (`strings.EqualFold`, `unicode.ToLower`, ...), with the tables
+  of the Go toolchain that `tools/goref.sh` runs (`tools/gen/`).
 - **Diagnostic arguments** (`args ...any`, 523 calls in the checker):
   `diagnostics.StringifyArgs` turns them into `[]string` at once, so they
   are a `[]str`, written as an array literal at the call:

@@ -10,9 +10,9 @@ permissions:
 
 env:
   # The Egg tsegg is built with: main at a commit with everything the port
-  # uses (noreturn and @panic, femto/egg#168).
+  # uses (noreturn and @panic, femto/egg#168; slices of slices, femto/egg#169).
   EGG_REPO: femto/egg
-  EGG_REF: c5c2252899bc83718d435d710f9964ea7ad0f3c3
+  EGG_REF: ab6012bd628fcab7f8615384cc793731e8df1511
 
 jobs:
   test:
@@ -70,6 +70,7 @@ jobs:
         run: |
           ruby tools/gen_diagnostics.rb
           ruby tools/gen_ast.rb
+          go run tools/gen/go_unicode.go > src/go/unicode_generated.egg
           ruby tools/gen_unicode.rb
           for f in tools/goref/*.go; do tools/goref.sh "$(basename "$f" .go)"; done
           git diff --exit-code

@@ -1,0 +1,20 @@
+// Port of tsc/internal/tspath/rooted_path.go (so far: what path.go uses).
+uses alloc
+
+const path = @import("path.egg")
+
+// RootedDirectoryPath is a RootedPath intended to be used as a directory path.
+// It does not assert that the path exists or is a directory on a filesystem,
+// and does not guarantee a trailing directory separator.
+const RootedDirectoryPath = distinct str {
+    fn as_string(self: RootedDirectoryPath) str {
+        return @as(str, self)
+    }
+}
+
+fn append_path_to_directory(a: Allocator, directory: RootedDirectoryPath, p: []u8) Buf(u8) {
+    if (path.has_trailing_directory_separator(directory.as_string())) {
+        return a.concat(directory.as_string(), p)
+    }
+    return a.concat(directory.as_string(), "/", p)
+}

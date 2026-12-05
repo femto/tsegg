@@ -1,0 +1,94 @@
+// Port of the parts of Go's unicode package (src/unicode/letter.go) that
+// tsgo uses: ToLower, ToUpper, To and SimpleFold, over the Go toolchain's
+// own tables (unicode_generated.egg).
+const tables = @import("unicode_generated.egg")
+
+const MAX_RUNE: i32 = 1114111
+const MAX_ASCII: i32 = 127
+const REPLACEMENT_CHAR: i32 = 65533
+
+const UPPER_CASE: i64 = 0
+const LOWER_CASE: i64 = 1
+const TITLE_CASE: i64 = 2
+
+// Go's exported To(_case, r) over CaseRanges (not its unexported to, which
+// takes a table and gives (rune, bool)): r mapped to the given case.
+fn to(case_: i64, r: i32) i32 {
+    if (case_ < 0 or case_ > 2) {
+        return REPLACEMENT_CHAR
+    }
+    var lo: i64 = 0
+    var hi: i64 = @len(tables.CASE_RANGES)
+    while (lo < hi) {
+        const m = lo + (hi - lo) / 2
+        const cr = tables.CASE_RANGES[m]
+        if (cr.lo <= r and r <= cr.hi) {
+            const delta = if (case_ == UPPER_CASE) cr.upper else if (case_ == LOWER_CASE) cr.lower else cr.title
+            if (delta > MAX_RUNE) {
+                // In an upper-lower sequence, which always starts with an
+                // upper case letter, the real deltas always look like
+                // {0, 1, 0} (upper) or {-1, 0, -1} (lower).
+                return cr.lo + (((r - cr.lo) & ~@as(i32, 1)) | @as(i32, case_ & 1))
+            }
+            return r + delta
+        }
+        if (r < cr.lo) {
+            hi = m
+        } else {
+            lo = m + 1
+        }
+    }
+    return r
+}
+
+fn to_upper(r: i32) i32 {
+    if (r <= MAX_ASCII) {
+        if ('a' <= r and r <= 'z') {
+            return r - ('a' - 'A')
+        }
+        return r
+    }
+    return to(UPPER_CASE, r)
+}
+
+fn to_lower(r: i32) i32 {
+    if (r <= MAX_ASCII) {
+        if ('A' <= r and r <= 'Z') {
+            return r + ('a' - 'A')
+        }
+        return r
+    }
+    return to(LOWER_CASE, r)
+}
+
+// The smallest rune > r equivalent under Unicode simple case folding, or
+// failing that the smallest rune >= 0 equivalent to r.
+fn simple_fold(r: i32) i32 {
+    if (r < 0 or r > MAX_RUNE) {
+        return r
+    }
+    if (@as(i64, r) < @len(tables.ASCII_FOLD)) {
+        return tables.ASCII_FOLD[@as(i64, r)]
+    }
+    // Consult the orbit table for special cases.
+    var lo: i64 = 0
+    var hi: i64 = @len(tables.CASE_ORBIT)
+    while (lo < hi) {
+        const m = lo + (hi - lo) / 2
+        if (tables.CASE_ORBIT[m].from < r) {
+            lo = m + 1
+        } else {
+            hi = m
+        }
+    }
+    if (lo < @len(tables.CASE_ORBIT) and tables.CASE_ORBIT[lo].from == r) {
+        return tables.CASE_ORBIT[lo].to
+    }
+    // No folding specified: a one- or two-element equivalence class of r
+    // and ToLower(r) and ToUpper(r) if they differ from r.
+    const l = to_lower(r)
+    if (l != r) {
+        return l
+    }
+    return to_upper(r)
+}

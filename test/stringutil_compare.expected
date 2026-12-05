@@ -1,0 +1,20 @@
+414243 616263 eq=true ci=0 cs=-1 cits=-1 esl=0 pre=true suf=true lower=616263
+616263 616264 eq=false ci=-1 cs=-1 cits=-1 esl=-1 pre=false suf=false lower=616263
+ 78 eq=false ci=-1 cs=-1 cits=-1 esl=-1 pre=false suf=false lower=
+78  eq=false ci=1 cs=1 cits=1 esl=1 pre=true suf=true lower=78
+  eq=true ci=0 cs=0 cits=0 esl=0 pre=true suf=true lower=
+e284aa 6b eq=true ci=0 cs=1 cits=1 esl=0 pre=false suf=false lower=6b
+4b e284aa eq=true ci=0 cs=-1 cits=-1 esl=0 pre=false suf=false lower=6b
+c5bf 53 eq=true ci=1 cs=1 cits=1 esl=1 pre=false suf=false lower=c5bf
+73 c5bf eq=true ci=-1 cs=-1 cits=-1 esl=-1 pre=false suf=false lower=73
+c39f e1ba9e eq=true ci=0 cs=-1 cits=-1 esl=0 pre=false suf=false lower=c39f
+cea3 cf83 eq=true ci=0 cs=-1 cits=-1 esl=0 pre=true suf=true lower=cf83
+cf83 cf82 eq=true ci=1 cs=1 cits=1 esl=1 pre=true suf=true lower=cf83
+c4b0 69 eq=false ci=0 cs=1 cits=1 esl=0 pre=false suf=false lower=69
+49 c4b1 eq=false ci=-1 cs=-1 cits=-1 esl=-1 pre=false suf=false lower=69
+61ff62 41ff42 eq=true ci=0 cs=1 cits=1 esl=0 pre=true suf=true lower=61efbfbd62
+ff fe eq=true ci=0 cs=1 cits=1 esl=0 pre=true suf=true lower=efbfbd
+5f5f537472696e67 466f6f eq=false ci=-1 cs=1 cits=-1 esl=-1 pre=false suf=false lower=5f5f737472696e67
+48656c6c6f2c2057c3b6726c64 68656c6c6f2c2077c396524c44 eq=true ci=0 cs=-1 cits=-1 esl=0 pre=true suf=true lower=68656c6c6f2c2077c3b6726c64
+616263 41424344 eq=false ci=-1 cs=1 cits=-1 esl=-1 pre=false suf=false lower=616263
+66696c653a2f2f2f433a2f78 46494c453a2f2f2f633a2f58 eq=true ci=0 cs=1 cits=1 esl=0 pre=true suf=true lower=66696c653a2f2f2f633a2f78

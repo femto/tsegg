@@ -1,0 +1,15 @@
+// Port of the parts of Go's unicode/utf8 package that tsgo uses and
+// stringutil/util.egg does not have.
+
+const util = @import("../stringutil/util.egg")
+
+// The number of runes in s; a byte that is not UTF-8 is one.
+fn rune_count_in_string(s: []u8) i64 {
+    var n: i64 = 0
+    var i: i64 = 0
+    while (i < @len(s)) {
+        i = i + util.decode_rune(s[i..]).size
+        n = n + 1
+    }
+    return n
+}

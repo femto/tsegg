@@ -55,7 +55,11 @@ and qualifies their names. Imports may form cycles.
 - Constants: SCREAMING_SNAKE_CASE. Flag constants keep their Go names
   after the prefix (`ast.KindIdentifier` is `ast.KIND_IDENTIFIER`).
 - A name that is an Egg keyword gets a trailing `_`: `type_`, `error_`,
-  `enum_`.
+  `enum_`. So does an unexported Go function whose snake_case is that of an
+  exported one in its package (`getPathComponentsRelativeTo` next to
+  `GetPathComponentsRelativeTo` is `get_path_components_relative_to_`), and
+  a local or parameter named like a function of its file, which Egg does not
+  let it shadow (`pathComponents` is `path_components_`).
 - Go getters `Foo()` over a field `foo` are `foo()`; setters are `set_foo`.
 
 ## Memory: ids, not pointers
@@ -108,6 +112,27 @@ a change, it landed in Egg first, before the code that needs it is ported.
   `checker.go` and the same in `relater.go` become
   `c.get_type_of_symbol(s)` and `relater.get_type_of_symbol(&c, s)`,
   with `inout c: Checker`.
+- **Strings built at run time** (`CombinePaths`, `NormalizePath` and
+  the like, which Go's GC cleans up after): a function that builds a
+  string returns an owned `Buf(u8)`, which its caller frees or keeps, also
+  where Go returns its argument unchanged on a fast path; it takes text as
+  `[]u8` or `str`; one that only ever returns a part of its argument
+  returns a slice of it (`[]u8 from p`). A string kept for long (a source
+  file's name, a long-lived map's key) is made a `str` once, with
+  `a.leak`, where it is kept.
+- **Go's standard library**: what tsgo uses of it is ported too, under
+  `src/go/` (`strings.EqualFold`, `unicode.ToLower`, ...), with the tables
+  of the Go toolchain that `tools/goref.sh` runs (`tools/gen/`). Go's
+  built-in functions Egg lacks (`max`, `min`) are in `src/go/builtin.egg`.
+- **Variadic and list parameters.** A Go `paths ...string` is a slice of
+  slices, `paths: [][]u8` (femto/egg#169), made at the call from an array
+  literal: `CombinePaths(dir, name)` is
+  `tspath.combine_paths(a, dir, [_][]u8{ name }[0..])`, and a call with
+  none passes `[_][]u8{ "" }[0..0]`. A `[]string` parameter that callers
+  fill from fixed lists of literals (extensions) is a `[]str`. A `[]string`
+  result is a `Buf(Buf(u8))`, passed on borrowed as `cs[0..]`, a
+  `[]Buf(u8)`.
+- **Several results.** Go's `(string, bool)` is a `?T`: null is false.
 - **Diagnostic arguments** (`args ...any`, 523 calls in the checker):
   `diagnostics.StringifyArgs` turns them into `[]string` at once, so they
   are a `[]str`, written as an array literal at the call:

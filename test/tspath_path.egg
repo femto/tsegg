@@ -1,0 +1,142 @@
+// tspath/path.go: test/tspath_path.expected is what the Go code prints
+// for the same paths (tools/goref.sh tspath_path).
+uses io, alloc
+
+const tspath = @import("tsegg/tspath/path")
+
+const CI = tspath.CASE_INSENSITIVE
+const CS = tspath.CASE_SENSITIVE
+
+fn join(a: Allocator, sink parts: Buf(Buf(u8))) Buf(u8) {
+    var out: Buf(u8) = .empty
+    var i: i64 = 0
+    while (i < @len(parts)) {
+        if (i > 0) {
+            a.push(&out, '|')
+        }
+        a.append_str(&out, parts[i])
+        i = i + 1
+    }
+    a.free(parts)
+    return out
+}
+
+fn show(io: Io, a: Allocator, p: []u8) void {
+    const exts = [_]str{ ".ts", ".d.ts", ".TS", "ext", ".js" }
+    io.print("[", p, "]")
+    io.print("  url=", tspath.is_url(p), " rooted=", tspath.is_rooted_disk_path(p), " abs=", tspath.path_is_absolute(p), " enc=", tspath.get_encoded_root_length(p), " root=", tspath.get_root_length(p), " rel=", tspath.path_is_relative(p), " extrel=", tspath.is_external_module_name_relative(p), " dyn=", tspath.is_dynamic_file_name(p), " trail=", tspath.has_trailing_directory_separator(p))
+    const dir = tspath.get_directory_path(a, p)
+    defer a.free(dir)
+    const base = tspath.get_base_file_name(a, p)
+    defer a.free(base)
+    const ext = tspath.get_any_extension_from_path(a, p, exts[0..0], CS)
+    defer a.free(ext)
+    io.print("  dir=", dir, " base=", base, " ext=", ext, " hasext=", tspath.has_extension(a, p))
+    const extci = tspath.get_any_extension_from_path(a, p, exts[0..], CI)
+    defer a.free(extci)
+    const extcs = tspath.get_any_extension_from_path(a, p, exts[0..], CS)
+    defer a.free(extcs)
+    io.print("  extci=", extci, " extcs=", extcs, " longest=", tspath.get_longest_extension_from_path(a, p, exts[0..], CI))
+    const norm = tspath.normalize_path(a, p)
+    defer a.free(norm)
+    const slashes = tspath.normalize_slashes(a, p)
+    defer a.free(slashes)
+    const nonmod = tspath.ensure_path_is_non_module_name(a, p)
+    defer a.free(nonmod)
+    const lower = tspath.to_file_name_lower_case(a, p)
+    defer a.free(lower)
+    io.print("  norm=", norm, " slashes=", slashes, " nonmod=", nonmod, " lower=", lower)
+    const comps = join(a, tspath.get_path_components(a, p))
+    defer a.free(comps)
+    io.print("  comps=", comps)
+    const ncomps = join(a, tspath.get_normalized_path_components(a, p, "/cur/dir"))
+    defer a.free(ncomps)
+    io.print("  ncomps=", ncomps)
+    const nabs = tspath.get_normalized_absolute_path(a, p, "/cur/dir")
+    defer a.free(nabs)
+    const nabs0 = tspath.get_normalized_absolute_path(a, p, "")
+    defer a.free(nabs0)
+    io.print("  nabs=", nabs, " nabs0=", nabs0)
+    const resolve = tspath.resolve_path(a, "/base", [_][]u8{ p }[0..])
+    defer a.free(resolve)
+    const resolve2 = tspath.resolve_path(a, p, [_][]u8{ "" }[0..0])
+    defer a.free(resolve2)
+    const rnotrail = tspath.resolve_path_without_trailing_directory_separator(a, "/base", [_][]u8{ p, "x/" }[0..])
+    defer a.free(rnotrail)
+    io.print("  resolve=", resolve, " resolve2=", resolve2, " rnotrail=", rnotrail)
+    const combine = tspath.combine_paths(a, "a/b", [_][]u8{ p, "c" }[0..])
+    defer a.free(combine)
+    const combine0 = tspath.combine_paths(a, p, [_][]u8{ "" }[0..0])
+    defer a.free(combine0)
+    io.print("  combine=", combine, " combine0=", combine0)
+    const conv = tspath.convert_to_relative_path(a, p, "/a/b", CI)
+    defer a.free(conv)
+    const canon = CS.canonicalize(a, p)
+    defer a.free(canon)
+    io.print("  conv=", conv, " fromroot=", canon)
+}
+
+fn pair(io: Io, a: Allocator, x: []u8, y: []u8) void {
+    io.print("[", x, "] [", y, "]")
+    io.print("  cmpci=", tspath.compare_paths(a, x, y, CI), " cmpcs=", tspath.compare_paths(a, x, y, CS), " cmprel=", tspath.compare_paths_relative_to(a, x, y, "/cur", CS), " contci=", tspath.contains_path(a, x, y, CI), " contcs=", tspath.contains_path(a, x, y, CS), " sw=", tspath.starts_with_directory(a, y, x, CI), " swcs=", tspath.starts_with_directory(a, y, x, CS), " seps=", tspath.compare_number_of_directory_separators(x, y))
+    if ((tspath.get_root_length(x) > 0) == (tspath.get_root_length(y) > 0)) {
+        const relci = tspath.get_relative_path_from_directory(a, x, y, CI)
+        defer a.free(relci)
+        const relcs = tspath.get_relative_path_from_directory(a, x, y, CS)
+        defer a.free(relcs)
+        const relfile = tspath.get_relative_path_from_file(a, x, y, CI)
+        defer a.free(relfile)
+        io.print("  relci=", relci, " relcs=", relcs, " relfile=", relfile)
+        const resrel = tspath.resolve_relative_path_from_directory(a, x, y, "/cur", CS)
+        defer a.free(resrel)
+        io.print("  resrel=", resrel)
+    }
+    const url = tspath.get_relative_path_to_directory_or_url(a, x, y, true, CI)
+    defer a.free(url)
+    const nourl = tspath.get_relative_path_to_directory_or_url(a, x, y, false, CS)
+    defer a.free(nourl)
+    const resurl = tspath.resolve_relative_path_to_directory_or_url(a, x, y, true, "/cur", CI)
+    defer a.free(resurl)
+    io.print("  url=", url, " nourl=", nourl, " resurl=", resurl)
+    const ci = CI.trim_prefix(a, y, x)
+    const cs = CS.trim_prefix(a, y, x)
+    io.print("  trimci=", ci != null, ",", ci orelse y, " trimcs=", cs != null, ",", cs orelse y)
+}
+
+fn main(io: Io, a: Allocator) void {
+    const paths = [_]str{
+        "", ".", "..", "/", "//", "\\", "a", "a/", "a//b", "./a", "../a", "a/./b", "a/../b", "a/b/..", "a/b/../..",
+        "a/b/../../..", "/a/b/../../../c", "/a/./b/", "c:", "C:\\", "c:/a\\b/", "c:d", "//server", "//server/share/x",
+        "\\\\server\\share", "file:///", "file:///c:", "file:///c:/x", "file://localhost/C%3A/y", "file:///c%3ad",
+        "http://example.com", "http://example.com/a/b.ts", "^/untitled/ts-nul-authority/Untitled-1",
+        "^/~ts-uri~/https/host/p", "^/~ts-uri~/https/host", "^/x", "/p/to/file.d.ts", "/p/to/file.ext/",
+        "/p/to.ext/file", "x.TS", "dir/.hidden", "/a/b/./c/../d//e/", "./../x", "/../x", "...", "a/...",
+        "/İstanbul/ẞig/ΣA", "/Ab\xffC", "/foo/K\u{212a}"
+    }
+    for (paths) |p| {
+        show(io, a, p)
+    }
+    pair(io, a, "/a/b", "/a/b/c")
+    pair(io, a, "/A/B", "/a/b/c")
+    pair(io, a, "/a/b/c", "/a/b")
+    pair(io, a, "/a/b", "/a/x/y")
+    pair(io, a, "/a/b", "/a/b")
+    pair(io, a, "/a/b/", "/a/b")
+    pair(io, a, "/a/./b/../c", "/a/c/d")
+    pair(io, a, "c:/a", "C:/a/b")
+    pair(io, a, "c:/a", "d:/a")
+    pair(io, a, "a/b", "a/c")
+    pair(io, a, "a", "b")
+    pair(io, a, "/", "/x")
+    pair(io, a, "", "/x")
+    pair(io, a, "/x", "")
+    pair(io, a, "/a/b", "a/b")
+    pair(io, a, "/İ/x", "/i̇/x/y")
+    pair(io, a, "/ß", "/ẞ/z")
+    pair(io, a, "file:///c:/a", "file:///c:/a/b")
+    pair(io, a, "/a\\b", "/a/b/c")
+    pair(io, a, "/a/..", "/b")
+    pair(io, a, "/a/b/c", "/A/B/C/D")
+    pair(io, a, "/dir", "/dir2/x")
+    pair(io, a, "/k", "/\u{212a}/x")
+}

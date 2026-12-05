@@ -1,0 +1,671 @@
+[]
+  url=false rooted=false abs=false enc=0 root=0 rel=false extrel=false dyn=false trail=false
+  dir= base= ext= hasext=false
+  extci= extcs= longest=
+  norm= slashes= nonmod=./ lower=
+  comps=
+  ncomps=/|cur|dir
+  nabs=/cur/dir nabs0=
+  resolve=/base resolve2= rnotrail=/base/x
+  combine=a/b/c combine0=
+  conv= fromroot=
+[.]
+  url=false rooted=false abs=false enc=0 root=0 rel=true extrel=true dyn=false trail=false
+  dir= base=. ext=. hasext=true
+  extci= extcs= longest=
+  norm= slashes=. nonmod=. lower=.
+  comps=|.
+  ncomps=/|cur|dir
+  nabs=/cur/dir nabs0=
+  resolve=/base resolve2= rnotrail=/base/x
+  combine=a/b/./c combine0=.
+  conv=. fromroot=.
+[..]
+  url=false rooted=false abs=false enc=0 root=0 rel=true extrel=true dyn=false trail=false
+  dir= base=.. ext=. hasext=true
+  extci= extcs= longest=
+  norm=.. slashes=.. nonmod=.. lower=..
+  comps=|..
+  ncomps=/|cur
+  nabs=/cur nabs0=..
+  resolve=/ resolve2=.. rnotrail=/x
+  combine=a/b/../c combine0=..
+  conv=.. fromroot=..
+[/]
+  url=false rooted=true abs=true enc=1 root=1 rel=false extrel=true dyn=false trail=true
+  dir=/ base= ext= hasext=false
+  extci= extcs= longest=
+  norm=/ slashes=/ nonmod=/ lower=/
+  comps=/
+  ncomps=/
+  nabs=/ nabs0=/
+  resolve=/ resolve2=/ rnotrail=/x
+  combine=/c combine0=/
+  conv=../.. fromroot=/
+[//]
+  url=false rooted=true abs=true enc=2 root=2 rel=false extrel=true dyn=false trail=true
+  dir=// base= ext= hasext=false
+  extci= extcs= longest=
+  norm=// slashes=// nonmod=// lower=//
+  comps=//
+  ncomps=//
+  nabs=// nabs0=//
+  resolve=// resolve2=// rnotrail=//x/
+  combine=//c combine0=//
+  conv=// fromroot=//
+[\]
+  url=false rooted=true abs=true enc=1 root=1 rel=false extrel=true dyn=false trail=true
+  dir=/ base= ext= hasext=false
+  extci= extcs= longest=
+  norm=/ slashes=/ nonmod=\ lower=\
+  comps=/
+  ncomps=/
+  nabs=/ nabs0=/
+  resolve=/ resolve2=/ rnotrail=/x
+  combine=/c combine0=/
+  conv=../.. fromroot=\
+[a]
+  url=false rooted=false abs=false enc=0 root=0 rel=false extrel=false dyn=false trail=false
+  dir= base=a ext= hasext=false
+  extci= extcs= longest=
+  norm=a slashes=a nonmod=./a lower=a
+  comps=|a
+  ncomps=/|cur|dir|a
+  nabs=/cur/dir/a nabs0=a
+  resolve=/base/a resolve2=a rnotrail=/base/a/x
+  combine=a/b/a/c combine0=a
+  conv=a fromroot=a
+[a/]
+  url=false rooted=false abs=false enc=0 root=0 rel=false extrel=false dyn=false trail=true
+  dir= base=a ext= hasext=false
+  extci= extcs= longest=
+  norm=a/ slashes=a/ nonmod=./a/ lower=a/
+  comps=|a
+  ncomps=/|cur|dir|a
+  nabs=/cur/dir/a nabs0=a
+  resolve=/base/a/ resolve2=a/ rnotrail=/base/a/x
+  combine=a/b/a/c combine0=a/
+  conv=a/ fromroot=a/
+[a//b]
+  url=false rooted=false abs=false enc=0 root=0 rel=false extrel=false dyn=false trail=false
+  dir=a/ base=b ext= hasext=false
+  extci= extcs= longest=
+  norm=a/b slashes=a//b nonmod=./a//b lower=a//b
+  comps=|a||b
+  ncomps=/|cur|dir|a|b
+  nabs=/cur/dir/a/b nabs0=a/b
+  resolve=/base/a/b resolve2=a/b rnotrail=/base/a/b/x
+  combine=a/b/a//b/c combine0=a//b
+  conv=a//b fromroot=a//b
+[./a]
+  url=false rooted=false abs=false enc=0 root=0 rel=true extrel=true dyn=false trail=false
+  dir=. base=a ext= hasext=false
+  extci= extcs= longest=
+  norm=a slashes=./a nonmod=./a lower=./a
+  comps=|.|a
+  ncomps=/|cur|dir|a
+  nabs=/cur/dir/a nabs0=a
+  resolve=/base/a resolve2=a rnotrail=/base/a/x
+  combine=a/b/./a/c combine0=./a
+  conv=./a fromroot=./a
+[../a]
+  url=false rooted=false abs=false enc=0 root=0 rel=true extrel=true dyn=false trail=false
+  dir=.. base=a ext= hasext=false
+  extci= extcs= longest=
+  norm=../a slashes=../a nonmod=../a lower=../a
+  comps=|..|a
+  ncomps=/|cur|a
+  nabs=/cur/a nabs0=../a
+  resolve=/a resolve2=../a rnotrail=/a/x
+  combine=a/b/../a/c combine0=../a
+  conv=../a fromroot=../a
+[a/./b]
+  url=false rooted=false abs=false enc=0 root=0 rel=false extrel=false dyn=false trail=false
+  dir=a/. base=b ext= hasext=false
+  extci= extcs= longest=
+  norm=a/b slashes=a/./b nonmod=./a/./b lower=a/./b
+  comps=|a|.|b
+  ncomps=/|cur|dir|a|b
+  nabs=/cur/dir/a/b nabs0=a/b
+  resolve=/base/a/b resolve2=a/b rnotrail=/base/a/b/x
+  combine=a/b/a/./b/c combine0=a/./b
+  conv=a/./b fromroot=a/./b
+[a/../b]
+  url=false rooted=false abs=false enc=0 root=0 rel=false extrel=false dyn=false trail=false
+  dir=a/.. base=b ext= hasext=false
+  extci= extcs= longest=
+  norm=b slashes=a/../b nonmod=./a/../b lower=a/../b
+  comps=|a|..|b
+  ncomps=/|cur|dir|b
+  nabs=/cur/dir/b nabs0=b
+  resolve=/base/b resolve2=b rnotrail=/base/b/x
+  combine=a/b/a/../b/c combine0=a/../b
+  conv=a/../b fromroot=a/../b
+[a/b/..]
+  url=false rooted=false abs=false enc=0 root=0 rel=false extrel=false dyn=false trail=false
+  dir=a/b base=.. ext=. hasext=true
+  extci= extcs= longest=
+  norm=a slashes=a/b/.. nonmod=./a/b/.. lower=a/b/..
+  comps=|a|b|..
+  ncomps=/|cur|dir|a
+  nabs=/cur/dir/a nabs0=a
+  resolve=/base/a resolve2=a rnotrail=/base/a/x
+  combine=a/b/a/b/../c combine0=a/b/..
+  conv=a/b/.. fromroot=a/b/..
+[a/b/../..]
+  url=false rooted=false abs=false enc=0 root=0 rel=false extrel=false dyn=false trail=false
+  dir=a/b/.. base=.. ext=. hasext=true
+  extci= extcs= longest=
+  norm= slashes=a/b/../.. nonmod=./a/b/../.. lower=a/b/../..
+  comps=|a|b|..|..
+  ncomps=/|cur|dir
+  nabs=/cur/dir nabs0=
+  resolve=/base resolve2= rnotrail=/base/x
+  combine=a/b/a/b/../../c combine0=a/b/../..
+  conv=a/b/../.. fromroot=a/b/../..
+[a/b/../../..]
+  url=false rooted=false abs=false enc=0 root=0 rel=false extrel=false dyn=false trail=false
+  dir=a/b/../.. base=.. ext=. hasext=true
+  extci= extcs= longest=
+  norm=.. slashes=a/b/../../.. nonmod=./a/b/../../.. lower=a/b/../../..
+  comps=|a|b|..|..|..
+  ncomps=/|cur
+  nabs=/cur nabs0=..
+  resolve=/ resolve2=.. rnotrail=/x
+  combine=a/b/a/b/../../../c combine0=a/b/../../..
+  conv=a/b/../../.. fromroot=a/b/../../..
+[/a/b/../../../c]
+  url=false rooted=true abs=true enc=1 root=1 rel=false extrel=true dyn=false trail=false
+  dir=/a/b/../../.. base=c ext= hasext=false
+  extci= extcs= longest=
+  norm=/c slashes=/a/b/../../../c nonmod=/a/b/../../../c lower=/a/b/../../../c
+  comps=/|a|b|..|..|..|c
+  ncomps=/|c
+  nabs=/c nabs0=/c
+  resolve=/c resolve2=/c rnotrail=/c/x
+  combine=/a/b/../../../c/c combine0=/a/b/../../../c
+  conv=../../c fromroot=/a/b/../../../c
+[/a/./b/]
+  url=false rooted=true abs=true enc=1 root=1 rel=false extrel=true dyn=false trail=true
+  dir=/a/. base=b ext= hasext=false
+  extci= extcs= longest=
+  norm=/a/b/ slashes=/a/./b/ nonmod=/a/./b/ lower=/a/./b/
+  comps=/|a|.|b
+  ncomps=/|a|b
+  nabs=/a/b nabs0=/a/b
+  resolve=/a/b/ resolve2=/a/b/ rnotrail=/a/b/x
+  combine=/a/./b/c combine0=/a/./b/
+  conv= fromroot=/a/./b/
+[c:]
+  url=false rooted=true abs=true enc=2 root=2 rel=false extrel=true dyn=false trail=false
+  dir=c: base= ext= hasext=false
+  extci= extcs= longest=
+  norm=c:/ slashes=c: nonmod=c: lower=c:
+  comps=c:
+  ncomps=c:
+  nabs=c:/ nabs0=c:/
+  resolve=c:/ resolve2=c:/ rnotrail=c:/x
+  combine=c:/c combine0=c:
+  conv=c:/ fromroot=c:
+[C:\]
+  url=false rooted=true abs=true enc=3 root=3 rel=false extrel=true dyn=false trail=true
+  dir=C:/ base= ext= hasext=false
+  extci= extcs= longest=
+  norm=C:/ slashes=C:/ nonmod=C:\ lower=c:\
+  comps=C:/
+  ncomps=C:/
+  nabs=C:/ nabs0=C:/
+  resolve=C:/ resolve2=C:/ rnotrail=C:/x
+  combine=C:/c combine0=C:/
+  conv=C:/ fromroot=C:\
+[c:/a\b/]
+  url=false rooted=true abs=true enc=3 root=3 rel=false extrel=true dyn=false trail=true
+  dir=c:/a base=b ext= hasext=false
+  extci= extcs= longest=
+  norm=c:/a/b/ slashes=c:/a/b/ nonmod=c:/a\b/ lower=c:/a\b/
+  comps=c:/|a|b
+  ncomps=c:/|a|b
+  nabs=c:/a/b nabs0=c:/a/b
+  resolve=c:/a/b/ resolve2=c:/a/b/ rnotrail=c:/a/b/x
+  combine=c:/a/b/c combine0=c:/a/b/
+  conv=c:/a/b fromroot=c:/a\b/
+[c:d]
+  url=false rooted=false abs=false enc=0 root=0 rel=false extrel=false dyn=false trail=false
+  dir= base=c:d ext= hasext=false
+  extci= extcs= longest=
+  norm=c:d slashes=c:d nonmod=./c:d lower=c:d
+  comps=|c:d
+  ncomps=/|cur|dir|c:d
+  nabs=/cur/dir/c:d nabs0=c:d
+  resolve=/base/c:d resolve2=c:d rnotrail=/base/c:d/x
+  combine=a/b/c:d/c combine0=c:d
+  conv=c:d fromroot=c:d
+[//server]
+  url=false rooted=true abs=true enc=8 root=8 rel=false extrel=true dyn=false trail=false
+  dir=//server base= ext= hasext=false
+  extci= extcs= longest=
+  norm=//server/ slashes=//server nonmod=//server lower=//server
+  comps=//server
+  ncomps=//server
+  nabs=//server/ nabs0=//server/
+  resolve=//server/ resolve2=//server/ rnotrail=//server/x
+  combine=//server/c combine0=//server
+  conv=//server/ fromroot=//server
+[//server/share/x]
+  url=false rooted=true abs=true enc=9 root=9 rel=false extrel=true dyn=false trail=false
+  dir=//server/share base=x ext= hasext=false
+  extci= extcs= longest=
+  norm=//server/share/x slashes=//server/share/x nonmod=//server/share/x lower=//server/share/x
+  comps=//server/|share|x
+  ncomps=//server/|share|x
+  nabs=//server/share/x nabs0=//server/share/x
+  resolve=//server/share/x resolve2=//server/share/x rnotrail=//server/share/x/x
+  combine=//server/share/x/c combine0=//server/share/x
+  conv=//server/share/x fromroot=//server/share/x
+[\\server\share]
+  url=false rooted=true abs=true enc=9 root=9 rel=false extrel=true dyn=false trail=false
+  dir=//server/ base=share ext= hasext=false
+  extci= extcs= longest=
+  norm=//server/share slashes=//server/share nonmod=\\server\share lower=\\server\share
+  comps=//server/|share
+  ncomps=//server/|share
+  nabs=//server/share nabs0=//server/share
+  resolve=//server/share resolve2=//server/share rnotrail=//server/share/x
+  combine=//server/share/c combine0=//server/share
+  conv=//server/share fromroot=\\server\share
+[file:///]
+  url=true rooted=false abs=true enc=-9 root=8 rel=false extrel=false dyn=false trail=true
+  dir=file:/// base= ext= hasext=false
+  extci= extcs= longest=
+  norm=file:/// slashes=file:/// nonmod=file:/// lower=file:///
+  comps=file:///
+  ncomps=file:///
+  nabs=file:/// nabs0=file:///
+  resolve=file:/// resolve2=file:/// rnotrail=file:///x
+  combine=file:///c combine0=file:///
+  conv=file:/// fromroot=file:///
+[file:///c:]
+  url=true rooted=false abs=true enc=-11 root=10 rel=false extrel=false dyn=false trail=false
+  dir=file:///c: base= ext= hasext=false
+  extci= extcs= longest=
+  norm=file:///c:/ slashes=file:///c: nonmod=file:///c: lower=file:///c:
+  comps=file:///c:
+  ncomps=file:///c:
+  nabs=file:///c:/ nabs0=file:///c:/
+  resolve=file:///c:/ resolve2=file:///c:/ rnotrail=file:///c:/x
+  combine=file:///c:/c combine0=file:///c:
+  conv=file:///c: fromroot=file:///c:
+[file:///c:/x]
+  url=true rooted=false abs=true enc=-12 root=11 rel=false extrel=false dyn=false trail=false
+  dir=file:///c:/ base=x ext= hasext=false
+  extci= extcs= longest=
+  norm=file:///c:/x slashes=file:///c:/x nonmod=file:///c:/x lower=file:///c:/x
+  comps=file:///c:/|x
+  ncomps=file:///c:/|x
+  nabs=file:///c:/x nabs0=file:///c:/x
+  resolve=file:///c:/x resolve2=file:///c:/x rnotrail=file:///c:/x/x
+  combine=file:///c:/x/c combine0=file:///c:/x
+  conv=file:///c:/x fromroot=file:///c:/x
+[file://localhost/C%3A/y]
+  url=true rooted=false abs=true enc=-23 root=22 rel=false extrel=false dyn=false trail=false
+  dir=file://localhost/C%3A/ base=y ext= hasext=false
+  extci= extcs= longest=
+  norm=file://localhost/C%3A/y slashes=file://localhost/C%3A/y nonmod=file://localhost/C%3A/y lower=file://localhost/c%3a/y
+  comps=file://localhost/C%3A/|y
+  ncomps=file://localhost/C%3A/|y
+  nabs=file://localhost/C%3A/y nabs0=file://localhost/C%3A/y
+  resolve=file://localhost/C%3A/y resolve2=file://localhost/C%3A/y rnotrail=file://localhost/C%3A/y/x
+  combine=file://localhost/C%3A/y/c combine0=file://localhost/C%3A/y
+  conv=file://localhost/C%3A/y fromroot=file://localhost/C%3A/y
+[file:///c%3ad]
+  url=true rooted=false abs=true enc=-9 root=8 rel=false extrel=false dyn=false trail=false
+  dir=file:/// base=c%3ad ext= hasext=false
+  extci= extcs= longest=
+  norm=file:///c%3ad slashes=file:///c%3ad nonmod=file:///c%3ad lower=file:///c%3ad
+  comps=file:///|c%3ad
+  ncomps=file:///|c%3ad
+  nabs=file:///c%3ad nabs0=file:///c%3ad
+  resolve=file:///c%3ad resolve2=file:///c%3ad rnotrail=file:///c%3ad/x
+  combine=file:///c%3ad/c combine0=file:///c%3ad
+  conv=file:///c%3ad fromroot=file:///c%3ad
+[http://example.com]
+  url=true rooted=false abs=true enc=-19 root=18 rel=false extrel=false dyn=false trail=false
+  dir=http://example.com base= ext= hasext=false
+  extci= extcs= longest=
+  norm=http://example.com/ slashes=http://example.com nonmod=http://example.com lower=http://example.com
+  comps=http://example.com
+  ncomps=http://example.com
+  nabs=http://example.com/ nabs0=http://example.com/
+  resolve=http://example.com/ resolve2=http://example.com/ rnotrail=http://example.com/x
+  combine=http://example.com/c combine0=http://example.com
+  conv=http://example.com fromroot=http://example.com
+[http://example.com/a/b.ts]
+  url=true rooted=false abs=true enc=-20 root=19 rel=false extrel=false dyn=false trail=false
+  dir=http://example.com/a base=b.ts ext=.ts hasext=true
+  extci=.ts extcs=.ts longest=.ts
+  norm=http://example.com/a/b.ts slashes=http://example.com/a/b.ts nonmod=http://example.com/a/b.ts lower=http://example.com/a/b.ts
+  comps=http://example.com/|a|b.ts
+  ncomps=http://example.com/|a|b.ts
+  nabs=http://example.com/a/b.ts nabs0=http://example.com/a/b.ts
+  resolve=http://example.com/a/b.ts resolve2=http://example.com/a/b.ts rnotrail=http://example.com/a/b.ts/x
+  combine=http://example.com/a/b.ts/c combine0=http://example.com/a/b.ts
+  conv=http://example.com/a/b.ts fromroot=http://example.com/a/b.ts
+[^/untitled/ts-nul-authority/Untitled-1]
+  url=false rooted=true abs=true enc=2 root=2 rel=false extrel=true dyn=true trail=false
+  dir=^/untitled/ts-nul-authority base=Untitled-1 ext= hasext=false
+  extci= extcs= longest=
+  norm=^/untitled/ts-nul-authority/Untitled-1 slashes=^/untitled/ts-nul-authority/Untitled-1 nonmod=^/untitled/ts-nul-authority/Untitled-1 lower=^/untitled/ts-nul-authority/untitled-1
+  comps=^/|untitled|ts-nul-authority|Untitled-1
+  ncomps=^/|untitled|ts-nul-authority|Untitled-1
+  nabs=^/untitled/ts-nul-authority/Untitled-1 nabs0=^/untitled/ts-nul-authority/Untitled-1
+  resolve=^/untitled/ts-nul-authority/Untitled-1 resolve2=^/untitled/ts-nul-authority/Untitled-1 rnotrail=^/untitled/ts-nul-authority/Untitled-1/x
+  combine=^/untitled/ts-nul-authority/Untitled-1/c combine0=^/untitled/ts-nul-authority/Untitled-1
+  conv=^/untitled/ts-nul-authority/Untitled-1 fromroot=^/untitled/ts-nul-authority/Untitled-1
+[^/~ts-uri~/https/host/p]
+  url=false rooted=true abs=true enc=22 root=22 rel=false extrel=true dyn=true trail=false
+  dir=^/~ts-uri~/https/host/ base=p ext= hasext=false
+  extci= extcs= longest=
+  norm=^/~ts-uri~/https/host/p slashes=^/~ts-uri~/https/host/p nonmod=^/~ts-uri~/https/host/p lower=^/~ts-uri~/https/host/p
+  comps=^/~ts-uri~/https/host/|p
+  ncomps=^/~ts-uri~/https/host/|p
+  nabs=^/~ts-uri~/https/host/p nabs0=^/~ts-uri~/https/host/p
+  resolve=^/~ts-uri~/https/host/p resolve2=^/~ts-uri~/https/host/p rnotrail=^/~ts-uri~/https/host/p/x
+  combine=^/~ts-uri~/https/host/p/c combine0=^/~ts-uri~/https/host/p
+  conv=^/~ts-uri~/https/host/p fromroot=^/~ts-uri~/https/host/p
+[^/~ts-uri~/https/host]
+  url=true rooted=false abs=true enc=-22 root=21 rel=false extrel=false dyn=true trail=false
+  dir=^/~ts-uri~/https/host base= ext= hasext=false
+  extci= extcs= longest=
+  norm=^/~ts-uri~/https/host/ slashes=^/~ts-uri~/https/host nonmod=^/~ts-uri~/https/host lower=^/~ts-uri~/https/host
+  comps=^/~ts-uri~/https/host
+  ncomps=^/~ts-uri~/https/host
+  nabs=^/~ts-uri~/https/host/ nabs0=^/~ts-uri~/https/host/
+  resolve=^/~ts-uri~/https/host/ resolve2=^/~ts-uri~/https/host/ rnotrail=^/~ts-uri~/https/host/x
+  combine=^/~ts-uri~/https/host/c combine0=^/~ts-uri~/https/host
+  conv=^/~ts-uri~/https/host fromroot=^/~ts-uri~/https/host
+[^/x]
+  url=false rooted=true abs=true enc=2 root=2 rel=false extrel=true dyn=true trail=false
+  dir=^/ base=x ext= hasext=false
+  extci= extcs= longest=
+  norm=^/x slashes=^/x nonmod=^/x lower=^/x
+  comps=^/|x
+  ncomps=^/|x
+  nabs=^/x nabs0=^/x
+  resolve=^/x resolve2=^/x rnotrail=^/x/x
+  combine=^/x/c combine0=^/x
+  conv=^/x fromroot=^/x
+[/p/to/file.d.ts]
+  url=false rooted=true abs=true enc=1 root=1 rel=false extrel=true dyn=false trail=false
+  dir=/p/to base=file.d.ts ext=.ts hasext=true
+  extci=.ts extcs=.ts longest=.d.ts
+  norm=/p/to/file.d.ts slashes=/p/to/file.d.ts nonmod=/p/to/file.d.ts lower=/p/to/file.d.ts
+  comps=/|p|to|file.d.ts
+  ncomps=/|p|to|file.d.ts
+  nabs=/p/to/file.d.ts nabs0=/p/to/file.d.ts
+  resolve=/p/to/file.d.ts resolve2=/p/to/file.d.ts rnotrail=/p/to/file.d.ts/x
+  combine=/p/to/file.d.ts/c combine0=/p/to/file.d.ts
+  conv=../../p/to/file.d.ts fromroot=/p/to/file.d.ts
+[/p/to/file.ext/]
+  url=false rooted=true abs=true enc=1 root=1 rel=false extrel=true dyn=false trail=true
+  dir=/p/to base=file.ext ext=.ext hasext=true
+  extci=.ext extcs=.ext longest=.ext
+  norm=/p/to/file.ext/ slashes=/p/to/file.ext/ nonmod=/p/to/file.ext/ lower=/p/to/file.ext/
+  comps=/|p|to|file.ext
+  ncomps=/|p|to|file.ext
+  nabs=/p/to/file.ext nabs0=/p/to/file.ext
+  resolve=/p/to/file.ext/ resolve2=/p/to/file.ext/ rnotrail=/p/to/file.ext/x
+  combine=/p/to/file.ext/c combine0=/p/to/file.ext/
+  conv=../../p/to/file.ext fromroot=/p/to/file.ext/
+[/p/to.ext/file]
+  url=false rooted=true abs=true enc=1 root=1 rel=false extrel=true dyn=false trail=false
+  dir=/p/to.ext base=file ext= hasext=false
+  extci= extcs= longest=
+  norm=/p/to.ext/file slashes=/p/to.ext/file nonmod=/p/to.ext/file lower=/p/to.ext/file
+  comps=/|p|to.ext|file
+  ncomps=/|p|to.ext|file
+  nabs=/p/to.ext/file nabs0=/p/to.ext/file
+  resolve=/p/to.ext/file resolve2=/p/to.ext/file rnotrail=/p/to.ext/file/x
+  combine=/p/to.ext/file/c combine0=/p/to.ext/file
+  conv=../../p/to.ext/file fromroot=/p/to.ext/file
+[x.TS]
+  url=false rooted=false abs=false enc=0 root=0 rel=false extrel=false dyn=false trail=false
+  dir= base=x.TS ext=.TS hasext=true
+  extci=.TS extcs=.TS longest=.TS
+  norm=x.TS slashes=x.TS nonmod=./x.TS lower=x.ts
+  comps=|x.TS
+  ncomps=/|cur|dir|x.TS
+  nabs=/cur/dir/x.TS nabs0=x.TS
+  resolve=/base/x.TS resolve2=x.TS rnotrail=/base/x.TS/x
+  combine=a/b/x.TS/c combine0=x.TS
+  conv=x.TS fromroot=x.TS
+[dir/.hidden]
+  url=false rooted=false abs=false enc=0 root=0 rel=false extrel=false dyn=false trail=false
+  dir=dir base=.hidden ext=.hidden hasext=true
+  extci= extcs= longest=
+  norm=dir/.hidden slashes=dir/.hidden nonmod=./dir/.hidden lower=dir/.hidden
+  comps=|dir|.hidden
+  ncomps=/|cur|dir|dir|.hidden
+  nabs=/cur/dir/dir/.hidden nabs0=dir/.hidden
+  resolve=/base/dir/.hidden resolve2=dir/.hidden rnotrail=/base/dir/.hidden/x
+  combine=a/b/dir/.hidden/c combine0=dir/.hidden
+  conv=dir/.hidden fromroot=dir/.hidden
+[/a/b/./c/../d//e/]
+  url=false rooted=true abs=true enc=1 root=1 rel=false extrel=true dyn=false trail=true
+  dir=/a/b/./c/../d/ base=e ext= hasext=false
+  extci= extcs= longest=
+  norm=/a/b/d/e/ slashes=/a/b/./c/../d//e/ nonmod=/a/b/./c/../d//e/ lower=/a/b/./c/../d//e/
+  comps=/|a|b|.|c|..|d||e
+  ncomps=/|a|b|d|e
+  nabs=/a/b/d/e nabs0=/a/b/d/e
+  resolve=/a/b/d/e/ resolve2=/a/b/d/e/ rnotrail=/a/b/d/e/x
+  combine=/a/b/./c/../d//e/c combine0=/a/b/./c/../d//e/
+  conv=d/e fromroot=/a/b/./c/../d//e/
+[./../x]
+  url=false rooted=false abs=false enc=0 root=0 rel=true extrel=true dyn=false trail=false
+  dir=./.. base=x ext= hasext=false
+  extci= extcs= longest=
+  norm=../x slashes=./../x nonmod=./../x lower=./../x
+  comps=|.|..|x
+  ncomps=/|cur|x
+  nabs=/cur/x nabs0=../x
+  resolve=/x resolve2=../x rnotrail=/x/x
+  combine=a/b/./../x/c combine0=./../x
+  conv=./../x fromroot=./../x
+[/../x]
+  url=false rooted=true abs=true enc=1 root=1 rel=false extrel=true dyn=false trail=false
+  dir=/.. base=x ext= hasext=false
+  extci= extcs= longest=
+  norm=/x slashes=/../x nonmod=/../x lower=/../x
+  comps=/|..|x
+  ncomps=/|x
+  nabs=/x nabs0=/x
+  resolve=/x resolve2=/x rnotrail=/x/x
+  combine=/../x/c combine0=/../x
+  conv=../../x fromroot=/../x
+[...]
+  url=false rooted=false abs=false enc=0 root=0 rel=false extrel=false dyn=false trail=false
+  dir= base=... ext=. hasext=true
+  extci= extcs= longest=
+  norm=... slashes=... nonmod=./... lower=...
+  comps=|...
+  ncomps=/|cur|dir|...
+  nabs=/cur/dir/... nabs0=...
+  resolve=/base/... resolve2=... rnotrail=/base/.../x
+  combine=a/b/.../c combine0=...
+  conv=... fromroot=...
+[a/...]
+  url=false rooted=false abs=false enc=0 root=0 rel=false extrel=false dyn=false trail=false
+  dir=a base=... ext=. hasext=true
+  extci= extcs= longest=
+  norm=a/... slashes=a/... nonmod=./a/... lower=a/...
+  comps=|a|...
+  ncomps=/|cur|dir|a|...
+  nabs=/cur/dir/a/... nabs0=a/...
+  resolve=/base/a/... resolve2=a/... rnotrail=/base/a/.../x
+  combine=a/b/a/.../c combine0=a/...
+  conv=a/... fromroot=a/...
+[/İstanbul/ẞig/ΣA]
+  url=false rooted=true abs=true enc=1 root=1 rel=false extrel=true dyn=false trail=false
+  dir=/İstanbul/ẞig base=ΣA ext= hasext=false
+  extci= extcs= longest=
+  norm=/İstanbul/ẞig/ΣA slashes=/İstanbul/ẞig/ΣA nonmod=/İstanbul/ẞig/ΣA lower=/İstanbul/ßig/σa
+  comps=/|İstanbul|ẞig|ΣA
+  ncomps=/|İstanbul|ẞig|ΣA
+  nabs=/İstanbul/ẞig/ΣA nabs0=/İstanbul/ẞig/ΣA
+  resolve=/İstanbul/ẞig/ΣA resolve2=/İstanbul/ẞig/ΣA rnotrail=/İstanbul/ẞig/ΣA/x
+  combine=/İstanbul/ẞig/ΣA/c combine0=/İstanbul/ẞig/ΣA
+  conv=../../İstanbul/ẞig/ΣA fromroot=/İstanbul/ẞig/ΣA
+[/Ab�C]
+  url=false rooted=true abs=true enc=1 root=1 rel=false extrel=true dyn=false trail=false
+  dir=/ base=Ab�C ext= hasext=false
+  extci= extcs= longest=
+  norm=/Ab�C slashes=/Ab�C nonmod=/Ab�C lower=/ab�c
+  comps=/|Ab�C
+  ncomps=/|Ab�C
+  nabs=/Ab�C nabs0=/Ab�C
+  resolve=/Ab�C resolve2=/Ab�C rnotrail=/Ab�C/x
+  combine=/Ab�C/c combine0=/Ab�C
+  conv=../../Ab�C fromroot=/Ab�C
+[/foo/KK]
+  url=false rooted=true abs=true enc=1 root=1 rel=false extrel=true dyn=false trail=false
+  dir=/foo base=KK ext= hasext=false
+  extci= extcs= longest=
+  norm=/foo/KK slashes=/foo/KK nonmod=/foo/KK lower=/foo/kk
+  comps=/|foo|KK
+  ncomps=/|foo|KK
+  nabs=/foo/KK nabs0=/foo/KK
+  resolve=/foo/KK resolve2=/foo/KK rnotrail=/foo/KK/x
+  combine=/foo/KK/c combine0=/foo/KK
+  conv=../../foo/KK fromroot=/foo/KK
+[/a/b] [/a/b/c]
+  cmpci=-1 cmpcs=-1 cmprel=-1 contci=true contcs=true sw=true swcs=true seps=-1
+  relci=c relcs=c relfile=./b/c
+  resrel=c
+  url=c nourl=c resurl=c
+  trimci=true,/c trimcs=true,/c
+[/A/B] [/a/b/c]
+  cmpci=-1 cmpcs=-1 cmprel=-1 contci=true contcs=false sw=true swcs=false seps=-1
+  relci=c relcs=../../a/b/c relfile=./b/c
+  resrel=../../a/b/c
+  url=c nourl=../../a/b/c resurl=c
+  trimci=true,/c trimcs=false,/a/b/c
+[/a/b/c] [/a/b]
+  cmpci=1 cmpcs=1 cmprel=1 contci=false contcs=false sw=false swcs=false seps=1
+  relci=.. relcs=.. relfile=./
+  resrel=..
+  url=.. nourl=.. resurl=..
+  trimci=false,/a/b trimcs=false,/a/b
+[/a/b] [/a/x/y]
+  cmpci=-1 cmpcs=-1 cmprel=-1 contci=false contcs=false sw=false swcs=false seps=-1
+  relci=../x/y relcs=../x/y relfile=./x/y
+  resrel=../x/y
+  url=../x/y nourl=../x/y resurl=../x/y
+  trimci=false,/a/x/y trimcs=false,/a/x/y
+[/a/b] [/a/b]
+  cmpci=0 cmpcs=0 cmprel=0 contci=true contcs=true sw=false swcs=false seps=0
+  relci= relcs= relfile=./b
+  resrel=
+  url= nourl= resurl=
+  trimci=true, trimcs=true,
+[/a/b/] [/a/b]
+  cmpci=1 cmpcs=1 cmprel=1 contci=true contcs=true sw=false swcs=false seps=1
+  relci= relcs= relfile=./b
+  resrel=
+  url= nourl= resurl=
+  trimci=false,/a/b trimcs=false,/a/b
+[/a/./b/../c] [/a/c/d]
+  cmpci=-1 cmpcs=-1 cmprel=-1 contci=true contcs=true sw=false swcs=false seps=1
+  relci=d relcs=d relfile=./c/d
+  resrel=d
+  url=d nourl=d resurl=d
+  trimci=false,/a/c/d trimcs=false,/a/c/d
+[c:/a] [C:/a/b]
+  cmpci=-1 cmpcs=-1 cmprel=-1 contci=true contcs=true sw=true swcs=false seps=-1
+  relci=b relcs=b relfile=./a/b
+  resrel=b
+  url=b nourl=b resurl=b
+  trimci=true,/b trimcs=false,C:/a/b
+[c:/a] [d:/a]
+  cmpci=-1 cmpcs=-1 cmprel=-1 contci=false contcs=false sw=false swcs=false seps=0
+  relci=d:/a relcs=d:/a relfile=d:/a
+  resrel=d:/a
+  url=file:///d:/a nourl=d:/a resurl=file:///d:/a
+  trimci=false,d:/a trimcs=false,d:/a
+[a/b] [a/c]
+  cmpci=-1 cmpcs=-1 cmprel=-1 contci=false contcs=false sw=false swcs=false seps=0
+  relci=../c relcs=../c relfile=./c
+  resrel=../c
+  url=../c nourl=../c resurl=../c
+  trimci=false,a/c trimcs=false,a/c
+[a] [b]
+  cmpci=-1 cmpcs=-1 cmprel=-1 contci=false contcs=false sw=false swcs=false seps=0
+  relci=../b relcs=../b relfile=./b
+  resrel=../b
+  url=../b nourl=../b resurl=../b
+  trimci=false,b trimcs=false,b
+[/] [/x]
+  cmpci=-1 cmpcs=-1 cmprel=-1 contci=true contcs=true sw=true swcs=true seps=0
+  relci=x relcs=x relfile=./x
+  resrel=x
+  url=x nourl=x resurl=x
+  trimci=true,x trimcs=true,x
+[] [/x]
+  cmpci=-1 cmpcs=-1 cmprel=-1 contci=false contcs=false sw=false swcs=false seps=-1
+  url=file:///x nourl=/x resurl=../x
+  trimci=true,/x trimcs=true,/x
+[/x] []
+  cmpci=1 cmpcs=1 cmprel=1 contci=false contcs=false sw=false swcs=false seps=1
+  url= nourl= resurl=../cur
+  trimci=false, trimcs=false,
+[/a/b] [a/b]
+  cmpci=1 cmpcs=1 cmprel=-1 contci=false contcs=false sw=false swcs=false seps=1
+  url=a/b nourl=a/b resurl=../../cur/a/b
+  trimci=false,a/b trimcs=false,a/b
+[/İ/x] [/i̇/x/y]
+  cmpci=-1 cmpcs=1 cmprel=1 contci=false contcs=false sw=false swcs=false seps=-1
+  relci=../../i̇/x/y relcs=../../i̇/x/y relfile=../i̇/x/y
+  resrel=../../i̇/x/y
+  url=../../i̇/x/y nourl=../../i̇/x/y resurl=../../i̇/x/y
+  trimci=false,/i̇/x/y trimcs=false,/i̇/x/y
+[/ß] [/ẞ/z]
+  cmpci=-1 cmpcs=-1 cmprel=-1 contci=true contcs=false sw=true swcs=false seps=-1
+  relci=z relcs=../ẞ/z relfile=./ẞ/z
+  resrel=../ẞ/z
+  url=z nourl=../ẞ/z resurl=z
+  trimci=true,/z trimcs=false,/ẞ/z
+[file:///c:/a] [file:///c:/a/b]
+  cmpci=-1 cmpcs=-1 cmprel=-1 contci=true contcs=true sw=true swcs=true seps=-1
+  relci=b relcs=b relfile=./a/b
+  resrel=b
+  url=b nourl=b resurl=b
+  trimci=true,/b trimcs=true,/b
+[/a\b] [/a/b/c]
+  cmpci=-1 cmpcs=-1 cmprel=-1 contci=true contcs=true sw=false swcs=false seps=-1
+  relci=c relcs=c relfile=./b/c
+  resrel=c
+  url=c nourl=c resurl=c
+  trimci=false,/a/b/c trimcs=false,/a/b/c
+[/a/..] [/b]
+  cmpci=-1 cmpcs=-1 cmprel=-1 contci=true contcs=true sw=false swcs=false seps=1
+  relci=b relcs=b relfile=../b
+  resrel=b
+  url=b nourl=b resurl=b
+  trimci=false,/b trimcs=false,/b
+[/a/b/c] [/A/B/C/D]
+  cmpci=-1 cmpcs=1 cmprel=1 contci=true contcs=false sw=true swcs=false seps=-1
+  relci=D relcs=../../../A/B/C/D relfile=./C/D
+  resrel=../../../A/B/C/D
+  url=D nourl=../../../A/B/C/D resurl=D
+  trimci=true,/D trimcs=false,/A/B/C/D
+[/dir] [/dir2/x]
+  cmpci=-1 cmpcs=-1 cmprel=-1 contci=false contcs=false sw=false swcs=false seps=-1
+  relci=../dir2/x relcs=../dir2/x relfile=./dir2/x
+  resrel=../dir2/x
+  url=../dir2/x nourl=../dir2/x resurl=../dir2/x
+  trimci=true,2/x trimcs=true,2/x
+[/k] [/K/x]
+  cmpci=-1 cmpcs=-1 cmprel=-1 contci=true contcs=false sw=true swcs=false seps=-1
+  relci=x relcs=../K/x relfile=./K/x
+  resrel=../K/x
+  url=x nourl=../K/x resurl=x
+  trimci=true,/x trimcs=false,/K/x

@@ -1,0 +1,43 @@
+// Port of tsc/internal/core/tristate.go (MarshalJSON and UnmarshalJSON come
+// with tsconfig parsing).
+
+// Tristate
+const Tristate = distinct u8 {
+    fn is_true(self: Tristate) bool {
+        return self == TS_TRUE
+    }
+
+    fn is_true_or_unknown(self: Tristate) bool {
+        return self == TS_TRUE or self == TS_UNKNOWN
+    }
+
+    fn is_false(self: Tristate) bool {
+        return self == TS_FALSE
+    }
+
+    fn is_false_or_unknown(self: Tristate) bool {
+        return self == TS_FALSE or self == TS_UNKNOWN
+    }
+
+    fn is_unknown(self: Tristate) bool {
+        return self == TS_UNKNOWN
+    }
+
+    fn default_if_unknown(self: Tristate, value: Tristate) Tristate {
+        if (self == TS_UNKNOWN) {
+            return value
+        }
+        return self
+    }
+}
+
+const TS_UNKNOWN: Tristate = 0
+const TS_FALSE: Tristate = 1
+const TS_TRUE: Tristate = 2
+
+fn bool_to_tristate(b: bool) Tristate {
+    if (b) {
+        return TS_TRUE
+    }
+    return TS_FALSE
+}

@@ -1,0 +1,30 @@
+// Go's package-level `var xs = []string{...}` and `[][]string{...}`: Egg's
+// top-level constants hold no arrays, so they are made at compile time,
+// `const XS = comptime statics.strs(@comptimeAllocator(), [_]str{ ... }[0..])`,
+// and passed on as `XS[0..]`.
+uses alloc
+
+// A []string.
+fn strs(a: Allocator, xs: []str) Buf(str) {
+    var b: Buf(str) = .empty
+    for (xs) |x| {
+        a.push(&b, x)
+    }
+    return b
+}
+
+// A [][]string, written as one list with "|" between the groups.
+fn groups(a: Allocator, xs: []str) Buf(Buf(str)) {
+    var b: Buf(Buf(str)) = .empty
+    var group: Buf(str) = .empty
+    for (xs) |x| {
+        if (x == "|") {
+            a.push(&b, group)
+            group = .empty
+        } else {
+            a.push(&group, x)
+        }
+    }
+    a.push(&b, group)
+    return b
+}

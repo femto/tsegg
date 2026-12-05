@@ -1,0 +1,73 @@
+// tspath/extension.go, RootedFilePath.AnyExtension, the script kinds of
+// core.go and the Tristate methods:
+// test/tspath_extension.expected is what the Go code prints
+// (tools/goref.sh tspath_extension).
+uses io, alloc
+
+const ext = @import("tsegg/tspath/extension")
+const path = @import("tsegg/tspath/path")
+const rooted_path = @import("tsegg/tspath/rooted_path")
+const core = @import("tsegg/core/core")
+const tristate = @import("tsegg/core/tristate")
+
+fn join(a: Allocator, sink parts: Buf(Buf(u8))) Buf(u8) {
+    var out: Buf(u8) = .empty
+    var i: i64 = 0
+    while (i < @len(parts)) {
+        if (i > 0) {
+            a.push(&out, '|')
+        }
+        a.append_str(&out, parts[i])
+        i = i + 1
+    }
+    a.free(parts)
+    return out
+}
+
+fn show(io: Io, a: Allocator, p: str) void {
+    io.print("[", p, "]")
+    io.print("  isTs=", ext.extension_is_ts(p), " rm=", ext.remove_file_extension(p), " rmAny=", ext.remove_any_file_extension(a, p), " try=", ext.try_get_extension_from_path(p), " ts=", ext.try_extract_ts_extension(p), " hasTs=", ext.has_ts_file_extension(p), " hasImpl=", ext.has_implementation_ts_file_extension(a, p), " hasJs=", ext.has_js_file_extension(p), " hasJson=", ext.has_json_file_extension(p), " decl=", ext.is_declaration_file_name(a, p))
+    const decl = ext.get_declaration_file_extension(a, p)
+    defer a.free(decl)
+    const emit = ext.get_declaration_emit_extension_for_path(a, p)
+    defer a.free(emit)
+    io.print("  declExt=", decl, " emit=", emit, " oneOf=", ext.file_extension_is_one_of(p, ext.SUPPORTED_JS_EXTENSIONS_FLAT[0..]), " isOneOf=", ext.extension_is_one_of(p, ext.SUPPORTED_TS_EXTENSIONS_FLAT[0..]))
+    const chg = ext.change_extension(a, p, ".js")
+    defer a.free(chg)
+    const chg_none = ext.change_extension(a, p, "")
+    defer a.free(chg_none)
+    const chg_no_dot = ext.change_extension(a, p, "map")
+    defer a.free(chg_no_dot)
+    const chg_any = ext.change_any_extension(a, p, ".x", [_]str{ ".ext", "TS" }[0..], path.CASE_INSENSITIVE)
+    defer a.free(chg_any)
+    const full = ext.change_full_extension(a, p, ".js")
+    defer a.free(full)
+    const full_none = ext.change_full_extension(a, p, "")
+    defer a.free(full_none)
+    const full_no_dot = ext.change_full_extension(a, p, "js")
+    defer a.free(full_no_dot)
+    io.print("  chg=", chg, " chgNone=", chg_none, " chgNoDot=", chg_no_dot, " chgAny=", chg_any, " full=", full, " fullNone=", full_none, " fullNoDot=", full_no_dot)
+    const orig = join(a, ext.get_possible_original_input_extension_for_extension(a, p))
+    defer a.free(orig)
+    io.print("  orig=", orig)
+    const f = @as(rooted_path.RootedFilePath, p)
+    const k = core.get_script_kind_from_file_name(a, f)
+    const any = f.any_extension(a, [_]str{ "" }[0..0], path.CASE_SENSITIVE)
+    defer a.free(any)
+    io.print("  kind=", k, " ensure=", core.ensure_script_kind_from_file_name(a, f), " default=", core.get_default_extension_for_script_kind(k), " anyExt=", any)
+}
+
+fn main(io: Io, a: Allocator) void {
+    const paths = [_]str{
+        "", "a", "a.ts", "a.TS", "a.tsx", "a.d.ts", "a.d.mts", "a.d.cts", "a.mts", "a.cts", "a.js", "a.JSX", "a.mjs",
+        "a.cjs", "a.json", "a.d.json.ts", "a.d.css.ts", "dir/x.d.ts", "dir\\x.d.ts", "x.tsbuildinfo", "x.ext", "x.", ".ts",
+        "/p/file.d.x.ts", "/p.d.ts/file", "/p/file.D.TS", "a.d.ts.map", "/p/a.min.js", "c:/x/y.Mjs"
+    }
+    for (paths) |p| {
+        show(io, a, p)
+    }
+    const states = [_]tristate.Tristate{ tristate.TS_UNKNOWN, tristate.TS_FALSE, tristate.TS_TRUE }
+    for (states) |t| {
+        io.print(t, " ", t.is_true(), " ", t.is_true_or_unknown(), " ", t.is_false(), " ", t.is_false_or_unknown(), " ", t.is_unknown(), " ", t.default_if_unknown(tristate.TS_TRUE), " ", tristate.bool_to_tristate(t == tristate.TS_TRUE))
+    }
+}

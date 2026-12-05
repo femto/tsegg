@@ -16,6 +16,17 @@ const RepopulateDiagnosticKind = distinct i64
 const REPOPULATE_MODE_MISMATCH: RepopulateDiagnosticKind = 1
 const REPOPULATE_MODULE_NOT_FOUND: RepopulateDiagnosticKind = 2
 
+// RepopulateDiagnosticInfo stores information needed to recompute a diagnostic chain entry
+// during incremental builds when the program state may have changed.
+const RepopulateDiagnosticInfo = struct {
+    kind: RepopulateDiagnosticKind
+    module_reference: str
+    // core.ResolutionMode (a ModuleKind), a plain i32 until the compiler
+    // options are ported.
+    mode: i32
+    package_name: str
+}
+
 // Diagnostic
 const DiagnosticId = distinct u32
 
@@ -54,6 +65,8 @@ const DiagnosticData = struct {
     reports_unnecessary: bool
     reports_deprecated: bool
     skipped_on_no_emit: bool
+    // Go's *RepopulateDiagnosticInfo: nil is null.
+    repopulate_info: ?RepopulateDiagnosticInfo
 }
 
 const DiagnosticStore = struct {
@@ -138,6 +151,10 @@ const DiagnosticStore = struct {
         return self.get(d).skipped_on_no_emit
     }
 
+    fn repopulate_info(self: DiagnosticStore, d: DiagnosticId) ?RepopulateDiagnosticInfo {
+        return self.get(d).repopulate_info
+    }
+
     fn set_file(inout self: DiagnosticStore, d: DiagnosticId, file: g.NodeId) void {
         self.data[@as(i64, @as(u32, d))].file = file
     }
@@ -152,6 +169,10 @@ const DiagnosticStore = struct {
 
     fn set_skipped_on_no_emit(inout self: DiagnosticStore, d: DiagnosticId) void {
         self.data[@as(i64, @as(u32, d))].skipped_on_no_emit = true
+    }
+
+    fn set_repopulate_info(inout self: DiagnosticStore, d: DiagnosticId, info: ?RepopulateDiagnosticInfo) void {
+        self.data[@as(i64, @as(u32, d))].repopulate_info = info
     }
 
     fn set_external_data(inout self: DiagnosticStore, d: DiagnosticId, source: str, message_text: str) DiagnosticId {
@@ -271,6 +292,7 @@ fn new_diagnostic_store(a: Allocator) DiagnosticStore {
         .reports_unnecessary = false,
         .reports_deprecated = false,
         .skipped_on_no_emit = false,
+        .repopulate_info = null,
     })
     return s
 }
@@ -293,6 +315,7 @@ fn new_diagnostic(inout s: DiagnosticStore, a: Allocator, file: g.NodeId, loc: c
         .reports_unnecessary = message.reports_unnecessary(),
         .reports_deprecated = message.reports_deprecated(),
         .skipped_on_no_emit = false,
+        .repopulate_info = null,
     })
 }
 
@@ -331,5 +354,6 @@ fn new_external_diagnostic(inout s: DiagnosticStore, a: Allocator, file: g.NodeI
         .reports_unnecessary = false,
         .reports_deprecated = false,
         .skipped_on_no_emit = false,
+        .repopulate_info = null,
     })
 }

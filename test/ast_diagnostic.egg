@@ -70,6 +70,14 @@ fn main(io: Io, a: Allocator) void {
     _ = s.add_message_chain(a, m, cc)
     _ = s.add_message_chain(a, m, diag.DIAGNOSTIC_ID_NONE)
     show(io, a, s, "chains", m)
+    io.print("repopulate none ", s.repopulate_info(m) == null)
+    s.set_repopulate_info(m, diag.RepopulateDiagnosticInfo{ .kind = diag.REPOPULATE_MODULE_NOT_FOUND, .module_reference = "mod", .mode = 99, .package_name = "pkg" })
+    const mc = s.clone(a, m)
+    for ([_]diag.DiagnosticId{ m, mc }) |x| {
+        if (s.repopulate_info(x)) |info| {
+            io.print("repopulate ", info.kind, " ", info.module_reference, " ", info.mode, " ", info.package_name)
+        }
+    }
     var flags: prec.OperatorPrecedenceFlags = 0
     while (flags <= 2) {
         var b: Buf(u8) = .empty

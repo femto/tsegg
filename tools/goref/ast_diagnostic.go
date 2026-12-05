@@ -53,6 +53,13 @@ func main() {
 	m.AddMessageChain(cc)
 	m.AddMessageChain(nil)
 	show("chains", m)
+	fmt.Println("repopulate none", m.RepopulateInfo() == nil)
+	m.SetRepopulateInfo(&ast.RepopulateDiagnosticInfo{Kind: ast.RepopulateModuleNotFound, ModuleReference: "mod", Mode: core.ResolutionModeESM, PackageName: "pkg"})
+	mc := m.Clone()
+	for _, x := range []*ast.Diagnostic{m, mc} {
+		info := x.RepopulateInfo()
+		fmt.Println("repopulate", info.Kind, info.ModuleReference, int32(info.Mode), info.PackageName)
+	}
 	for flags := ast.OperatorPrecedenceFlags(0); flags <= 2; flags++ {
 		var b strings.Builder
 		for k := ast.Kind(0); k < ast.KindCount; k++ {

@@ -133,6 +133,15 @@ a change, it landed in Egg first, before the code that needs it is ported.
   result is a `Buf(Buf(u8))`, passed on borrowed as `cs[0..]`, a
   `[]Buf(u8)`.
 - **Several results.** Go's `(string, bool)` is a `?T`: null is false.
+- **Package-level lists.** Egg's top-level constants hold no arrays, so a
+  Go `var xs = []string{...}` is made at compile time:
+  `const XS = comptime statics.strs(@comptimeAllocator(), [_]str{ ... }[0..])`
+  (`src/statics.egg`; a `[][]string` is `statics.groups`, its groups
+  separated by `"|"`), passed on as `XS[0..]`.
+- **core's generic helpers** (`core.IfElse`, `Some`, `Find`, `Filter`, ...)
+  are not ported as functions: each call is written out where it is, as an
+  `if` expression or a loop, keeping Go's order of evaluation (`IfElse`
+  evaluates both values first).
 - **Diagnostic arguments** (`args ...any`, 523 calls in the checker):
   `diagnostics.StringifyArgs` turns them into `[]string` at once, so they
   are a `[]str`, written as an array literal at the call:

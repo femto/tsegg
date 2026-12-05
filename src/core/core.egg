@@ -1,0 +1,66 @@
+// Port of tsc/internal/core/core.go (so far: the script kind of a file
+// name). Its generic slice helpers (Filter, Some, Find, IfElse, ...) are
+// Egg loops and if expressions where the Go code calls them (PORTING.md).
+uses alloc
+
+const strings = @import("../go/strings.egg")
+const tspath = @import("../tspath/path.egg")
+const extension = @import("../tspath/extension.egg")
+const rooted_path = @import("../tspath/rooted_path.egg")
+const scriptkind = @import("scriptkind.egg")
+
+fn get_script_kind_from_file_name(a: Allocator, file_name: rooted_path.RootedFilePath) scriptkind.ScriptKind {
+    const ext = file_name.any_extension(a, [_]str{ "" }[0..0], tspath.CASE_SENSITIVE)
+    defer a.free(ext)
+    if (@len(ext) != 0) {
+        const lower = strings.to_lower(a, ext)
+        defer a.free(lower)
+        if (lower == extension.EXTENSION_JS or lower == extension.EXTENSION_CJS or lower == extension.EXTENSION_MJS) {
+            return scriptkind.SCRIPT_KIND_JS
+        }
+        if (lower == extension.EXTENSION_JSX) {
+            return scriptkind.SCRIPT_KIND_JSX
+        }
+        if (lower == extension.EXTENSION_TS or lower == extension.EXTENSION_CTS or lower == extension.EXTENSION_MTS) {
+            return scriptkind.SCRIPT_KIND_TS
+        }
+        if (lower == extension.EXTENSION_TSX) {
+            return scriptkind.SCRIPT_KIND_TSX
+        }
+        if (lower == extension.EXTENSION_JSON) {
+            return scriptkind.SCRIPT_KIND_JSON
+        }
+    }
+    return scriptkind.SCRIPT_KIND_UNKNOWN
+}
+
+fn get_default_extension_for_script_kind(script_kind: scriptkind.ScriptKind) str {
+    switch (script_kind) {
+        scriptkind.SCRIPT_KIND_JS => {
+            return extension.EXTENSION_JS
+        }
+        scriptkind.SCRIPT_KIND_JSX => {
+            return extension.EXTENSION_JSX
+        }
+        scriptkind.SCRIPT_KIND_TSX => {
+            return extension.EXTENSION_TSX
+        }
+        scriptkind.SCRIPT_KIND_JSON => {
+            return extension.EXTENSION_JSON
+        }
+        else => {
+            return extension.EXTENSION_TS
+        }
+    }
+}
+
+// EnsureScriptKindFromFileName is like GetScriptKindFromFileName, but defaults to
+// ScriptKindTS when the file name has no recognized extension (e.g. files included
+// with allowNonTsExtensions), so the result is always safe to hand to the parser.
+fn ensure_script_kind_from_file_name(a: Allocator, file_name: rooted_path.RootedFilePath) scriptkind.ScriptKind {
+    const kind = get_script_kind_from_file_name(a, file_name)
+    if (kind != scriptkind.SCRIPT_KIND_UNKNOWN) {
+        return kind
+    }
+    return scriptkind.SCRIPT_KIND_TS
+}

@@ -1,0 +1,177 @@
+[]
+  isTs=false rm= rmAny= try= ts= hasTs=false hasImpl=false hasJs=false hasJson=false decl=false
+  declExt= emit=.d.ts oneOf=false isOneOf=false
+  chg= chgNone= chgNoDot= chgAny= full= fullNone= fullNoDot=
+  orig=.tsx|.ts|.jsx|.js
+  kind=0 ensure=3 default=.ts anyExt=
+[a]
+  isTs=false rm=a rmAny=a try= ts= hasTs=false hasImpl=false hasJs=false hasJson=false decl=false
+  declExt= emit=.d.ts oneOf=false isOneOf=false
+  chg=a chgNone=a chgNoDot=a chgAny=a full=a fullNone=a fullNoDot=a
+  orig=.tsx|.ts|.jsx|.js
+  kind=0 ensure=3 default=.ts anyExt=
+[a.ts]
+  isTs=false rm=a rmAny=a try=.ts ts=.ts hasTs=true hasImpl=true hasJs=false hasJson=false decl=false
+  declExt= emit=.d.ts oneOf=false isOneOf=false
+  chg=a.js chgNone=a chgNoDot=a.map chgAny=a.x full=a.js fullNone=a fullNoDot=a.js
+  orig=.tsx|.ts|.jsx|.js
+  kind=3 ensure=3 default=.ts anyExt=.ts
+[a.TS]
+  isTs=false rm=a.TS rmAny=a try= ts= hasTs=false hasImpl=false hasJs=false hasJson=false decl=false
+  declExt= emit=.d.TS.ts oneOf=false isOneOf=false
+  chg=a.TS chgNone=a.TS chgNoDot=a.TS chgAny=a.x full=a.TS fullNone=a.TS fullNoDot=a.TS
+  orig=.tsx|.ts|.jsx|.js
+  kind=3 ensure=3 default=.ts anyExt=.TS
+[a.tsx]
+  isTs=false rm=a rmAny=a try=.tsx ts=.tsx hasTs=true hasImpl=true hasJs=false hasJson=false decl=false
+  declExt= emit=.d.ts oneOf=false isOneOf=false
+  chg=a.js chgNone=a chgNoDot=a.map chgAny=a.tsx full=a.js fullNone=a fullNoDot=a.js
+  orig=.tsx|.ts|.jsx|.js
+  kind=4 ensure=4 default=.tsx anyExt=.tsx
+[a.d.ts]
+  isTs=false rm=a rmAny=a try=.d.ts ts=.d.ts hasTs=true hasImpl=false hasJs=false hasJson=false decl=true
+  declExt=.d.ts emit=.d.ts oneOf=false isOneOf=false
+  chg=a.js chgNone=a chgNoDot=a.map chgAny=a.d.x full=a.js fullNone=a fullNoDot=a.js
+  orig=.tsx|.ts|.jsx|.js
+  kind=3 ensure=3 default=.ts anyExt=.ts
+[a.d.mts]
+  isTs=false rm=a rmAny=a try=.d.mts ts=.d.mts hasTs=true hasImpl=false hasJs=false hasJson=false decl=true
+  declExt=.d.mts emit=.d.mts oneOf=false isOneOf=false
+  chg=a.js chgNone=a chgNoDot=a.map chgAny=a.d.mts full=a.js fullNone=a fullNoDot=a.js
+  orig=.mts|.mjs
+  kind=3 ensure=3 default=.ts anyExt=.mts
+[a.d.cts]
+  isTs=false rm=a rmAny=a try=.d.cts ts=.d.cts hasTs=true hasImpl=false hasJs=false hasJson=false decl=true
+  declExt=.d.cts emit=.d.cts oneOf=false isOneOf=false
+  chg=a.js chgNone=a chgNoDot=a.map chgAny=a.d.cts full=a.js fullNone=a fullNoDot=a.js
+  orig=.cts|.cjs
+  kind=3 ensure=3 default=.ts anyExt=.cts
+[a.mts]
+  isTs=false rm=a rmAny=a try=.mts ts=.mts hasTs=true hasImpl=true hasJs=false hasJson=false decl=false
+  declExt= emit=.d.mts oneOf=false isOneOf=false
+  chg=a.js chgNone=a chgNoDot=a.map chgAny=a.mts full=a.js fullNone=a fullNoDot=a.js
+  orig=.mts|.mjs
+  kind=3 ensure=3 default=.ts anyExt=.mts
+[a.cts]
+  isTs=false rm=a rmAny=a try=.cts ts=.cts hasTs=true hasImpl=true hasJs=false hasJson=false decl=false
+  declExt= emit=.d.cts oneOf=false isOneOf=false
+  chg=a.js chgNone=a chgNoDot=a.map chgAny=a.cts full=a.js fullNone=a fullNoDot=a.js
+  orig=.cts|.cjs
+  kind=3 ensure=3 default=.ts anyExt=.cts
+[a.js]
+  isTs=false rm=a rmAny=a try=.js ts= hasTs=false hasImpl=false hasJs=true hasJson=false decl=false
+  declExt= emit=.d.ts oneOf=true isOneOf=false
+  chg=a.js chgNone=a chgNoDot=a.map chgAny=a.js full=a.js fullNone=a fullNoDot=a.js
+  orig=.tsx|.ts|.jsx|.js
+  kind=1 ensure=1 default=.js anyExt=.js
+[a.JSX]
+  isTs=false rm=a.JSX rmAny=a try= ts= hasTs=false hasImpl=false hasJs=false hasJson=false decl=false
+  declExt= emit=.d.JSX.ts oneOf=false isOneOf=false
+  chg=a.JSX chgNone=a.JSX chgNoDot=a.JSX chgAny=a.JSX full=a.JSX fullNone=a.JSX fullNoDot=a.JSX
+  orig=.tsx|.ts|.jsx|.js
+  kind=2 ensure=2 default=.jsx anyExt=.JSX
+[a.mjs]
+  isTs=false rm=a rmAny=a try=.mjs ts= hasTs=false hasImpl=false hasJs=true hasJson=false decl=false
+  declExt= emit=.d.mts oneOf=true isOneOf=false
+  chg=a.js chgNone=a chgNoDot=a.map chgAny=a.mjs full=a.js fullNone=a fullNoDot=a.js
+  orig=.mts|.mjs
+  kind=1 ensure=1 default=.js anyExt=.mjs
+[a.cjs]
+  isTs=false rm=a rmAny=a try=.cjs ts= hasTs=false hasImpl=false hasJs=true hasJson=false decl=false
+  declExt= emit=.d.cts oneOf=true isOneOf=false
+  chg=a.js chgNone=a chgNoDot=a.map chgAny=a.cjs full=a.js fullNone=a fullNoDot=a.js
+  orig=.cts|.cjs
+  kind=1 ensure=1 default=.js anyExt=.cjs
+[a.json]
+  isTs=false rm=a rmAny=a try=.json ts= hasTs=false hasImpl=false hasJs=false hasJson=true decl=false
+  declExt= emit=.d.json.ts oneOf=false isOneOf=false
+  chg=a.js chgNone=a chgNoDot=a.map chgAny=a.json full=a.js fullNone=a fullNoDot=a.js
+  orig=.tsx|.ts|.jsx|.js
+  kind=6 ensure=6 default=.json anyExt=.json
+[a.d.json.ts]
+  isTs=false rm=a.d.json rmAny=a.d.json try=.ts ts=.ts hasTs=true hasImpl=false hasJs=false hasJson=false decl=true
+  declExt=.d.json.ts emit=.d.ts oneOf=false isOneOf=false
+  chg=a.d.json.js chgNone=a.d.json chgNoDot=a.d.json.map chgAny=a.d.json.x full=a.js fullNone=a fullNoDot=a.js
+  orig=.json
+  kind=3 ensure=3 default=.ts anyExt=.ts
+[a.d.css.ts]
+  isTs=false rm=a.d.css rmAny=a.d.css try=.ts ts=.ts hasTs=true hasImpl=false hasJs=false hasJson=false decl=true
+  declExt=.d.css.ts emit=.d.ts oneOf=false isOneOf=false
+  chg=a.d.css.js chgNone=a.d.css chgNoDot=a.d.css.map chgAny=a.d.css.x full=a.js fullNone=a fullNoDot=a.js
+  orig=.css
+  kind=3 ensure=3 default=.ts anyExt=.ts
+[dir/x.d.ts]
+  isTs=false rm=dir/x rmAny=dir/x try=.d.ts ts=.d.ts hasTs=true hasImpl=false hasJs=false hasJson=false decl=true
+  declExt=.d.ts emit=.d.ts oneOf=false isOneOf=false
+  chg=dir/x.js chgNone=dir/x chgNoDot=dir/x.map chgAny=dir/x.d.x full=dir/x.js fullNone=dir/x fullNoDot=dir/x.js
+  orig=.tsx|.ts|.jsx|.js
+  kind=3 ensure=3 default=.ts anyExt=.ts
+[dir\x.d.ts]
+  isTs=false rm=dir\x rmAny=dir\x try=.d.ts ts=.d.ts hasTs=true hasImpl=false hasJs=false hasJson=false decl=true
+  declExt=.d.ts emit=.d.ts oneOf=false isOneOf=false
+  chg=dir\x.js chgNone=dir\x chgNoDot=dir\x.map chgAny=dir\x.d.x full=dir\x.js fullNone=dir\x fullNoDot=dir\x.js
+  orig=.tsx|.ts|.jsx|.js
+  kind=3 ensure=3 default=.ts anyExt=.ts
+[x.tsbuildinfo]
+  isTs=false rm=x.tsbuildinfo rmAny=x try= ts= hasTs=false hasImpl=false hasJs=false hasJson=false decl=false
+  declExt= emit=.d.tsbuildinfo.ts oneOf=false isOneOf=false
+  chg=x.tsbuildinfo chgNone=x.tsbuildinfo chgNoDot=x.tsbuildinfo chgAny=x.tsbuildinfo full=x.tsbuildinfo fullNone=x.tsbuildinfo fullNoDot=x.tsbuildinfo
+  orig=.tsx|.ts|.jsx|.js
+  kind=0 ensure=3 default=.ts anyExt=.tsbuildinfo
+[x.ext]
+  isTs=false rm=x.ext rmAny=x try= ts= hasTs=false hasImpl=false hasJs=false hasJson=false decl=false
+  declExt= emit=.d.ext.ts oneOf=false isOneOf=false
+  chg=x.ext chgNone=x.ext chgNoDot=x.ext chgAny=x.x full=x.ext fullNone=x.ext fullNoDot=x.ext
+  orig=.tsx|.ts|.jsx|.js
+  kind=0 ensure=3 default=.ts anyExt=.ext
+[x.]
+  isTs=false rm=x. rmAny=x try= ts= hasTs=false hasImpl=false hasJs=false hasJson=false decl=false
+  declExt= emit=.d..ts oneOf=false isOneOf=false
+  chg=x. chgNone=x. chgNoDot=x. chgAny=x. full=x. fullNone=x. fullNoDot=x.
+  orig=.tsx|.ts|.jsx|.js
+  kind=0 ensure=3 default=.ts anyExt=.
+[.ts]
+  isTs=true rm= rmAny= try= ts= hasTs=false hasImpl=false hasJs=false hasJson=false decl=false
+  declExt= emit=.d.ts.ts oneOf=false isOneOf=true
+  chg=.js chgNone= chgNoDot=.map chgAny=.x full=.js fullNone= fullNoDot=.js
+  orig=.tsx|.ts|.jsx|.js
+  kind=3 ensure=3 default=.ts anyExt=.ts
+[/p/file.d.x.ts]
+  isTs=false rm=/p/file.d.x rmAny=/p/file.d.x try=.ts ts=.ts hasTs=true hasImpl=false hasJs=false hasJson=false decl=true
+  declExt=.d.x.ts emit=.d.ts oneOf=false isOneOf=false
+  chg=/p/file.d.x.js chgNone=/p/file.d.x chgNoDot=/p/file.d.x.map chgAny=/p/file.d.x.x full=/p/file.js fullNone=/p/file fullNoDot=/p/file.js
+  orig=.x
+  kind=3 ensure=3 default=.ts anyExt=.ts
+[/p.d.ts/file]
+  isTs=false rm=/p.d.ts/file rmAny=/p.d.ts/file try= ts= hasTs=false hasImpl=false hasJs=false hasJson=false decl=false
+  declExt= emit=.d.ts oneOf=false isOneOf=false
+  chg=/p.d.ts/file chgNone=/p.d.ts/file chgNoDot=/p.d.ts/file chgAny=/p.d.ts/file full=/p.d.ts/file fullNone=/p.d.ts/file fullNoDot=/p.d.ts/file
+  orig=.tsx|.ts|.jsx|.js
+  kind=0 ensure=3 default=.ts anyExt=
+[/p/file.D.TS]
+  isTs=false rm=/p/file.D.TS rmAny=/p/file.D try= ts= hasTs=false hasImpl=false hasJs=false hasJson=false decl=false
+  declExt= emit=.d.TS.ts oneOf=false isOneOf=false
+  chg=/p/file.D.TS chgNone=/p/file.D.TS chgNoDot=/p/file.D.TS chgAny=/p/file.D.x full=/p/file.D.TS fullNone=/p/file.D.TS fullNoDot=/p/file.D.TS
+  orig=.tsx|.ts|.jsx|.js
+  kind=3 ensure=3 default=.ts anyExt=.TS
+[a.d.ts.map]
+  isTs=false rm=a.d.ts.map rmAny=a.d.ts try= ts= hasTs=false hasImpl=false hasJs=false hasJson=false decl=false
+  declExt= emit=.d.map.ts oneOf=false isOneOf=false
+  chg=a.d.ts.map chgNone=a.d.ts.map chgNoDot=a.d.ts.map chgAny=a.d.ts.map full=a.d.ts.map fullNone=a.d.ts.map fullNoDot=a.d.ts.map
+  orig=.tsx|.ts|.jsx|.js
+  kind=0 ensure=3 default=.ts anyExt=.map
+[/p/a.min.js]
+  isTs=false rm=/p/a.min rmAny=/p/a.min try=.js ts= hasTs=false hasImpl=false hasJs=true hasJson=false decl=false
+  declExt= emit=.d.ts oneOf=true isOneOf=false
+  chg=/p/a.min.js chgNone=/p/a.min chgNoDot=/p/a.min.map chgAny=/p/a.min.js full=/p/a.min.js fullNone=/p/a.min fullNoDot=/p/a.min.js
+  orig=.tsx|.ts|.jsx|.js
+  kind=1 ensure=1 default=.js anyExt=.js
+[c:/x/y.Mjs]
+  isTs=false rm=c:/x/y.Mjs rmAny=c:/x/y try= ts= hasTs=false hasImpl=false hasJs=false hasJson=false decl=false
+  declExt= emit=.d.Mjs.ts oneOf=false isOneOf=false
+  chg=c:/x/y.Mjs chgNone=c:/x/y.Mjs chgNoDot=c:/x/y.Mjs chgAny=c:/x/y.Mjs full=c:/x/y.Mjs fullNone=c:/x/y.Mjs fullNoDot=c:/x/y.Mjs
+  orig=.tsx|.ts|.jsx|.js
+  kind=1 ensure=1 default=.js anyExt=.Mjs
+0 false true false true true 2 1
+1 false false true true false 1 1
+2 true true false false false 2 2

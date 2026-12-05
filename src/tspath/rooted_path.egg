@@ -3,6 +3,21 @@ uses alloc
 
 const path = @import("path.egg")
 
+// RootedFilePath is a RootedPath intended to be used as a file path. It does
+// not assert that the path exists or is a file on a filesystem.
+const RootedFilePath = distinct str {
+    fn as_string(self: RootedFilePath) str {
+        return @as(str, self)
+    }
+
+    fn any_extension(self: RootedFilePath, a: Allocator, extensions: []str, case_sensitivity: path.CaseSensitivity) Buf(u8) {
+        if (@len(extensions) == 0) {
+            return a.concat(path.get_any_extension_from_normalized_path(self.as_string()), "")
+        }
+        return path.get_any_extension_from_path(a, self.as_string(), extensions, case_sensitivity)
+    }
+}
+
 // RootedDirectoryPath is a RootedPath intended to be used as a directory path.
 // It does not assert that the path exists or is a directory on a filesystem,
 // and does not guarantee a trailing directory separator.

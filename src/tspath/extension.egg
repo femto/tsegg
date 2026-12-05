@@ -1,0 +1,240 @@
+// Port of tsc/internal/tspath/extension.go.
+uses alloc
+
+const statics = @import("../statics.egg")
+const strings = @import("../go/strings.egg")
+const path = @import("path.egg")
+
+const EXTENSION_TS = ".ts"
+const EXTENSION_TSX = ".tsx"
+const EXTENSION_DTS = ".d.ts"
+const EXTENSION_JS = ".js"
+const EXTENSION_JSX = ".jsx"
+const EXTENSION_JSON = ".json"
+const EXTENSION_TS_BUILD_INFO = ".tsbuildinfo"
+const EXTENSION_MJS = ".mjs"
+const EXTENSION_MTS = ".mts"
+const EXTENSION_DMTS = ".d.mts"
+const EXTENSION_CJS = ".cjs"
+const EXTENSION_CTS = ".cts"
+const EXTENSION_DCTS = ".d.cts"
+
+// A [][]string is a list of groups, each ended by "|" (statics.groups).
+const SUPPORTED_DECLARATION_EXTENSIONS = comptime statics.strs(@comptimeAllocator(), [_]str{ EXTENSION_DTS, EXTENSION_DCTS, EXTENSION_DMTS }[0..])
+const SUPPORTED_TS_IMPLEMENTATION_EXTENSIONS = comptime statics.strs(@comptimeAllocator(), [_]str{ EXTENSION_TS, EXTENSION_TSX, EXTENSION_MTS, EXTENSION_CTS }[0..])
+const SUPPORTED_TS_EXTENSIONS_FOR_EXTRACT_EXTENSION = comptime statics.strs(@comptimeAllocator(), [_]str{ EXTENSION_DTS, EXTENSION_DCTS, EXTENSION_DMTS, EXTENSION_TS, EXTENSION_TSX, EXTENSION_MTS, EXTENSION_CTS }[0..])
+const ALL_SUPPORTED_EXTENSIONS = comptime statics.groups(@comptimeAllocator(), [_]str{ EXTENSION_TS, EXTENSION_TSX, EXTENSION_DTS, EXTENSION_JS, EXTENSION_JSX, "|", EXTENSION_CTS, EXTENSION_DCTS, EXTENSION_CJS, "|", EXTENSION_MTS, EXTENSION_DMTS, EXTENSION_MJS }[0..])
+const SUPPORTED_TS_EXTENSIONS = comptime statics.groups(@comptimeAllocator(), [_]str{ EXTENSION_TS, EXTENSION_TSX, EXTENSION_DTS, "|", EXTENSION_CTS, EXTENSION_DCTS, "|", EXTENSION_MTS, EXTENSION_DMTS }[0..])
+const SUPPORTED_TS_EXTENSIONS_FLAT = comptime statics.strs(@comptimeAllocator(), [_]str{ EXTENSION_TS, EXTENSION_TSX, EXTENSION_DTS, EXTENSION_CTS, EXTENSION_DCTS, EXTENSION_MTS, EXTENSION_DMTS }[0..])
+const SUPPORTED_JS_EXTENSIONS = comptime statics.groups(@comptimeAllocator(), [_]str{ EXTENSION_JS, EXTENSION_JSX, "|", EXTENSION_MJS, "|", EXTENSION_CJS }[0..])
+const SUPPORTED_JS_EXTENSIONS_FLAT = comptime statics.strs(@comptimeAllocator(), [_]str{ EXTENSION_JS, EXTENSION_JSX, EXTENSION_MJS, EXTENSION_CJS }[0..])
+const ALL_SUPPORTED_EXTENSIONS_WITH_JSON = comptime statics.groups(@comptimeAllocator(), [_]str{ EXTENSION_TS, EXTENSION_TSX, EXTENSION_DTS, EXTENSION_JS, EXTENSION_JSX, "|", EXTENSION_CTS, EXTENSION_DCTS, EXTENSION_CJS, "|", EXTENSION_MTS, EXTENSION_DMTS, EXTENSION_MJS, "|", EXTENSION_JSON }[0..])
+const SUPPORTED_TS_EXTENSIONS_WITH_JSON = comptime statics.groups(@comptimeAllocator(), [_]str{ EXTENSION_TS, EXTENSION_TSX, EXTENSION_DTS, "|", EXTENSION_CTS, EXTENSION_DCTS, "|", EXTENSION_MTS, EXTENSION_DMTS, "|", EXTENSION_JSON }[0..])
+const SUPPORTED_TS_EXTENSIONS_WITH_JSON_FLAT = comptime statics.strs(@comptimeAllocator(), [_]str{ EXTENSION_TS, EXTENSION_TSX, EXTENSION_DTS, EXTENSION_CTS, EXTENSION_DCTS, EXTENSION_MTS, EXTENSION_DMTS, EXTENSION_JSON }[0..])
+const EXTENSIONS_NOT_SUPPORTING_EXTENSIONLESS_RESOLUTION = comptime statics.strs(@comptimeAllocator(), [_]str{ EXTENSION_MTS, EXTENSION_DMTS, EXTENSION_MJS, EXTENSION_CTS, EXTENSION_DCTS, EXTENSION_CJS }[0..])
+
+fn extension_is_ts(ext: []u8) bool {
+    return ext == EXTENSION_TS or ext == EXTENSION_TSX or ext == EXTENSION_DTS or ext == EXTENSION_MTS or ext == EXTENSION_DMTS or ext == EXTENSION_CTS or ext == EXTENSION_DCTS or @len(ext) >= 7 and ext[0..3] == ".d." and ext[@len(ext) - 3..] == ".ts"
+}
+
+const EXTENSIONS_TO_REMOVE = comptime statics.strs(@comptimeAllocator(), [_]str{ EXTENSION_DTS, EXTENSION_DMTS, EXTENSION_DCTS, EXTENSION_MJS, EXTENSION_MTS, EXTENSION_CJS, EXTENSION_CTS, EXTENSION_TS, EXTENSION_JS, EXTENSION_TSX, EXTENSION_JSX, EXTENSION_JSON }[0..])
+
+fn remove_file_extension(p: []u8) []u8 from p {
+    // Remove any known extension even if it has more than one dot
+    for (EXTENSIONS_TO_REMOVE) |ext| {
+        if (strings.has_suffix(p, ext)) {
+            return p[0..@len(p) - @len(ext)]
+        }
+    }
+
+    return p
+}
+
+fn remove_any_file_extension(a: Allocator, p: []u8) []u8 from p {
+    const without_extension = remove_file_extension(p)
+    if (without_extension != p) {
+        return without_extension
+    }
+    const extension = path.get_any_extension_from_path(a, p, EXTENSIONS_TO_REMOVE[0..0], path.CASE_SENSITIVE)
+    defer a.free(extension)
+    if (@len(extension) != 0) {
+        return remove_extension(p, extension)
+    }
+    return p
+}
+
+fn try_get_extension_from_path(p: []u8) str {
+    for (EXTENSIONS_TO_REMOVE) |ext| {
+        if (path.file_extension_is(p, ext)) {
+            return ext
+        }
+    }
+    return ""
+}
+
+fn remove_extension(p: []u8, extension: []u8) []u8 from p {
+    return p[0..@len(p) - @len(extension)]
+}
+
+fn file_extension_is_one_of(p: []u8, extensions: []str) bool {
+    for (extensions) |ext| {
+        if (path.file_extension_is(p, ext)) {
+            return true
+        }
+    }
+    return false
+}
+
+fn try_extract_ts_extension(file_name: []u8) str {
+    for (SUPPORTED_TS_EXTENSIONS_FOR_EXTRACT_EXTENSION) |ext| {
+        if (path.file_extension_is(file_name, ext)) {
+            return ext
+        }
+    }
+    return ""
+}
+
+fn has_ts_file_extension(p: []u8) bool {
+    return file_extension_is_one_of(p, SUPPORTED_TS_EXTENSIONS_FLAT[0..])
+}
+
+fn has_implementation_ts_file_extension(a: Allocator, p: []u8) bool {
+    return file_extension_is_one_of(p, SUPPORTED_TS_IMPLEMENTATION_EXTENSIONS[0..]) and !is_declaration_file_name(a, p)
+}
+
+fn has_js_file_extension(p: []u8) bool {
+    return file_extension_is_one_of(p, SUPPORTED_JS_EXTENSIONS_FLAT[0..])
+}
+
+fn has_json_file_extension(p: []u8) bool {
+    return path.file_extension_is(p, EXTENSION_JSON)
+}
+
+fn is_declaration_file_name(a: Allocator, file_name: []u8) bool {
+    const ext = get_declaration_file_extension(a, file_name)
+    defer a.free(ext)
+    return @len(ext) != 0
+}
+
+fn extension_is_one_of(ext: []u8, extensions: []str) bool {
+    for (extensions) |e| {
+        if (e == ext) {
+            return true
+        }
+    }
+    return false
+}
+
+fn get_declaration_file_extension(a: Allocator, file_name: []u8) Buf(u8) {
+    const normalized = path.normalize_slashes(a, file_name)
+    defer a.free(normalized)
+    return a.concat(get_declaration_file_extension_from_normalized(normalized), "")
+}
+
+fn get_declaration_file_extension_from_normalized(file_name: []u8) []u8 from file_name {
+    const base = path.get_base_file_name_from_normalized(file_name)
+    for (SUPPORTED_DECLARATION_EXTENSIONS) |ext| {
+        if (strings.has_suffix(base, ext)) {
+            // ext, as the end of base it equals (a result views file_name)
+            return base[@len(base) - @len(ext)..]
+        }
+    }
+    if (strings.has_suffix(base, EXTENSION_TS)) {
+        const index = strings.index(base, ".d.")
+        if (index >= 0) {
+            return base[index..]
+        }
+    }
+    return ""
+}
+
+fn get_declaration_emit_extension_for_path(a: Allocator, p: []u8) Buf(u8) {
+    if (file_extension_is_one_of(p, [_]str{ EXTENSION_MJS, EXTENSION_MTS }[0..])) {
+        return a.concat(EXTENSION_DMTS, "")
+    }
+    if (file_extension_is_one_of(p, [_]str{ EXTENSION_CJS, EXTENSION_CTS }[0..])) {
+        return a.concat(EXTENSION_DCTS, "")
+    }
+    if (file_extension_is_one_of(p, [_]str{ EXTENSION_TS, EXTENSION_TSX, EXTENSION_JS, EXTENSION_JSX }[0..])) {
+        return a.concat(EXTENSION_DTS, "")
+    }
+    const ext = path.get_any_extension_from_path(a, p, EXTENSIONS_TO_REMOVE[0..0], path.CASE_SENSITIVE)
+    defer a.free(ext)
+    if (@len(ext) != 0) {
+        return a.concat(".d", ext, ".ts")
+    }
+    return a.concat(EXTENSION_DTS, "")
+}
+
+// ChangeAnyExtension changes the extension of a path to the provided extension if it has one of the provided extensions.
+//
+// ChangeAnyExtension("/path/to/file.ext", ".js", ".ext") === "/path/to/file.js"
+// ChangeAnyExtension("/path/to/file.ext", ".js", ".ts") === "/path/to/file.ext"
+// ChangeAnyExtension("/path/to/file.ext", ".js", [".ext", ".ts"]) === "/path/to/file.js"
+fn change_any_extension(a: Allocator, p: []u8, ext: []u8, extensions: []str, case_sensitivity: path.CaseSensitivity) Buf(u8) {
+    const pathext = path.get_any_extension_from_path(a, p, extensions, case_sensitivity)
+    defer a.free(pathext)
+    if (@len(pathext) != 0) {
+        const result = p[0..@len(p) - @len(pathext)]
+        if (@len(ext) == 0) {
+            return a.concat(result, "")
+        }
+        if (strings.has_prefix(ext, ".")) {
+            return a.concat(result, ext)
+        }
+        return a.concat(result, ".", ext)
+    }
+    return a.concat(p, "")
+}
+
+fn change_extension(a: Allocator, p: []u8, new_extension: []u8) Buf(u8) {
+    return change_any_extension(a, p, new_extension, EXTENSIONS_TO_REMOVE[0..], path.CASE_SENSITIVE)
+}
+
+// Like `changeAnyExtension`, but declaration file extensions are recognized
+// and replaced starting from the `.d`.
+//
+//	changeAnyExtension("file.d.ts", ".js") === "file.d.js"
+//	changeFullExtension("file.d.ts", ".js") === "file.js"
+fn change_full_extension(a: Allocator, p: []u8, new_extension: []u8) Buf(u8) {
+    const declaration_extension = get_declaration_file_extension(a, p)
+    defer a.free(declaration_extension)
+    if (@len(declaration_extension) != 0) {
+        const stem = p[0..@len(p) - @len(declaration_extension)]
+        if (@len(new_extension) == 0) {
+            return a.concat(stem, "")
+        }
+        if (!strings.has_prefix(new_extension, ".")) {
+            return a.concat(stem, ".", new_extension)
+        }
+        return a.concat(stem, new_extension)
+    }
+    return change_extension(a, p, new_extension)
+}
+
+fn get_possible_original_input_extension_for_extension(a: Allocator, p: []u8) Buf(Buf(u8)) {
+    var result: Buf(Buf(u8)) = .empty
+    if (file_extension_is_one_of(p, [_]str{ EXTENSION_DMTS, EXTENSION_MJS, EXTENSION_MTS }[0..])) {
+        a.push(&result, a.concat(EXTENSION_MTS, ""))
+        a.push(&result, a.concat(EXTENSION_MJS, ""))
+        return result
+    }
+    if (file_extension_is_one_of(p, [_]str{ EXTENSION_DCTS, EXTENSION_CJS, EXTENSION_CTS }[0..])) {
+        a.push(&result, a.concat(EXTENSION_CTS, ""))
+        a.push(&result, a.concat(EXTENSION_CJS, ""))
+        return result
+    }
+    // Handle any custom .d.x.ts extension (e.g., .d.json.ts -> .json, .d.css.ts -> .css)
+    const ext = get_declaration_file_extension(a, p)
+    defer a.free(ext)
+    if (@len(ext) != 0 and ext != EXTENSION_DTS) {
+        const inner = ext[@len(".d.")..@len(ext) - @len(".ts")]
+        a.push(&result, a.concat(".", inner))
+        return result
+    }
+    a.push(&result, a.concat(EXTENSION_TSX, ""))
+    a.push(&result, a.concat(EXTENSION_TS, ""))
+    a.push(&result, a.concat(EXTENSION_JSX, ""))
+    a.push(&result, a.concat(EXTENSION_JS, ""))
+    return result
+}

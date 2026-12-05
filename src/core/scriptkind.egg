@@ -1,0 +1,14 @@
+// Port of tsc/internal/core/scriptkind.go.
+const ScriptKind = distinct i32
+
+const SCRIPT_KIND_UNKNOWN: ScriptKind = 0
+const SCRIPT_KIND_JS: ScriptKind = 1
+const SCRIPT_KIND_JSX: ScriptKind = 2
+const SCRIPT_KIND_TS: ScriptKind = 3
+const SCRIPT_KIND_TSX: ScriptKind = 4
+
+// Value 5 is reserved (formerly ScriptKindExternal).
+
+const SCRIPT_KIND_JSON: ScriptKind = 6
+
+// Value 7 is reserved (formerly ScriptKindDeferred).

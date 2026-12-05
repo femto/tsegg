@@ -11,7 +11,8 @@ const UPPER_CASE: i64 = 0
 const LOWER_CASE: i64 = 1
 const TITLE_CASE: i64 = 2
 
-// Go's to(): r mapped to the given case by the case ranges.
+// Go's exported To(_case, r) over CaseRanges (not its unexported to, which
+// takes a table and gives (rune, bool)): r mapped to the given case.
 fn to(case_: i64, r: i32) i32 {
     if (case_ < 0 or case_ > 2) {
         return REPLACEMENT_CHAR

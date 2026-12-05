@@ -6,7 +6,8 @@ microsoft/TypeScript, `tsc/internal`). It is a derivative work of TypeScript,
 Copyright (c) Microsoft Corporation, which is licensed under the Apache License,
 Version 2.0 (see LICENSE); the structure of the code comes from that project.
 
-The files under src/go/, and the tables tools/gen/ writes there, are an Egg
+The files under src/go/ but builtin.egg (which only stands in for Go's
+built-in max and min), and the tables tools/gen/ writes there, are an Egg
 port of parts of the Go standard library (strings, unicode, unicode/utf8,
 cmp), which is under this license:
 

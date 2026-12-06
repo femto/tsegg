@@ -135,6 +135,8 @@ const Parser = struct {
 
     current_parent: ast.NodeId
     reparsed_clones: Buf(ast.NodeId)
+    // The lists createMissingList made (Go's missingListNodes sentinel).
+    missing_lists: Buf(ast.NodeListId)
 
     fn free(sink self: Parser, a: Allocator) void {
         self.scanner.free(a)
@@ -148,6 +150,7 @@ const Parser = struct {
         a.free(self.possible_await_spans)
         a.free(self.reparse_list)
         a.free(self.reparsed_clones)
+        a.free(self.missing_lists)
     }
 
     fn initialize_closures(inout p: Parser) void {
@@ -557,121 +560,527 @@ const Parser = struct {
     }
 
     fn parse_list_index(inout p: Parser, kind: ParsingContext, parse_element: fn(inout Parser, i64) ast.NodeId) Buf(ast.NodeId) {
-        _ = kind
-        _ = parse_element
-        @panic("not ported: parseListIndex")
+        const save_parsing_contexts = p.parsing_contexts
+        p.parsing_contexts = p.parsing_contexts | (@as(ParsingContexts, 1) << @as(ParsingContexts, kind))
+        var outer_reparse_list = @take(&p.reparse_list)
+        var list: Buf(ast.NodeId) = .empty
+        while (!p.is_list_terminator(kind)) {
+            if (p.is_list_element(kind, false)) {
+                const elt = parse_element(&p, @len(list))
+                if (@len(p.reparse_list) != 0) {
+                    for (p.reparse_list) |e| {
+                        // Propagate @typedef type alias declarations outwards to a context that permits them.
+                        if ((p.factory.is_js_type_alias_declaration(e) or p.factory.is_js_import_declaration(e)) and kind != PC_SOURCE_ELEMENTS and kind != PC_BLOCK_STATEMENTS) {
+                            p.a.push(&outer_reparse_list, e)
+                        } else {
+                            p.a.push(&list, e)
+                        }
+                    }
+                    p.a.resize(&p.reparse_list, 0, ast.NODE_ID_NONE)
+                }
+                p.a.push(&list, elt)
+                continue
+            }
+            if (p.abort_parsing_list_or_move_to_next_token(kind)) {
+                break
+            }
+        }
+        p.a.free(@replace(&p.reparse_list, outer_reparse_list))
+        p.parsing_contexts = save_parsing_contexts
+        return list
     }
 
     fn parse_list(inout p: Parser, kind: ParsingContext, parse_element: fn(inout Parser) ast.NodeId) ast.NodeListId {
-        _ = kind
-        _ = parse_element
-        @panic("not ported: parseList")
+        const pos = p.node_pos()
+        const nodes = p.parse_list_index(kind, fn(inout p2: Parser, i: i64) ast.NodeId {
+            _ = i
+            return parse_element(&p2)
+        })
+        defer p.a.free(nodes)
+        return p.new_node_list(core_text.new_text_range(pos, p.node_pos()), nodes[0..])
     }
 
+    // Return a non-nil (but possibly empty) slice if parsing was successful, or nil if parseElement returned nil
     fn parse_delimited_list(inout p: Parser, kind: ParsingContext, parse_element: fn(inout Parser) ast.NodeId) ast.NodeListId {
-        _ = kind
-        _ = parse_element
-        @panic("not ported: parseDelimitedList")
+        const pos = p.node_pos()
+        const save_parsing_contexts = p.parsing_contexts
+        p.parsing_contexts = p.parsing_contexts | (@as(ParsingContexts, 1) << @as(ParsingContexts, kind))
+        var list: Buf(ast.NodeId) = .empty
+        defer p.a.free(list)
+        while (true) {
+            if (p.is_list_element(kind, false)) {
+                const start_pos = p.node_pos()
+                const element = parse_element(&p)
+                if (element == ast.NODE_ID_NONE) {
+                    p.parsing_contexts = save_parsing_contexts
+                    // Return nil to indicate parseElement failed
+                    return ast.NODE_LIST_ID_NONE
+                }
+                p.a.push(&list, element)
+                if (p.parse_optional(k.KIND_COMMA_TOKEN)) {
+                    // No need to check for a zero length node since we know we parsed a comma
+                    continue
+                }
+                if (p.is_list_terminator(kind)) {
+                    break
+                }
+                // We didn't get a comma, and the list wasn't terminated, explicitly parse
+                // out a comma so we give a good error message.
+                if (p.token != k.KIND_COMMA_TOKEN and kind == PC_ENUM_MEMBERS) {
+                    _ = p.parse_error_at_current_token(m.AN_ENUM_MEMBER_NAME_MUST_BE_FOLLOWED_BY_A_OR, NO_ARGS[0..])
+                } else {
+                    _ = p.parse_expected(k.KIND_COMMA_TOKEN)
+                }
+                // If the token was a semicolon, and the caller allows that, then skip it and
+                // continue.  This ensures we get back on track and don't result in tons of
+                // parse errors.  For example, this can happen when people do things like use
+                // a semicolon to delimit object literal members.   Note: we'll have already
+                // reported an error when we called parseExpected above.
+                if ((kind == PC_OBJECT_LITERAL_MEMBERS or kind == PC_IMPORT_ATTRIBUTES) and p.token == k.KIND_SEMICOLON_TOKEN and !p.has_preceding_line_break()) {
+                    _ = p.next_token()
+                }
+                if (start_pos == p.node_pos()) {
+                    // What we're parsing isn't actually remotely recognizable as a element and we've consumed no tokens whatsoever
+                    // Consume a token to advance the parser in some way and avoid an infinite loop
+                    // This can happen when we're speculatively parsing parenthesized expressions which we think may be arrow functions,
+                    // or when a modifier keyword which is disallowed as a parameter name (ie, `static` in strict mode) is supplied
+                    _ = p.next_token()
+                }
+                continue
+            }
+            if (p.is_list_terminator(kind)) {
+                break
+            }
+            if (p.abort_parsing_list_or_move_to_next_token(kind)) {
+                break
+            }
+        }
+        p.parsing_contexts = save_parsing_contexts
+        return p.new_node_list(core_text.new_text_range(pos, p.node_pos()), list[0..])
     }
 
+    // Return a non-nil (but possibly empty) NodeList if parsing was successful, a missing NodeList if the opening
+    // token wasn't found, or nil if parseElement returned nil.
     fn parse_bracketed_list(inout p: Parser, kind: ParsingContext, parse_element: fn(inout Parser) ast.NodeId, opening: k.Kind, closing: k.Kind) ast.NodeListId {
-        _ = kind
-        _ = parse_element
-        _ = opening
-        _ = closing
-        @panic("not ported: parseBracketedList")
+        if (p.parse_expected(opening)) {
+            const result = p.parse_delimited_list(kind, parse_element)
+            _ = p.parse_expected(closing)
+            return result
+        }
+        return p.create_missing_list()
     }
 
     fn parse_empty_node_list(inout p: Parser) ast.NodeListId {
-        @panic("not ported: parseEmptyNodeList")
+        return p.new_node_list(core_text.new_text_range(p.node_pos(), p.node_pos()), [_]ast.NodeId{ ast.NODE_ID_NONE }[0..0])
     }
 
+    // Go marks a missing list by its backing array; here the parser keeps
+    // the ids of the missing lists it made.
     fn create_missing_list(inout p: Parser) ast.NodeListId {
-        @panic("not ported: createMissingList")
+        const result = p.parse_empty_node_list()
+        p.a.push(&p.missing_lists, result)
+        return result
     }
 
+    // Returns true if we should abort parsing.
     fn abort_parsing_list_or_move_to_next_token(inout p: Parser, kind: ParsingContext) bool {
-        _ = kind
-        @panic("not ported: abortParsingListOrMoveToNextToken")
+        p.parsing_context_errors(kind)
+        if (p.is_in_some_parsing_context()) {
+            return true
+        }
+        _ = p.next_token()
+        return false
     }
 
+    // True if positioned at element or terminator of the current list or any enclosing list
     fn is_in_some_parsing_context(inout p: Parser) bool {
-        @panic("not ported: isInSomeParsingContext")
+        // We should be in at least one parsing context, be it SourceElements while parsing
+        // a SourceFile, or JSDocComment when lazily parsing JSDoc.
+        if (p.parsing_contexts == 0) {
+            @panic("Missing parsing context")
+        }
+        var kind: ParsingContext = 0
+        while (kind < PC_COUNT) {
+            if (p.parsing_contexts & (@as(ParsingContexts, 1) << @as(ParsingContexts, kind)) != 0) {
+                if (p.is_list_element(kind, true) or p.is_list_terminator(kind)) {
+                    return true
+                }
+            }
+            kind = kind + 1
+        }
+        return false
     }
 
     fn parsing_context_errors(inout p: Parser, context: ParsingContext) void {
-        _ = context
-        @panic("not ported: parsingContextErrors")
+        switch (context) {
+            PC_SOURCE_ELEMENTS => {
+                if (p.token == k.KIND_DEFAULT_KEYWORD) {
+                    _ = p.parse_error_at_current_token(m.X_0_EXPECTED, [_]str{ "export" }[0..])
+                } else {
+                    _ = p.parse_error_at_current_token(m.DECLARATION_OR_STATEMENT_EXPECTED, NO_ARGS[0..])
+                }
+            }
+            PC_BLOCK_STATEMENTS => {
+                _ = p.parse_error_at_current_token(m.DECLARATION_OR_STATEMENT_EXPECTED, NO_ARGS[0..])
+            }
+            PC_SWITCH_CLAUSES => {
+                _ = p.parse_error_at_current_token(m.X_CASE_OR_DEFAULT_EXPECTED, NO_ARGS[0..])
+            }
+            PC_SWITCH_CLAUSE_STATEMENTS => {
+                _ = p.parse_error_at_current_token(m.STATEMENT_EXPECTED, NO_ARGS[0..])
+            }
+            PC_REST_PROPERTIES, PC_TYPE_MEMBERS => {
+                _ = p.parse_error_at_current_token(m.PROPERTY_OR_SIGNATURE_EXPECTED, NO_ARGS[0..])
+            }
+            PC_CLASS_MEMBERS => {
+                _ = p.parse_error_at_current_token(m.UNEXPECTED_TOKEN_A_CONSTRUCTOR_METHOD_ACCESSOR_OR_PROPERTY_WAS_EXPECTED, NO_ARGS[0..])
+            }
+            PC_ENUM_MEMBERS => {
+                _ = p.parse_error_at_current_token(m.ENUM_MEMBER_EXPECTED, NO_ARGS[0..])
+            }
+            PC_HERITAGE_CLAUSE_ELEMENT => {
+                _ = p.parse_error_at_current_token(m.EXPRESSION_EXPECTED, NO_ARGS[0..])
+            }
+            PC_VARIABLE_DECLARATIONS => {
+                if (ast_util.is_keyword(p.token)) {
+                    _ = p.parse_error_at_current_token(m.X_0_IS_NOT_ALLOWED_AS_A_VARIABLE_DECLARATION_NAME, [_]str{ tokens.token_to_string(p.token) }[0..])
+                } else {
+                    _ = p.parse_error_at_current_token(m.VARIABLE_DECLARATION_EXPECTED, NO_ARGS[0..])
+                }
+            }
+            PC_OBJECT_BINDING_ELEMENTS => {
+                _ = p.parse_error_at_current_token(m.PROPERTY_DESTRUCTURING_PATTERN_EXPECTED, NO_ARGS[0..])
+            }
+            PC_ARRAY_BINDING_ELEMENTS => {
+                _ = p.parse_error_at_current_token(m.ARRAY_ELEMENT_DESTRUCTURING_PATTERN_EXPECTED, NO_ARGS[0..])
+            }
+            PC_ARGUMENT_EXPRESSIONS => {
+                _ = p.parse_error_at_current_token(m.ARGUMENT_EXPRESSION_EXPECTED, NO_ARGS[0..])
+            }
+            PC_OBJECT_LITERAL_MEMBERS => {
+                _ = p.parse_error_at_current_token(m.PROPERTY_ASSIGNMENT_EXPECTED, NO_ARGS[0..])
+            }
+            PC_ARRAY_LITERAL_MEMBERS => {
+                _ = p.parse_error_at_current_token(m.EXPRESSION_OR_COMMA_EXPECTED, NO_ARGS[0..])
+            }
+            PC_JSDOC_PARAMETERS => {
+                _ = p.parse_error_at_current_token(m.PARAMETER_DECLARATION_EXPECTED, NO_ARGS[0..])
+            }
+            PC_PARAMETERS => {
+                if (ast_util.is_keyword(p.token)) {
+                    _ = p.parse_error_at_current_token(m.X_0_IS_NOT_ALLOWED_AS_A_PARAMETER_NAME, [_]str{ tokens.token_to_string(p.token) }[0..])
+                } else {
+                    _ = p.parse_error_at_current_token(m.PARAMETER_DECLARATION_EXPECTED, NO_ARGS[0..])
+                }
+            }
+            PC_TYPE_PARAMETERS => {
+                _ = p.parse_error_at_current_token(m.TYPE_PARAMETER_DECLARATION_EXPECTED, NO_ARGS[0..])
+            }
+            PC_TYPE_ARGUMENTS => {
+                _ = p.parse_error_at_current_token(m.TYPE_ARGUMENT_EXPECTED, NO_ARGS[0..])
+            }
+            PC_TUPLE_ELEMENT_TYPES => {
+                _ = p.parse_error_at_current_token(m.TYPE_EXPECTED, NO_ARGS[0..])
+            }
+            PC_HERITAGE_CLAUSES => {
+                _ = p.parse_error_at_current_token(m.UNEXPECTED_TOKEN_EXPECTED, NO_ARGS[0..])
+            }
+            PC_IMPORT_OR_EXPORT_SPECIFIERS => {
+                if (p.token == k.KIND_FROM_KEYWORD) {
+                    _ = p.parse_error_at_current_token(m.X_0_EXPECTED, [_]str{ "}" }[0..])
+                } else {
+                    _ = p.parse_error_at_current_token(m.IDENTIFIER_EXPECTED, NO_ARGS[0..])
+                }
+            }
+            PC_JSX_ATTRIBUTES, PC_JSX_CHILDREN, PC_JSDOC_COMMENT => {
+                _ = p.parse_error_at_current_token(m.IDENTIFIER_EXPECTED, NO_ARGS[0..])
+            }
+            PC_IMPORT_ATTRIBUTES => {
+                _ = p.parse_error_at_current_token(m.IDENTIFIER_OR_STRING_LITERAL_EXPECTED, NO_ARGS[0..])
+            }
+            else => {
+                @panic("Unhandled case in parsingContextErrors")
+            }
+        }
     }
 
     fn is_list_element(inout p: Parser, parsing_context: ParsingContext, in_error_recovery: bool) bool {
-        _ = parsing_context
-        _ = in_error_recovery
-        @panic("not ported: isListElement")
+        switch (parsing_context) {
+            PC_SOURCE_ELEMENTS, PC_BLOCK_STATEMENTS, PC_SWITCH_CLAUSE_STATEMENTS => {
+                // If we're in error recovery, then we don't want to treat ';' as an empty statement.
+                // The problem is that ';' can show up in far too many contexts, and if we see one
+                // and assume it's a statement, then we may bail out inappropriately from whatever
+                // we're parsing.  For example, if we have a semicolon in the middle of a class, then
+                // we really don't want to assume the class is over and we're on a statement in the
+                // outer module.  We just want to consume and move on.
+                return !(p.token == k.KIND_SEMICOLON_TOKEN and in_error_recovery) and p.is_start_of_statement()
+            }
+            PC_SWITCH_CLAUSES => {
+                return p.token == k.KIND_CASE_KEYWORD or p.token == k.KIND_DEFAULT_KEYWORD
+            }
+            PC_TYPE_MEMBERS => {
+                return p.look_ahead(Parser.scan_type_member_start)
+            }
+            PC_CLASS_MEMBERS => {
+                // We allow semicolons as class elements (as specified by ES6) as long as we're
+                // not in error recovery.  If we're in error recovery, we don't want an errant
+                // semicolon to be treated as a class member (since they're almost always used
+                // for statements.
+                return p.look_ahead(Parser.scan_class_member_start) or p.token == k.KIND_SEMICOLON_TOKEN and !in_error_recovery
+            }
+            PC_ENUM_MEMBERS => {
+                // Include open bracket computed properties. This technically also lets in indexers,
+                // which would be a candidate for improved error reporting.
+                return p.token == k.KIND_OPEN_BRACKET_TOKEN or p.is_literal_property_name()
+            }
+            PC_OBJECT_LITERAL_MEMBERS => {
+                switch (p.token) {
+                    k.KIND_OPEN_BRACKET_TOKEN, k.KIND_ASTERISK_TOKEN, k.KIND_DOT_DOT_DOT_TOKEN, k.KIND_DOT_TOKEN => {
+                        // Not an object literal member, but don't want to close the object (see `tests/cases/fourslash/completionsDotInObjectLiteral.ts`)
+                        return true
+                    }
+                    else => {
+                        return p.is_literal_property_name()
+                    }
+                }
+            }
+            PC_REST_PROPERTIES => {
+                return p.is_literal_property_name()
+            }
+            PC_OBJECT_BINDING_ELEMENTS => {
+                return p.token == k.KIND_OPEN_BRACKET_TOKEN or p.token == k.KIND_DOT_DOT_DOT_TOKEN or p.is_literal_property_name()
+            }
+            PC_IMPORT_ATTRIBUTES => {
+                return p.is_import_attribute_name()
+            }
+            PC_HERITAGE_CLAUSE_ELEMENT => {
+                // If we see `{ ... }` then only consume it as an expression if it is followed by `,` or `{`
+                // That way we won't consume the body of a class in its heritage clause.
+                if (p.token == k.KIND_OPEN_BRACE_TOKEN) {
+                    return p.is_valid_heritage_clause_object_literal()
+                }
+                if (!in_error_recovery) {
+                    return p.is_start_of_left_hand_side_expression() and !p.is_heritage_clause_extends_or_implements_keyword()
+                }
+                // If we're in error recovery we tighten up what we're willing to match.
+                // That way we don't treat something like "this" as a valid heritage clause
+                // element during recovery.
+                return p.is_identifier() and !p.is_heritage_clause_extends_or_implements_keyword()
+            }
+            PC_VARIABLE_DECLARATIONS => {
+                return p.is_binding_identifier_or_private_identifier_or_pattern()
+            }
+            PC_ARRAY_BINDING_ELEMENTS => {
+                return p.token == k.KIND_COMMA_TOKEN or p.token == k.KIND_DOT_DOT_DOT_TOKEN or p.is_binding_identifier_or_private_identifier_or_pattern()
+            }
+            PC_TYPE_PARAMETERS => {
+                return p.token == k.KIND_IN_KEYWORD or p.token == k.KIND_CONST_KEYWORD or p.is_identifier()
+            }
+            PC_ARRAY_LITERAL_MEMBERS => {
+                // Not an array literal member, but don't want to close the array (see `tests/cases/fourslash/completionsDotInArrayLiteralInObjectLiteral.ts`)
+                if (p.token == k.KIND_COMMA_TOKEN or p.token == k.KIND_DOT_TOKEN) {
+                    return true
+                }
+                // fallthrough
+                return p.token == k.KIND_DOT_DOT_DOT_TOKEN or p.is_start_of_expression()
+            }
+            PC_ARGUMENT_EXPRESSIONS => {
+                return p.token == k.KIND_DOT_DOT_DOT_TOKEN or p.is_start_of_expression()
+            }
+            PC_PARAMETERS => {
+                return p.is_start_of_parameter(false)
+            }
+            PC_JSDOC_PARAMETERS => {
+                return p.is_start_of_parameter(true)
+            }
+            PC_TYPE_ARGUMENTS, PC_TUPLE_ELEMENT_TYPES => {
+                return p.token == k.KIND_COMMA_TOKEN or p.is_start_of_type(false)
+            }
+            PC_HERITAGE_CLAUSES => {
+                return p.is_heritage_clause()
+            }
+            PC_IMPORT_OR_EXPORT_SPECIFIERS => {
+                // bail out if the next token is [FromKeyword StringLiteral].
+                // That means we're in something like `import { from "mod"`. Stop here can give better error message.
+                if (p.token == k.KIND_FROM_KEYWORD and p.look_ahead(Parser.next_token_is_token_string_literal)) {
+                    return false
+                }
+                if (p.token == k.KIND_STRING_LITERAL) {
+                    return true // For "arbitrary module namespace identifiers"
+                }
+                return utilities.token_is_identifier_or_keyword(p.token)
+            }
+            PC_JSX_ATTRIBUTES => {
+                return utilities.token_is_identifier_or_keyword(p.token) or p.token == k.KIND_OPEN_BRACE_TOKEN
+            }
+            PC_JSX_CHILDREN => {
+                return true
+            }
+            PC_JSDOC_COMMENT => {
+                return true
+            }
+            else => {}
+        }
+        @panic("Unhandled case in isListElement")
     }
 
     fn is_list_terminator(inout p: Parser, kind: ParsingContext) bool {
-        _ = kind
-        @panic("not ported: isListTerminator")
+        if (p.token == k.KIND_END_OF_FILE) {
+            return true
+        }
+        switch (kind) {
+            PC_BLOCK_STATEMENTS, PC_SWITCH_CLAUSES, PC_TYPE_MEMBERS, PC_CLASS_MEMBERS, PC_ENUM_MEMBERS, PC_OBJECT_LITERAL_MEMBERS, PC_OBJECT_BINDING_ELEMENTS, PC_IMPORT_OR_EXPORT_SPECIFIERS, PC_IMPORT_ATTRIBUTES => {
+                return p.token == k.KIND_CLOSE_BRACE_TOKEN
+            }
+            PC_SWITCH_CLAUSE_STATEMENTS => {
+                return p.token == k.KIND_CLOSE_BRACE_TOKEN or p.token == k.KIND_CASE_KEYWORD or p.token == k.KIND_DEFAULT_KEYWORD
+            }
+            PC_HERITAGE_CLAUSE_ELEMENT => {
+                return p.token == k.KIND_OPEN_BRACE_TOKEN or p.token == k.KIND_EXTENDS_KEYWORD or p.token == k.KIND_IMPLEMENTS_KEYWORD
+            }
+            PC_VARIABLE_DECLARATIONS => {
+                // If we can consume a semicolon (either explicitly, or with ASI), then consider us done
+                // with parsing the list of variable declarators.
+                // In the case where we're parsing the variable declarator of a 'for-in' statement, we
+                // are done if we see an 'in' keyword in front of us. Same with for-of
+                // ERROR RECOVERY TWEAK:
+                // For better error recovery, if we see an '=>' then we just stop immediately.  We've got an
+                // arrow function here and it's going to be very unlikely that we'll resynchronize and get
+                // another variable declaration.
+                return p.can_parse_semicolon() or p.token == k.KIND_IN_KEYWORD or p.token == k.KIND_OF_KEYWORD or p.token == k.KIND_EQUALS_GREATER_THAN_TOKEN
+            }
+            PC_TYPE_PARAMETERS => {
+                // Tokens other than '>' are here for better error recovery
+                return p.token == k.KIND_GREATER_THAN_TOKEN or p.token == k.KIND_OPEN_PAREN_TOKEN or p.token == k.KIND_OPEN_BRACE_TOKEN or p.token == k.KIND_EXTENDS_KEYWORD or p.token == k.KIND_IMPLEMENTS_KEYWORD
+            }
+            PC_ARGUMENT_EXPRESSIONS => {
+                // Tokens other than ')' are here for better error recovery
+                return p.token == k.KIND_CLOSE_PAREN_TOKEN or p.token == k.KIND_SEMICOLON_TOKEN
+            }
+            PC_ARRAY_LITERAL_MEMBERS, PC_TUPLE_ELEMENT_TYPES, PC_ARRAY_BINDING_ELEMENTS => {
+                return p.token == k.KIND_CLOSE_BRACKET_TOKEN
+            }
+            PC_JSDOC_PARAMETERS, PC_PARAMETERS, PC_REST_PROPERTIES => {
+                // Tokens other than ')' and ']' (the latter for index signatures) are here for better error recovery
+                return p.token == k.KIND_CLOSE_PAREN_TOKEN or p.token == k.KIND_CLOSE_BRACKET_TOKEN
+            }
+            PC_TYPE_ARGUMENTS => {
+                // All other tokens should cause the type-argument to terminate except comma token
+                return p.token != k.KIND_COMMA_TOKEN
+            }
+            PC_HERITAGE_CLAUSES => {
+                return p.token == k.KIND_OPEN_BRACE_TOKEN or p.token == k.KIND_CLOSE_BRACE_TOKEN
+            }
+            PC_JSX_ATTRIBUTES => {
+                return p.token == k.KIND_GREATER_THAN_TOKEN or p.token == k.KIND_SLASH_TOKEN
+            }
+            PC_JSX_CHILDREN => {
+                return p.token == k.KIND_LESS_THAN_TOKEN and p.look_ahead(Parser.next_token_is_slash)
+            }
+            else => {}
+        }
+        return false
     }
 
     fn parse_expected_jsdoc(inout p: Parser, kind: k.Kind) bool {
-        _ = kind
-        @panic("not ported: parseExpectedJSDoc")
+        if (p.token == kind) {
+            _ = p.next_token_jsdoc()
+            return true
+        }
+        if (!utilities.is_keyword_or_punctuation(kind)) {
+            @panic("Invalid JSDoc kind: expected keyword or punctuation")
+        }
+        _ = p.parse_error_at_current_token(m.X_0_EXPECTED, [_]str{ tokens.token_to_string(kind) }[0..])
+        return false
     }
 
     fn parse_expected_matching_brackets(inout p: Parser, open_kind: k.Kind, close_kind: k.Kind, open_parsed: bool, open_position: i64) void {
-        _ = open_kind
-        _ = close_kind
-        _ = open_parsed
-        _ = open_position
-        @panic("not ported: parseExpectedMatchingBrackets")
+        if (p.token == close_kind) {
+            _ = p.next_token()
+            return
+        }
+        const last_error = p.parse_error_at_current_token(m.X_0_EXPECTED, [_]str{ tokens.token_to_string(close_kind) }[0..])
+        if (!open_parsed) {
+            return
+        }
+        if (last_error != diag.DIAGNOSTIC_ID_NONE) {
+            const related = diag.new_diagnostic(&p.diags, p.a, ast.NODE_ID_NONE, core_text.new_text_range(open_position, open_position), m.THE_PARSER_EXPECTED_TO_FIND_A_1_TO_MATCH_THE_0_TOKEN_HERE, [_]str{ tokens.token_to_string(open_kind), tokens.token_to_string(close_kind) }[0..])
+            _ = p.diags.add_related_info(p.a, last_error, related)
+        }
     }
 
     fn parse_optional(inout p: Parser, token: k.Kind) bool {
-        _ = token
-        @panic("not ported: parseOptional")
+        if (p.token == token) {
+            _ = p.next_token()
+            return true
+        }
+        return false
     }
 
     fn parse_expected(inout p: Parser, kind: k.Kind) bool {
-        _ = kind
-        @panic("not ported: parseExpected")
+        return p.parse_expected_with_diagnostic(kind, 0, true)
     }
 
     fn parse_expected_without_advancing(inout p: Parser, kind: k.Kind) bool {
-        _ = kind
-        @panic("not ported: parseExpectedWithoutAdvancing")
+        return p.parse_expected_with_diagnostic(kind, 0, false)
     }
 
     fn parse_expected_with_diagnostic(inout p: Parser, kind: k.Kind, message: msgs.Message, should_advance: bool) bool {
-        _ = kind
-        _ = message
-        _ = should_advance
-        @panic("not ported: parseExpectedWithDiagnostic")
+        if (p.token == kind) {
+            if (should_advance) {
+                _ = p.next_token()
+            }
+            return true
+        }
+        // Report specific message if provided with one.  Otherwise, report generic fallback message.
+        if (message != 0) {
+            _ = p.parse_error_at_current_token(message, NO_ARGS[0..])
+        } else {
+            _ = p.parse_error_at_current_token(m.X_0_EXPECTED, [_]str{ tokens.token_to_string(kind) }[0..])
+        }
+        return false
     }
 
     fn parse_token_node(inout p: Parser) ast.NodeId {
-        @panic("not ported: parseTokenNode")
+        const pos = p.node_pos()
+        const kind = p.token
+        _ = p.next_token()
+        return p.finish_node(p.factory.new_token(p.a, kind), pos)
     }
 
     fn parse_expected_token(inout p: Parser, kind: k.Kind) ast.NodeId {
-        _ = kind
-        @panic("not ported: parseExpectedToken")
+        var token = p.parse_optional_token(kind)
+        if (token == ast.NODE_ID_NONE) {
+            _ = p.parse_error_at_current_token(m.X_0_EXPECTED, [_]str{ tokens.token_to_string(kind) }[0..])
+            token = p.finish_node(p.factory.new_token(p.a, kind), p.node_pos())
+        }
+        return token
     }
 
     fn parse_optional_token(inout p: Parser, kind: k.Kind) ast.NodeId {
-        _ = kind
-        @panic("not ported: parseOptionalToken")
+        if (p.token == kind) {
+            return p.parse_token_node()
+        }
+        return ast.NODE_ID_NONE
     }
 
     fn parse_expected_token_jsdoc(inout p: Parser, kind: k.Kind) ast.NodeId {
-        _ = kind
-        @panic("not ported: parseExpectedTokenJSDoc")
+        var optional = p.parse_optional_token_jsdoc(kind)
+        if (optional == ast.NODE_ID_NONE) {
+            if (!utilities.is_keyword_or_punctuation(kind)) {
+                @panic("expected keyword or punctuation")
+            }
+            _ = p.parse_error_at_current_token(m.X_0_EXPECTED, [_]str{ tokens.token_to_string(kind) }[0..])
+            optional = p.finish_node(p.factory.new_token(p.a, kind), p.node_pos())
+        }
+        return optional
     }
 
     fn parse_optional_token_jsdoc(inout p: Parser, kind: k.Kind) ast.NodeId {
-        _ = kind
-        @panic("not ported: parseOptionalTokenJSDoc")
+        if (p.token == kind) {
+            return p.parse_token_node()
+        }
+        return ast.NODE_ID_NONE
     }
 
     fn parse_statement(inout p: Parser) ast.NodeId {
@@ -2368,9 +2777,16 @@ const Parser = struct {
 
 // newParser: ported with the part that uses it.
 
-fn is_missing_node_list(list: ast.NodeListId) bool {
-    _ = list
-    @panic("not ported: isMissingNodeList")
+fn is_missing_node_list(p: Parser, list: ast.NodeListId) bool {
+    if (list == ast.NODE_LIST_ID_NONE) {
+        return false
+    }
+    for (p.missing_lists) |m_| {
+        if (m_ == list) {
+            return true
+        }
+    }
+    return false
 }
 
 // getParser: ported with the part that uses it.

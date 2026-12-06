@@ -124,3 +124,7 @@ fn is_import_meta(f: g.AstStore, node: g.NodeId) bool {
     }
     return false
 }
+
+fn is_keyword(token: k.Kind) bool {
+    return k.KIND_FIRST_KEYWORD <= token and token <= k.KIND_LAST_KEYWORD
+}

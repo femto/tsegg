@@ -1,7 +1,14 @@
 // Port of tsc/internal/ast/parseoptions.go (so far: the options; Go's
-// GetExternalModuleIndicatorOptions needs the compiler options, and
-// SetExternalModuleIndicator comes with the parser's finishSourceFile).
+// GetExternalModuleIndicatorOptions needs the compiler options; the JSX
+// check of getExternalModuleIndicator needs subtree facts).
 
+uses alloc
+
+const g = @import("ast_generated.egg")
+const nf = @import("nodeflags.egg")
+const mf = @import("modifierflags.egg")
+const utilities = @import("utilities.egg")
+const scriptkind = @import("../core/scriptkind.egg")
 const rooted_path = @import("../tspath/rooted_path.egg")
 const pathkey = @import("../tspath/pathkey.egg")
 
@@ -14,4 +21,73 @@ const SourceFileParseOptions = struct {
 const ExternalModuleIndicatorOptions = struct {
     jsx: bool
     force: bool
+}
+
+fn set_external_module_indicator(inout f: g.AstStore, a: Allocator, file: g.NodeId, opts: ExternalModuleIndicatorOptions) void {
+    const indicator = get_external_module_indicator(f, file, opts)
+    _ = a
+    const i = f.data_idx(file)
+    f.source_file_data[i].external_module_indicator = indicator
+}
+
+fn get_external_module_indicator(f: g.AstStore, file: g.NodeId, opts: ExternalModuleIndicatorOptions) g.NodeId {
+    const data = f.source_file(file)
+    if (data.script_kind == scriptkind.SCRIPT_KIND_JSON) {
+        return g.NODE_ID_NONE
+    }
+
+    const node = is_file_probably_external_module(f, file)
+    if (node != g.NODE_ID_NONE) {
+        return node
+    }
+
+    if (data.is_declaration_file) {
+        return g.NODE_ID_NONE
+    }
+
+    if (opts.jsx) {
+        @panic("not ported: isFileModuleFromUsingJSXTag (needs subtree facts)")
+    }
+
+    if (opts.force) {
+        return file
+    }
+
+    return g.NODE_ID_NONE
+}
+
+fn is_file_probably_external_module(f: g.AstStore, source_file: g.NodeId) g.NodeId {
+    for (f.node_list_nodes(f.source_file(source_file).statements)) |statement| {
+        if (is_an_external_module_indicator_node(f, statement)) {
+            return statement
+        }
+    }
+    return get_import_meta_if_necessary(f, source_file)
+}
+
+fn is_an_external_module_indicator_node(f: g.AstStore, node: g.NodeId) bool {
+    return utilities.has_syntactic_modifier(f, node, mf.MODIFIER_FLAGS_EXPORT) or
+        f.is_import_equals_declaration(node) and f.is_external_module_reference(f.import_equals_declaration(node).module_reference) or
+        f.is_import_declaration(node) or f.is_export_assignment(node) or f.is_export_declaration(node)
+}
+
+fn get_import_meta_if_necessary(f: g.AstStore, source_file: g.NodeId) g.NodeId {
+    if (f.flags(source_file) & nf.NODE_FLAGS_POSSIBLY_CONTAINS_IMPORT_META != 0) {
+        return find_child_node(f, source_file, utilities.is_import_meta)
+    }
+    return g.NODE_ID_NONE
+}
+
+// Go's visit closure calls itself, which an Egg closure cannot: the walk is
+// a function, and the result its return value.
+fn find_child_node(f: g.AstStore, root: g.NodeId, check: fn(g.AstStore, g.NodeId) bool) g.NodeId {
+    if (check(f, root)) {
+        return root
+    }
+    var result = g.NODE_ID_NONE
+    _ = f.for_each_child(root, fn(node: g.NodeId) bool {
+        result = find_child_node(f, node, check)
+        return result != g.NODE_ID_NONE
+    })
+    return result
 }

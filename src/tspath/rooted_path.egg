@@ -2,6 +2,7 @@
 uses alloc
 
 const path = @import("path.egg")
+const extension = @import("extension.egg")
 
 // RootedFilePath is a RootedPath intended to be used as a file path. It does
 // not assert that the path exists or is a file on a filesystem.
@@ -15,6 +16,10 @@ const RootedFilePath = distinct str {
             return a.concat(path.get_any_extension_from_normalized_path(self.as_string()), "")
         }
         return path.get_any_extension_from_path(a, self.as_string(), extensions, case_sensitivity)
+    }
+
+    fn is_declaration_file(self: RootedFilePath) bool {
+        return @len(extension.get_declaration_file_extension_from_normalized(self.as_string())) != 0
     }
 }
 

@@ -4,6 +4,8 @@
 const g = @import("ast_generated.egg")
 const k = @import("kind_generated.egg")
 const mf = @import("modifierflags.egg")
+const nf = @import("nodeflags.egg")
+const core_text = @import("../core/text.egg")
 
 fn modifier_to_flag(token: k.Kind) mf.ModifierFlags {
     switch (token) {
@@ -67,4 +69,58 @@ fn modifiers_to_flags(f: g.AstStore, modifiers: []g.NodeId) mf.ModifierFlags {
         flags = flags | modifier_to_flag(f.kind(modifier))
     }
     return flags
+}
+
+// Determines if a node is missing (either `nil` or empty)
+fn node_is_missing(f: g.AstStore, node: g.NodeId) bool {
+    return node == g.NODE_ID_NONE or f.pos(node) == f.end(node) and f.pos(node) >= 0 and f.kind(node) != k.KIND_END_OF_FILE
+}
+
+// Determines if a node is present
+fn node_is_present(f: g.AstStore, node: g.NodeId) bool {
+    return !node_is_missing(f, node)
+}
+
+fn is_in_js_file(f: g.AstStore, node: g.NodeId) bool {
+    return node != g.NODE_ID_NONE and f.flags(node) & nf.NODE_FLAGS_JAVA_SCRIPT_FILE != 0
+}
+
+fn compare_node_positions(f: g.AstStore, n1: g.NodeId, n2: g.NodeId) i64 {
+    return core_text.compare_text_ranges(f.loc(n1), f.loc(n2))
+}
+
+// Go's slices.SortFunc(nodes, CompareNodePositions), as an insertion sort.
+fn sort_by_node_positions(f: g.AstStore, inout nodes: Buf(g.NodeId)) void {
+    var i: i64 = 1
+    while (i < @len(nodes)) {
+        const x = nodes[i]
+        var j = i - 1
+        while (j >= 0 and compare_node_positions(f, nodes[j], x) > 0) {
+            nodes[j + 1] = nodes[j]
+            j = j - 1
+        }
+        nodes[j + 1] = x
+        i = i + 1
+    }
+}
+
+// node.ModifierFlags() (ast.go).
+fn modifier_flags(f: g.AstStore, node: g.NodeId) mf.ModifierFlags {
+    const modifiers = f.modifiers(node)
+    if (modifiers != g.NODE_LIST_ID_NONE) {
+        return f.modifier_list_flags(modifiers)
+    }
+    return mf.MODIFIER_FLAGS_NONE
+}
+
+fn has_syntactic_modifier(f: g.AstStore, node: g.NodeId, flags: mf.ModifierFlags) bool {
+    return modifier_flags(f, node) & flags != 0
+}
+
+fn is_import_meta(f: g.AstStore, node: g.NodeId) bool {
+    if (f.kind(node) == k.KIND_META_PROPERTY) {
+        const meta = f.meta_property(node)
+        return meta.keyword_token == k.KIND_IMPORT_KEYWORD and f.identifier(meta.name).text == "meta"
+    }
+    return false
 }

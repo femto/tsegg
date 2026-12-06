@@ -4,6 +4,13 @@
 uses alloc
 
 const g = @import("ast_generated.egg")
+const k = @import("kind_generated.egg")
+const diag = @import("diagnostic.egg")
+const parseoptions = @import("parseoptions.egg")
+const rooted_path = @import("../tspath/rooted_path.egg")
+const scriptkind = @import("../core/scriptkind.egg")
+const languagevariant = @import("../core/languagevariant.egg")
+const tristate = @import("../core/tristate.egg")
 const mf = @import("modifierflags.egg")
 const utilities = @import("utilities.egg")
 
@@ -14,15 +21,89 @@ fn new_modifier_list(inout f: g.AstStore, a: Allocator, nodes: []g.NodeId) g.Nod
     return list
 }
 
-// SourceFile (so far: its schema fields; the rest of ast.go's SourceFile
-// comes with the parser).
+// SourceFile (so far: the fields NewSourceFile and the parser set; Go's
+// slices of diagnostics are spans of the program's DiagnosticStore).
 const SourceFileData = struct {
     symbol: g.SymbolId
     locals: u32
     next_container: g.NodeId
     facts: u32
-    statements: g.NodeListId
-    end_of_file_token: g.NodeId
+
+    // Fields set by NewSourceFile
+    file_name: rooted_path.RootedFilePath // For debugging convenience
+    parse_options: parseoptions.SourceFileParseOptions
+    text: str
+    statements: g.NodeListId // NodeList[*Statement]
+    end_of_file_token: g.NodeId // TokenNode[*EndOfFileToken]
+
+    // Fields set by parser
+    diagnostics: diag.Span
+    js_diagnostics: diag.Span
+    jsdoc_diagnostics: diag.Span
+    language_variant: languagevariant.LanguageVariant
+    script_kind: scriptkind.ScriptKind
+    is_declaration_file: bool
+    uses_uri_style_node_core_modules: tristate.Tristate
+    identifier_count: i64
+    has_lazy_jsdoc: bool
+    reparsed_clones: g.NodeListId
+    node_count: i64
+    text_count: i64
+    common_js_module_indicator: g.NodeId
+    // If this is the SourceFile itself, then this module was "forced"
+    // to be an external module (previously "true").
+    external_module_indicator: g.NodeId
+}
+
+fn new_source_file(inout f: g.AstStore, a: Allocator, opts: parseoptions.SourceFileParseOptions, text: str, statements: g.NodeListId, end_of_file_token: g.NodeId) g.NodeId {
+    const idx = @as(u32, @len(f.source_file_data))
+    a.push(&f.source_file_data, SourceFileData{
+        .symbol = 0,
+        .locals = 0,
+        .next_container = g.NODE_ID_NONE,
+        .facts = 0,
+        .file_name = opts.file_name,
+        .parse_options = opts,
+        .text = text,
+        .statements = statements,
+        .end_of_file_token = end_of_file_token,
+        .diagnostics = diag.empty_span(),
+        .js_diagnostics = diag.empty_span(),
+        .jsdoc_diagnostics = diag.empty_span(),
+        .language_variant = languagevariant.LANGUAGE_VARIANT_STANDARD,
+        .script_kind = scriptkind.SCRIPT_KIND_UNKNOWN,
+        .is_declaration_file = false,
+        .uses_uri_style_node_core_modules = tristate.TS_UNKNOWN,
+        .identifier_count = 0,
+        .has_lazy_jsdoc = false,
+        .reparsed_clones = g.NODE_LIST_ID_NONE,
+        .node_count = 0,
+        .text_count = 0,
+        .common_js_module_indicator = g.NODE_ID_NONE,
+        .external_module_indicator = g.NODE_ID_NONE,
+    })
+    return f.new_node(a, k.KIND_SOURCE_FILE, idx)
+}
+
+// SetDiagnostics, SetJSDiagnostics, SetJSDocDiagnostics, SetHasLazyJSDoc.
+fn set_source_file_diagnostics(inout f: g.AstStore, file: g.NodeId, diagnostics: diag.Span) void {
+    const i = f.data_idx(file)
+    f.source_file_data[i].diagnostics = diagnostics
+}
+
+fn set_source_file_js_diagnostics(inout f: g.AstStore, file: g.NodeId, diagnostics: diag.Span) void {
+    const i = f.data_idx(file)
+    f.source_file_data[i].js_diagnostics = diagnostics
+}
+
+fn set_source_file_jsdoc_diagnostics(inout f: g.AstStore, file: g.NodeId, diagnostics: diag.Span) void {
+    const i = f.data_idx(file)
+    f.source_file_data[i].jsdoc_diagnostics = diagnostics
+}
+
+fn set_source_file_has_lazy_jsdoc(inout f: g.AstStore, file: g.NodeId, v: bool) void {
+    const i = f.data_idx(file)
+    f.source_file_data[i].has_lazy_jsdoc = v
 }
 
 fn for_each_child_source_file(f: g.AstStore, node: g.NodeId, v: fn(g.NodeId) bool) bool {

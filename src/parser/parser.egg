@@ -7,6 +7,7 @@ uses alloc
 const k = @import("../ast/kind_generated.egg")
 const ast = @import("../ast/ast_generated.egg")
 const hand = @import("../ast/ast.egg")
+const ast_util = @import("../ast/utilities.egg")
 const diag = @import("../ast/diagnostic.egg")
 const prec = @import("../ast/precedence.egg")
 const parseoptions = @import("../ast/parseoptions.egg")
@@ -21,6 +22,7 @@ const tristate = @import("../core/tristate.egg")
 const msgs = @import("../diagnostics/diagnostics.egg")
 const m = @import("../diagnostics/diagnostics_generated.egg")
 const scanner = @import("../scanner/scanner.egg")
+const tokens = @import("../scanner/tokens.egg")
 const statics = @import("../statics.egg")
 const parser_types = @import("types.egg")
 const utilities = @import("utilities.egg")
@@ -148,150 +150,431 @@ const Parser = struct {
         a.free(self.reparsed_clones)
     }
 
-    fn initialize_closures(inout self: Parser) void {
+    fn initialize_closures(inout p: Parser) void {
         @panic("not ported: initializeClosures")
     }
 
-    fn is_java_script(inout self: Parser) bool {
-        @panic("not ported: isJavaScript")
+    fn is_java_script(inout p: Parser) bool {
+        return p.script_kind == scriptkind.SCRIPT_KIND_JS or p.script_kind == scriptkind.SCRIPT_KIND_JSX
     }
 
-    fn parse_json_text(inout self: Parser) ast.NodeId {
-        @panic("not ported: parseJSONText")
+    fn parse_json_text(inout p: Parser) ast.NodeId {
+        const pos = p.node_pos()
+        var statements = ast.NODE_LIST_ID_NONE
+        var eof = ast.NODE_ID_NONE
+
+        if (p.token == k.KIND_END_OF_FILE) {
+            statements = p.new_node_list(core_text.new_text_range(pos, p.node_pos()), [_]ast.NodeId{ ast.NODE_ID_NONE }[0..0])
+            eof = p.parse_token_node()
+        } else {
+            // Go's `any`: one expression, or a list of them for error recovery
+            var expressions: Buf(ast.NodeId) = .empty
+            defer p.a.free(expressions)
+
+            while (p.token != k.KIND_END_OF_FILE) {
+                var expression = ast.NODE_ID_NONE
+                switch (p.token) {
+                    k.KIND_OPEN_BRACKET_TOKEN => {
+                        expression = p.parse_array_literal_expression()
+                    }
+                    k.KIND_TRUE_KEYWORD, k.KIND_FALSE_KEYWORD, k.KIND_NULL_KEYWORD => {
+                        expression = p.parse_token_node()
+                    }
+                    k.KIND_MINUS_TOKEN => {
+                        if (p.look_ahead(fn(inout p2: Parser) bool {
+                            return p2.next_token() == k.KIND_NUMERIC_LITERAL and p2.next_token() != k.KIND_COLON_TOKEN
+                        })) {
+                            expression = p.parse_prefix_unary_expression()
+                        } else {
+                            expression = p.parse_object_literal_expression()
+                        }
+                    }
+                    k.KIND_NUMERIC_LITERAL, k.KIND_STRING_LITERAL => {
+                        if (p.look_ahead(fn(inout p2: Parser) bool {
+                            return p2.next_token() != k.KIND_COLON_TOKEN
+                        })) {
+                            expression = p.parse_literal_expression()
+                        } else {
+                            // fallthrough
+                            expression = p.parse_object_literal_expression()
+                        }
+                    }
+                    else => {
+                        expression = p.parse_object_literal_expression()
+                    }
+                }
+
+                // Error recovery: collect multiple top-level expressions
+                if (@len(expressions) != 0) {
+                    p.a.push(&expressions, expression)
+                } else {
+                    p.a.push(&expressions, expression)
+                    if (p.token != k.KIND_END_OF_FILE) {
+                        _ = p.parse_error_at_current_token(m.UNEXPECTED_TOKEN, NO_ARGS[0..])
+                    }
+                }
+            }
+
+            var expression = ast.NODE_ID_NONE
+            if (@len(expressions) > 1) {
+                const list = p.new_node_list(core_text.new_text_range(pos, p.node_pos()), expressions[0..])
+                expression = p.finish_node(p.factory.new_array_literal_expression(p.a, list, false), pos)
+            } else {
+                expression = expressions[0]
+            }
+            const statement = p.finish_node(p.factory.new_expression_statement(p.a, expression), pos)
+            statements = p.new_node_list(core_text.new_text_range(pos, p.node_pos()), [_]ast.NodeId{ statement }[0..])
+            eof = p.parse_expected_token(k.KIND_END_OF_FILE)
+        }
+        const node = p.finish_node(hand.new_source_file(&p.factory, p.a, p.opts, p.source_text, statements, eof), pos)
+        const nodes = p.factory.node_list_nodes(p.factory.source_file(node).statements)
+        if (@len(nodes) > 0) {
+            const first = nodes[0]
+            p.validate_json_value(node, p.factory.expression_statement(first).expression)
+        }
+        p.finish_source_file(node, false)
+        return node
     }
 
-    fn validate_json_value(inout self: Parser, source_file: ast.NodeId, value_expression: ast.NodeId) void {
-        _ = source_file
-        _ = value_expression
-        @panic("not ported: validateJsonValue")
+    fn validate_json_value(inout p: Parser, source_file: ast.NodeId, value_expression: ast.NodeId) void {
+        if (value_expression == ast.NODE_ID_NONE) {
+            return
+        }
+        switch (p.factory.kind(value_expression)) {
+            k.KIND_TRUE_KEYWORD, k.KIND_FALSE_KEYWORD, k.KIND_NULL_KEYWORD, k.KIND_NUMERIC_LITERAL => {
+                return
+            }
+            k.KIND_STRING_LITERAL => {
+                if (!is_double_quoted_string(p.factory, value_expression)) {
+                    const span = get_error_span_for_node(p.factory, p.source_text, value_expression)
+                    p.append_diagnostic(diag.new_diagnostic(&p.diags, p.a, source_file, span, m.STRING_LITERAL_WITH_DOUBLE_QUOTES_EXPECTED, NO_ARGS[0..]))
+                }
+                return
+            }
+            k.KIND_PREFIX_UNARY_EXPRESSION => {
+                const e = p.factory.prefix_unary_expression(value_expression)
+                if (e.operator == k.KIND_MINUS_TOKEN and p.factory.kind(e.operand) == k.KIND_NUMERIC_LITERAL) {
+                    return
+                }
+                // not valid JSON syntax
+            }
+            k.KIND_OBJECT_LITERAL_EXPRESSION => {
+                p.validate_json_object_literal(source_file, value_expression)
+                return
+            }
+            k.KIND_ARRAY_LITERAL_EXPRESSION => {
+                const elements = p.factory.array_literal_expression(value_expression).elements
+                var i: i64 = 0
+                while (i < p.factory.node_list_len(elements)) {
+                    const element = p.factory.node_list_nodes(elements)[i]
+                    p.validate_json_value(source_file, element)
+                    i = i + 1
+                }
+                return
+            }
+            else => {}
+        }
+        const span = get_error_span_for_node(p.factory, p.source_text, value_expression)
+        p.append_diagnostic(diag.new_diagnostic(&p.diags, p.a, source_file, span, m.PROPERTY_VALUE_CAN_ONLY_BE_STRING_LITERAL_NUMERIC_LITERAL_TRUE_FALSE_NULL_OBJECT_LITERAL_OR_ARRAY_LITERAL, NO_ARGS[0..]))
     }
 
-    fn validate_json_object_literal(inout self: Parser, source_file: ast.NodeId, node: ast.NodeId) void {
-        _ = source_file
-        _ = node
-        @panic("not ported: validateJsonObjectLiteral")
+    // validateJsonObjectLiteral validates properties of a JSON object literal.
+    fn validate_json_object_literal(inout p: Parser, source_file: ast.NodeId, node: ast.NodeId) void {
+        const properties = p.factory.object_literal_expression(node).properties
+        var i: i64 = 0
+        while (i < p.factory.node_list_len(properties)) {
+            const element = p.factory.node_list_nodes(properties)[i]
+            i = i + 1
+            if (p.factory.kind(element) != k.KIND_PROPERTY_ASSIGNMENT) {
+                const span = get_error_span_for_node(p.factory, p.source_text, element)
+                p.append_diagnostic(diag.new_diagnostic(&p.diags, p.a, source_file, span, m.PROPERTY_ASSIGNMENT_EXPECTED, NO_ARGS[0..]))
+                continue
+            }
+            const name = p.factory.name(element)
+            if (name != ast.NODE_ID_NONE and !is_double_quoted_string(p.factory, name)) {
+                const span = get_error_span_for_node(p.factory, p.source_text, name)
+                p.append_diagnostic(diag.new_diagnostic(&p.diags, p.a, source_file, span, m.STRING_LITERAL_WITH_DOUBLE_QUOTES_EXPECTED, NO_ARGS[0..]))
+            }
+            p.validate_json_value(source_file, p.factory.property_assignment(element).initializer)
+        }
     }
 
-    fn initialize_state(inout self: Parser, opts: parseoptions.SourceFileParseOptions, source_text: str, script_kind: scriptkind.ScriptKind) void {
-        _ = opts
-        _ = source_text
-        _ = script_kind
-        @panic("not ported: initializeState")
+    fn initialize_state(inout p: Parser, opts: parseoptions.SourceFileParseOptions, source_text: str, script_kind: scriptkind.ScriptKind) void {
+        if (script_kind == scriptkind.SCRIPT_KIND_UNKNOWN) {
+            const message = p.a.concat("ScriptKind must be specified when parsing source file: ", opts.file_name.as_string())
+            @panic(message)
+        }
+
+        p.opts = opts
+        p.source_text = source_text
+        p.script_kind = script_kind
+        p.language_variant = utilities.get_language_variant(p.script_kind)
+        switch (p.script_kind) {
+            scriptkind.SCRIPT_KIND_JS, scriptkind.SCRIPT_KIND_JSX => {
+                p.context_flags = nf.NODE_FLAGS_JAVA_SCRIPT_FILE
+            }
+            scriptkind.SCRIPT_KIND_JSON => {
+                p.context_flags = nf.NODE_FLAGS_JAVA_SCRIPT_FILE | nf.NODE_FLAGS_JSON_FILE
+            }
+            else => {
+                p.context_flags = nf.NODE_FLAGS_NONE
+            }
+        }
+        p.scanner.set_text(p.a, p.source_text)
+        // Go's SetOnError(p.scanError): the scanner keeps its errors, and
+        // report_scan_errors hands them to scan_error after each scan.
+        p.scanner.set_record_errors(true)
+        p.scanner.set_language_variant(p.language_variant)
     }
 
-    fn scan_error(inout self: Parser, message: msgs.Message, pos: i64, length: i64, args: []str) void {
-        _ = message
-        _ = pos
-        _ = length
-        _ = args
-        @panic("not ported: scanError")
+    fn scan_error(inout p: Parser, message: msgs.Message, pos: i64, length: i64, args: []str) void {
+        _ = p.parse_error_at_range(core_text.new_text_range(pos, pos + length), message, args)
     }
 
-    fn parse_error_at(inout self: Parser, pos: i64, end: i64, message: msgs.Message, args: []str) diag.DiagnosticId {
-        _ = pos
-        _ = end
-        _ = message
-        _ = args
-        @panic("not ported: parseErrorAt")
+    // The scanner's errors since the last call, in order, as Go's onError
+    // callback would have reported them.
+    fn report_scan_errors(inout p: Parser) void {
+        if (@len(p.scanner.errors) == 0) {
+            return
+        }
+        var errors: Buf(scanner.ScanError) = .empty
+        defer p.a.free(errors)
+        while (p.a.pop(&p.scanner.errors)) |e| {
+            p.a.push(&errors, e)
+        }
+        var i = @len(errors) - 1
+        while (i >= 0) {
+            const e = errors[i]
+            if (e.has_arg) {
+                p.scan_error(e.message, e.pos, e.length, [_]str{ e.arg }[0..])
+            } else {
+                p.scan_error(e.message, e.pos, e.length, NO_ARGS[0..])
+            }
+            i = i - 1
+        }
     }
 
-    fn parse_error_at_current_token(inout self: Parser, message: msgs.Message, args: []str) diag.DiagnosticId {
-        _ = message
-        _ = args
-        @panic("not ported: parseErrorAtCurrentToken")
+    fn parse_error_at(inout p: Parser, pos: i64, end: i64, message: msgs.Message, args: []str) diag.DiagnosticId {
+        return p.parse_error_at_range(core_text.new_text_range(pos, end), message, args)
     }
 
-    fn parse_error_at_range(inout self: Parser, loc: core_text.TextRange, message: msgs.Message, args: []str) diag.DiagnosticId {
-        _ = loc
-        _ = message
-        _ = args
-        @panic("not ported: parseErrorAtRange")
+    fn parse_error_at_current_token(inout p: Parser, message: msgs.Message, args: []str) diag.DiagnosticId {
+        return p.parse_error_at_range(p.scanner.token_range(), message, args)
     }
 
-    fn mark(inout self: Parser) ParserState {
-        @panic("not ported: mark")
+    fn parse_error_at_range(inout p: Parser, loc: core_text.TextRange, message: msgs.Message, args: []str) diag.DiagnosticId {
+        // Don't report another error if it would just be at the same location as the last error
+        var result = diag.DIAGNOSTIC_ID_NONE
+        if (@len(p.diagnostics) == 0 or p.diags.pos(p.diagnostics[@len(p.diagnostics) - 1]) != loc.pos()) {
+            result = diag.new_diagnostic(&p.diags, p.a, ast.NODE_ID_NONE, loc, message, args)
+            p.a.push(&p.diagnostics, result)
+        }
+        p.has_parse_error = true
+        return result
     }
 
-    fn rewind(inout self: Parser, state: ParserState) void {
-        _ = state
-        @panic("not ported: rewind")
+    fn append_diagnostic(inout p: Parser, d: diag.DiagnosticId) void {
+        p.a.push(&p.diagnostics, d)
     }
 
-    fn look_ahead(inout self: Parser, callback: fn(inout Parser) bool) bool {
-        _ = callback
-        @panic("not ported: lookAhead")
+    fn mark(inout p: Parser) ParserState {
+        return ParserState{
+            .scanner_state = p.scanner.mark(),
+            .context_flags = p.context_flags,
+            .diagnostics_len = @len(p.diagnostics),
+            .js_diagnostics_len = @len(p.js_diagnostics),
+            .jsdoc_infos_len = @len(p.jsdoc_infos),
+            .reparsed_clones_len = @len(p.reparsed_clones),
+            .statement_has_await_identifier = p.statement_has_await_identifier,
+            .has_parse_error = p.has_parse_error,
+        }
     }
 
-    fn next_token(inout self: Parser) k.Kind {
-        @panic("not ported: nextToken")
+    fn rewind(inout p: Parser, state: ParserState) void {
+        p.scanner.rewind(p.a, state.scanner_state)
+        p.token = p.scanner.token()
+        p.context_flags = state.context_flags
+        p.a.resize(&p.diagnostics, state.diagnostics_len, diag.DIAGNOSTIC_ID_NONE)
+        p.a.resize(&p.js_diagnostics, state.js_diagnostics_len, diag.DIAGNOSTIC_ID_NONE)
+        while (@len(p.jsdoc_infos) > state.jsdoc_infos_len) {
+            if (p.a.pop(&p.jsdoc_infos)) |info| {
+                p.a.free(info)
+            }
+        }
+        p.a.resize(&p.reparsed_clones, state.reparsed_clones_len, ast.NODE_ID_NONE)
+        p.statement_has_await_identifier = state.statement_has_await_identifier
+        p.has_parse_error = state.has_parse_error
     }
 
-    fn next_token_without_check(inout self: Parser) k.Kind {
-        @panic("not ported: nextTokenWithoutCheck")
+    fn look_ahead(inout p: Parser, callback: fn(inout Parser) bool) bool {
+        const state = p.mark()
+        const result = callback(&p)
+        p.rewind(state)
+        return result
     }
 
-    fn next_token_jsdoc(inout self: Parser) k.Kind {
-        @panic("not ported: nextTokenJSDoc")
+    fn next_token(inout p: Parser) k.Kind {
+        // if the keyword had an escape
+        if (ast.is_keyword_kind(p.token) and (p.scanner.has_unicode_escape() or p.scanner.has_extended_unicode_escape())) {
+            // issue a parse error for the escape
+            _ = p.parse_error_at_current_token(m.KEYWORDS_CANNOT_CONTAIN_ESCAPE_CHARACTERS, NO_ARGS[0..])
+        }
+        p.token = p.scanner.scan(p.a)
+        p.report_scan_errors()
+        return p.token
     }
 
-    fn next_jsdoc_comment_text_token(inout self: Parser, in_backticks: bool) k.Kind {
-        _ = in_backticks
-        @panic("not ported: nextJSDocCommentTextToken")
+    fn next_token_without_check(inout p: Parser) k.Kind {
+        p.token = p.scanner.scan(p.a)
+        p.report_scan_errors()
+        return p.token
     }
 
-    fn node_pos(inout self: Parser) i64 {
-        @panic("not ported: nodePos")
+    fn next_token_jsdoc(inout p: Parser) k.Kind {
+        p.token = p.scanner.scan_jsdoc_token(p.a)
+        p.report_scan_errors()
+        return p.token
     }
 
-    fn has_preceding_line_break(inout self: Parser) bool {
-        @panic("not ported: hasPrecedingLineBreak")
+    fn next_jsdoc_comment_text_token(inout p: Parser, in_backticks: bool) k.Kind {
+        p.token = p.scanner.scan_jsdoc_comment_text_token(p.a, in_backticks)
+        p.report_scan_errors()
+        return p.token
     }
 
-    fn jsdoc_scanner_info(inout self: Parser) JsdocScannerInfo {
-        @panic("not ported: jsdocScannerInfo")
+    fn node_pos(inout p: Parser) i64 {
+        return p.scanner.token_full_start()
     }
 
-    fn parse_source_file_worker(inout self: Parser) ast.NodeId {
-        @panic("not ported: parseSourceFileWorker")
+    fn has_preceding_line_break(inout p: Parser) bool {
+        return p.scanner.has_preceding_line_break()
     }
 
-    fn finish_source_file(inout self: Parser, result: ast.NodeId, is_declaration_file: bool) void {
-        _ = result
-        _ = is_declaration_file
-        @panic("not ported: finishSourceFile")
+    fn jsdoc_scanner_info(inout p: Parser) JsdocScannerInfo {
+        if (!p.scanner.has_preceding_jsdoc_comment()) {
+            return 0
+        }
+        var info = JSDOC_SCANNER_INFO_HAS_JSDOC
+        if (p.scanner.has_preceding_jsdoc_with_deprecated_tag()) {
+            info = info | JSDOC_SCANNER_INFO_HAS_DEPRECATED
+        }
+        if (p.scanner.has_preceding_jsdoc_with_see_or_link()) {
+            info = info | JSDOC_SCANNER_INFO_HAS_SEE_OR_LINK
+        }
+        return info
+    }
+
+    fn parse_source_file_worker(inout p: Parser) ast.NodeId {
+        const is_declaration_file = p.opts.file_name.is_declaration_file()
+        if (is_declaration_file) {
+            p.context_flags = p.context_flags | nf.NODE_FLAGS_AMBIENT
+        }
+        const pos = p.node_pos()
+        var statements = p.parse_list_index(PC_SOURCE_ELEMENTS, Parser.parse_toplevel_statement)
+        defer p.a.free(statements)
+        const end = p.node_pos()
+        const end_jsdoc = p.jsdoc_scanner_info()
+        const eof = p.parse_token_node()
+        jsdoc_file.with_jsdoc(&p, eof, end_jsdoc)
+        if (p.factory.kind(eof) != k.KIND_END_OF_FILE) {
+            @panic("Expected end of file token from scanner.")
+        }
+        if (@len(p.reparse_list) != 0) {
+            for (p.reparse_list) |n| {
+                p.a.push(&statements, n)
+            }
+            p.a.resize(&p.reparse_list, 0, ast.NODE_ID_NONE)
+        }
+        const list = p.new_node_list(core_text.new_text_range(pos, end), statements[0..])
+        var node = p.finish_node(hand.new_source_file(&p.factory, p.a, p.opts, p.source_text, list, eof), pos)
+        p.finish_source_file(node, is_declaration_file)
+        const data = p.factory.source_file(node)
+        if (!data.is_declaration_file and data.external_module_indicator != ast.NODE_ID_NONE and @len(p.possible_await_spans) > 0) {
+            const reparse = p.finish_node(p.reparse_top_level_await(node), pos)
+            if (node != reparse) {
+                node = reparse
+                p.finish_source_file(node, is_declaration_file)
+            }
+        }
+        // not ported yet: collectExternalModuleReferences (references.go)
+        if (ast_util.is_in_js_file(p.factory, node)) {
+            const span = attach_file_to_diagnostics(&p.diags, p.a, p.js_diagnostics[0..], node)
+            hand.set_source_file_js_diagnostics(&p.factory, node, span)
+        }
+        return node
+    }
+
+    fn finish_source_file(inout p: Parser, result: ast.NodeId, is_declaration_file: bool) void {
+        // not ported yet: CommentDirectives, getCommentPragmas and
+        // processPragmasIntoFields (pragmas)
+        const diagnostics_span = attach_file_to_diagnostics(&p.diags, p.a, p.diagnostics[0..], result)
+        hand.set_source_file_diagnostics(&p.factory, result, diagnostics_span)
+        const jsdoc_span = attach_file_to_diagnostics(&p.diags, p.a, p.jsdoc_diagnostics[0..], result)
+        hand.set_source_file_jsdoc_diagnostics(&p.factory, result, jsdoc_span)
+        const i = p.factory.data_idx(result)
+        p.factory.source_file_data[i].is_declaration_file = is_declaration_file
+        p.factory.source_file_data[i].language_variant = p.language_variant
+        p.factory.source_file_data[i].script_kind = p.script_kind
+        p.factory.set_flags(result, p.factory.flags(result) | p.source_flags)
+        p.factory.source_file_data[i].node_count = p.factory.node_count()
+        p.factory.source_file_data[i].text_count = p.factory.text_count()
+        p.factory.source_file_data[i].identifier_count = p.identifier_count
+        // not ported yet: SetJSDocCache(createJSDocCache()) (JSDoc)
+        // For non-JS files, enable lazy JSDoc parsing on demand
+        if (!p.is_java_script()) {
+            hand.set_source_file_has_lazy_jsdoc(&p.factory, result, true)
+        }
+        ast_util.sort_by_node_positions(p.factory, &p.reparsed_clones)
+        const clones = p.factory.new_node_list(p.a, p.reparsed_clones[0..])
+        p.factory.source_file_data[i].reparsed_clones = clones
+        parseoptions.set_external_module_indicator(&p.factory, p.a, result, p.opts.external_module_indicator_options)
     }
 
     // createJSDocCache: ported with the part that uses it.
 
-    fn parse_toplevel_statement(inout self: Parser, i: i64) ast.NodeId {
-        _ = i
-        @panic("not ported: parseToplevelStatement")
+    fn parse_toplevel_statement(inout p: Parser, i: i64) ast.NodeId {
+        p.statement_has_await_identifier = false
+        const statement = p.parse_statement()
+        // Reparsed nodes (e.g. JSDoc @typedef) produced while parsing this statement are inserted
+        // into the statement list before this statement, so account for them when recording the
+        // statement's index for possibleAwaitSpans.
+        const index = i + @len(p.reparse_list)
+        if (p.statement_has_await_identifier and p.factory.flags(statement) & nf.NODE_FLAGS_AWAIT_CONTEXT == 0) {
+            const n = @len(p.possible_await_spans)
+            if (n == 0 or p.possible_await_spans[n - 1] != index) {
+                p.a.push(&p.possible_await_spans, index)
+                p.a.push(&p.possible_await_spans, index + 1)
+            } else {
+                p.possible_await_spans[n - 1] = index + 1
+            }
+        }
+        return statement
     }
 
-    fn reparse_top_level_await(inout self: Parser, source_file: ast.NodeId) ast.NodeId {
+    fn reparse_top_level_await(inout p: Parser, source_file: ast.NodeId) ast.NodeId {
         _ = source_file
         @panic("not ported: reparseTopLevelAwait")
     }
 
-    fn parse_list_index(inout self: Parser, kind: ParsingContext, parse_element: fn(inout Parser, i64) ast.NodeId) Buf(ast.NodeId) {
+    fn parse_list_index(inout p: Parser, kind: ParsingContext, parse_element: fn(inout Parser, i64) ast.NodeId) Buf(ast.NodeId) {
         _ = kind
         _ = parse_element
         @panic("not ported: parseListIndex")
     }
 
-    fn parse_list(inout self: Parser, kind: ParsingContext, parse_element: fn(inout Parser) ast.NodeId) ast.NodeListId {
+    fn parse_list(inout p: Parser, kind: ParsingContext, parse_element: fn(inout Parser) ast.NodeId) ast.NodeListId {
         _ = kind
         _ = parse_element
         @panic("not ported: parseList")
     }
 
-    fn parse_delimited_list(inout self: Parser, kind: ParsingContext, parse_element: fn(inout Parser) ast.NodeId) ast.NodeListId {
+    fn parse_delimited_list(inout p: Parser, kind: ParsingContext, parse_element: fn(inout Parser) ast.NodeId) ast.NodeListId {
         _ = kind
         _ = parse_element
         @panic("not ported: parseDelimitedList")
     }
 
-    fn parse_bracketed_list(inout self: Parser, kind: ParsingContext, parse_element: fn(inout Parser) ast.NodeId, opening: k.Kind, closing: k.Kind) ast.NodeListId {
+    fn parse_bracketed_list(inout p: Parser, kind: ParsingContext, parse_element: fn(inout Parser) ast.NodeId, opening: k.Kind, closing: k.Kind) ast.NodeListId {
         _ = kind
         _ = parse_element
         _ = opening
@@ -299,45 +582,45 @@ const Parser = struct {
         @panic("not ported: parseBracketedList")
     }
 
-    fn parse_empty_node_list(inout self: Parser) ast.NodeListId {
+    fn parse_empty_node_list(inout p: Parser) ast.NodeListId {
         @panic("not ported: parseEmptyNodeList")
     }
 
-    fn create_missing_list(inout self: Parser) ast.NodeListId {
+    fn create_missing_list(inout p: Parser) ast.NodeListId {
         @panic("not ported: createMissingList")
     }
 
-    fn abort_parsing_list_or_move_to_next_token(inout self: Parser, kind: ParsingContext) bool {
+    fn abort_parsing_list_or_move_to_next_token(inout p: Parser, kind: ParsingContext) bool {
         _ = kind
         @panic("not ported: abortParsingListOrMoveToNextToken")
     }
 
-    fn is_in_some_parsing_context(inout self: Parser) bool {
+    fn is_in_some_parsing_context(inout p: Parser) bool {
         @panic("not ported: isInSomeParsingContext")
     }
 
-    fn parsing_context_errors(inout self: Parser, context: ParsingContext) void {
+    fn parsing_context_errors(inout p: Parser, context: ParsingContext) void {
         _ = context
         @panic("not ported: parsingContextErrors")
     }
 
-    fn is_list_element(inout self: Parser, parsing_context: ParsingContext, in_error_recovery: bool) bool {
+    fn is_list_element(inout p: Parser, parsing_context: ParsingContext, in_error_recovery: bool) bool {
         _ = parsing_context
         _ = in_error_recovery
         @panic("not ported: isListElement")
     }
 
-    fn is_list_terminator(inout self: Parser, kind: ParsingContext) bool {
+    fn is_list_terminator(inout p: Parser, kind: ParsingContext) bool {
         _ = kind
         @panic("not ported: isListTerminator")
     }
 
-    fn parse_expected_jsdoc(inout self: Parser, kind: k.Kind) bool {
+    fn parse_expected_jsdoc(inout p: Parser, kind: k.Kind) bool {
         _ = kind
         @panic("not ported: parseExpectedJSDoc")
     }
 
-    fn parse_expected_matching_brackets(inout self: Parser, open_kind: k.Kind, close_kind: k.Kind, open_parsed: bool, open_position: i64) void {
+    fn parse_expected_matching_brackets(inout p: Parser, open_kind: k.Kind, close_kind: k.Kind, open_parsed: bool, open_position: i64) void {
         _ = open_kind
         _ = close_kind
         _ = open_parsed
@@ -345,246 +628,246 @@ const Parser = struct {
         @panic("not ported: parseExpectedMatchingBrackets")
     }
 
-    fn parse_optional(inout self: Parser, token: k.Kind) bool {
+    fn parse_optional(inout p: Parser, token: k.Kind) bool {
         _ = token
         @panic("not ported: parseOptional")
     }
 
-    fn parse_expected(inout self: Parser, kind: k.Kind) bool {
+    fn parse_expected(inout p: Parser, kind: k.Kind) bool {
         _ = kind
         @panic("not ported: parseExpected")
     }
 
-    fn parse_expected_without_advancing(inout self: Parser, kind: k.Kind) bool {
+    fn parse_expected_without_advancing(inout p: Parser, kind: k.Kind) bool {
         _ = kind
         @panic("not ported: parseExpectedWithoutAdvancing")
     }
 
-    fn parse_expected_with_diagnostic(inout self: Parser, kind: k.Kind, message: msgs.Message, should_advance: bool) bool {
+    fn parse_expected_with_diagnostic(inout p: Parser, kind: k.Kind, message: msgs.Message, should_advance: bool) bool {
         _ = kind
         _ = message
         _ = should_advance
         @panic("not ported: parseExpectedWithDiagnostic")
     }
 
-    fn parse_token_node(inout self: Parser) ast.NodeId {
+    fn parse_token_node(inout p: Parser) ast.NodeId {
         @panic("not ported: parseTokenNode")
     }
 
-    fn parse_expected_token(inout self: Parser, kind: k.Kind) ast.NodeId {
+    fn parse_expected_token(inout p: Parser, kind: k.Kind) ast.NodeId {
         _ = kind
         @panic("not ported: parseExpectedToken")
     }
 
-    fn parse_optional_token(inout self: Parser, kind: k.Kind) ast.NodeId {
+    fn parse_optional_token(inout p: Parser, kind: k.Kind) ast.NodeId {
         _ = kind
         @panic("not ported: parseOptionalToken")
     }
 
-    fn parse_expected_token_jsdoc(inout self: Parser, kind: k.Kind) ast.NodeId {
+    fn parse_expected_token_jsdoc(inout p: Parser, kind: k.Kind) ast.NodeId {
         _ = kind
         @panic("not ported: parseExpectedTokenJSDoc")
     }
 
-    fn parse_optional_token_jsdoc(inout self: Parser, kind: k.Kind) ast.NodeId {
+    fn parse_optional_token_jsdoc(inout p: Parser, kind: k.Kind) ast.NodeId {
         _ = kind
         @panic("not ported: parseOptionalTokenJSDoc")
     }
 
-    fn parse_statement(inout self: Parser) ast.NodeId {
+    fn parse_statement(inout p: Parser) ast.NodeId {
         @panic("not ported: parseStatement")
     }
 
-    fn parse_declaration(inout self: Parser) ast.NodeId {
+    fn parse_declaration(inout p: Parser) ast.NodeId {
         @panic("not ported: parseDeclaration")
     }
 
-    fn parse_declaration_worker(inout self: Parser, pos: i64, jsdoc: JsdocScannerInfo, modifiers: ast.NodeListId) ast.NodeId {
+    fn parse_declaration_worker(inout p: Parser, pos: i64, jsdoc: JsdocScannerInfo, modifiers: ast.NodeListId) ast.NodeId {
         _ = pos
         _ = jsdoc
         _ = modifiers
         @panic("not ported: parseDeclarationWorker")
     }
 
-    fn is_let_declaration(inout self: Parser) bool {
+    fn is_let_declaration(inout p: Parser) bool {
         @panic("not ported: isLetDeclaration")
     }
 
-    fn next_token_is_binding_identifier_or_start_of_destructuring(inout self: Parser) bool {
+    fn next_token_is_binding_identifier_or_start_of_destructuring(inout p: Parser) bool {
         @panic("not ported: nextTokenIsBindingIdentifierOrStartOfDestructuring")
     }
 
-    fn parse_block(inout self: Parser, ignore_missing_open_brace: bool, diagnostic_message: msgs.Message) ast.NodeId {
+    fn parse_block(inout p: Parser, ignore_missing_open_brace: bool, diagnostic_message: msgs.Message) ast.NodeId {
         _ = ignore_missing_open_brace
         _ = diagnostic_message
         @panic("not ported: parseBlock")
     }
 
-    fn parse_empty_statement(inout self: Parser) ast.NodeId {
+    fn parse_empty_statement(inout p: Parser) ast.NodeId {
         @panic("not ported: parseEmptyStatement")
     }
 
-    fn parse_if_statement(inout self: Parser) ast.NodeId {
+    fn parse_if_statement(inout p: Parser) ast.NodeId {
         @panic("not ported: parseIfStatement")
     }
 
-    fn parse_do_statement(inout self: Parser) ast.NodeId {
+    fn parse_do_statement(inout p: Parser) ast.NodeId {
         @panic("not ported: parseDoStatement")
     }
 
-    fn parse_while_statement(inout self: Parser) ast.NodeId {
+    fn parse_while_statement(inout p: Parser) ast.NodeId {
         @panic("not ported: parseWhileStatement")
     }
 
-    fn parse_for_or_for_in_or_for_of_statement(inout self: Parser) ast.NodeId {
+    fn parse_for_or_for_in_or_for_of_statement(inout p: Parser) ast.NodeId {
         @panic("not ported: parseForOrForInOrForOfStatement")
     }
 
-    fn parse_break_statement(inout self: Parser) ast.NodeId {
+    fn parse_break_statement(inout p: Parser) ast.NodeId {
         @panic("not ported: parseBreakStatement")
     }
 
-    fn parse_continue_statement(inout self: Parser) ast.NodeId {
+    fn parse_continue_statement(inout p: Parser) ast.NodeId {
         @panic("not ported: parseContinueStatement")
     }
 
-    fn parse_identifier_unless_at_semicolon(inout self: Parser) ast.NodeId {
+    fn parse_identifier_unless_at_semicolon(inout p: Parser) ast.NodeId {
         @panic("not ported: parseIdentifierUnlessAtSemicolon")
     }
 
-    fn parse_return_statement(inout self: Parser) ast.NodeId {
+    fn parse_return_statement(inout p: Parser) ast.NodeId {
         @panic("not ported: parseReturnStatement")
     }
 
-    fn parse_with_statement(inout self: Parser) ast.NodeId {
+    fn parse_with_statement(inout p: Parser) ast.NodeId {
         @panic("not ported: parseWithStatement")
     }
 
-    fn parse_case_clause(inout self: Parser) ast.NodeId {
+    fn parse_case_clause(inout p: Parser) ast.NodeId {
         @panic("not ported: parseCaseClause")
     }
 
-    fn parse_default_clause(inout self: Parser) ast.NodeId {
+    fn parse_default_clause(inout p: Parser) ast.NodeId {
         @panic("not ported: parseDefaultClause")
     }
 
-    fn parse_case_or_default_clause(inout self: Parser) ast.NodeId {
+    fn parse_case_or_default_clause(inout p: Parser) ast.NodeId {
         @panic("not ported: parseCaseOrDefaultClause")
     }
 
-    fn parse_case_block(inout self: Parser) ast.NodeId {
+    fn parse_case_block(inout p: Parser) ast.NodeId {
         @panic("not ported: parseCaseBlock")
     }
 
-    fn parse_switch_statement(inout self: Parser) ast.NodeId {
+    fn parse_switch_statement(inout p: Parser) ast.NodeId {
         @panic("not ported: parseSwitchStatement")
     }
 
-    fn parse_throw_statement(inout self: Parser) ast.NodeId {
+    fn parse_throw_statement(inout p: Parser) ast.NodeId {
         @panic("not ported: parseThrowStatement")
     }
 
-    fn parse_try_statement(inout self: Parser) ast.NodeId {
+    fn parse_try_statement(inout p: Parser) ast.NodeId {
         @panic("not ported: parseTryStatement")
     }
 
-    fn parse_catch_clause(inout self: Parser) ast.NodeId {
+    fn parse_catch_clause(inout p: Parser) ast.NodeId {
         @panic("not ported: parseCatchClause")
     }
 
-    fn parse_debugger_statement(inout self: Parser) ast.NodeId {
+    fn parse_debugger_statement(inout p: Parser) ast.NodeId {
         @panic("not ported: parseDebuggerStatement")
     }
 
-    fn parse_expression_or_labeled_statement(inout self: Parser) ast.NodeId {
+    fn parse_expression_or_labeled_statement(inout p: Parser) ast.NodeId {
         @panic("not ported: parseExpressionOrLabeledStatement")
     }
 
-    fn parse_variable_statement(inout self: Parser, pos: i64, jsdoc: JsdocScannerInfo, modifiers: ast.NodeListId) ast.NodeId {
+    fn parse_variable_statement(inout p: Parser, pos: i64, jsdoc: JsdocScannerInfo, modifiers: ast.NodeListId) ast.NodeId {
         _ = pos
         _ = jsdoc
         _ = modifiers
         @panic("not ported: parseVariableStatement")
     }
 
-    fn parse_variable_declaration_list(inout self: Parser, in_for_statement_initializer: bool) ast.NodeId {
+    fn parse_variable_declaration_list(inout p: Parser, in_for_statement_initializer: bool) ast.NodeId {
         _ = in_for_statement_initializer
         @panic("not ported: parseVariableDeclarationList")
     }
 
-    fn next_is_identifier_and_close_paren(inout self: Parser) bool {
+    fn next_is_identifier_and_close_paren(inout p: Parser) bool {
         @panic("not ported: nextIsIdentifierAndCloseParen")
     }
 
-    fn next_token_is_identifier(inout self: Parser) bool {
+    fn next_token_is_identifier(inout p: Parser) bool {
         @panic("not ported: nextTokenIsIdentifier")
     }
 
-    fn parse_variable_declaration(inout self: Parser) ast.NodeId {
+    fn parse_variable_declaration(inout p: Parser) ast.NodeId {
         @panic("not ported: parseVariableDeclaration")
     }
 
-    fn parse_variable_declaration_allow_exclamation(inout self: Parser) ast.NodeId {
+    fn parse_variable_declaration_allow_exclamation(inout p: Parser) ast.NodeId {
         @panic("not ported: parseVariableDeclarationAllowExclamation")
     }
 
-    fn parse_variable_declaration_worker(inout self: Parser, allow_exclamation: bool) ast.NodeId {
+    fn parse_variable_declaration_worker(inout p: Parser, allow_exclamation: bool) ast.NodeId {
         _ = allow_exclamation
         @panic("not ported: parseVariableDeclarationWorker")
     }
 
-    fn parse_identifier_or_pattern(inout self: Parser) ast.NodeId {
+    fn parse_identifier_or_pattern(inout p: Parser) ast.NodeId {
         @panic("not ported: parseIdentifierOrPattern")
     }
 
-    fn parse_identifier_or_pattern_with_diagnostic(inout self: Parser, private_identifier_diagnostic_message: msgs.Message) ast.NodeId {
+    fn parse_identifier_or_pattern_with_diagnostic(inout p: Parser, private_identifier_diagnostic_message: msgs.Message) ast.NodeId {
         _ = private_identifier_diagnostic_message
         @panic("not ported: parseIdentifierOrPatternWithDiagnostic")
     }
 
-    fn parse_array_binding_pattern(inout self: Parser) ast.NodeId {
+    fn parse_array_binding_pattern(inout p: Parser) ast.NodeId {
         @panic("not ported: parseArrayBindingPattern")
     }
 
-    fn parse_array_binding_element(inout self: Parser) ast.NodeId {
+    fn parse_array_binding_element(inout p: Parser) ast.NodeId {
         @panic("not ported: parseArrayBindingElement")
     }
 
-    fn parse_object_binding_pattern(inout self: Parser) ast.NodeId {
+    fn parse_object_binding_pattern(inout p: Parser) ast.NodeId {
         @panic("not ported: parseObjectBindingPattern")
     }
 
-    fn parse_object_binding_element(inout self: Parser) ast.NodeId {
+    fn parse_object_binding_element(inout p: Parser) ast.NodeId {
         @panic("not ported: parseObjectBindingElement")
     }
 
-    fn parse_initializer(inout self: Parser) ast.NodeId {
+    fn parse_initializer(inout p: Parser) ast.NodeId {
         @panic("not ported: parseInitializer")
     }
 
-    fn parse_type_annotation(inout self: Parser) ast.NodeId {
+    fn parse_type_annotation(inout p: Parser) ast.NodeId {
         @panic("not ported: parseTypeAnnotation")
     }
 
-    fn parse_function_declaration(inout self: Parser, pos: i64, jsdoc: JsdocScannerInfo, modifiers: ast.NodeListId) ast.NodeId {
+    fn parse_function_declaration(inout p: Parser, pos: i64, jsdoc: JsdocScannerInfo, modifiers: ast.NodeListId) ast.NodeId {
         _ = pos
         _ = jsdoc
         _ = modifiers
         @panic("not ported: parseFunctionDeclaration")
     }
 
-    fn parse_class_declaration(inout self: Parser, pos: i64, jsdoc: JsdocScannerInfo, modifiers: ast.NodeListId) ast.NodeId {
+    fn parse_class_declaration(inout p: Parser, pos: i64, jsdoc: JsdocScannerInfo, modifiers: ast.NodeListId) ast.NodeId {
         _ = pos
         _ = jsdoc
         _ = modifiers
         @panic("not ported: parseClassDeclaration")
     }
 
-    fn parse_class_expression(inout self: Parser) ast.NodeId {
+    fn parse_class_expression(inout p: Parser) ast.NodeId {
         @panic("not ported: parseClassExpression")
     }
 
-    fn parse_class_declaration_or_expression(inout self: Parser, pos: i64, jsdoc: JsdocScannerInfo, modifiers: ast.NodeListId, kind: k.Kind) ast.NodeId {
+    fn parse_class_declaration_or_expression(inout p: Parser, pos: i64, jsdoc: JsdocScannerInfo, modifiers: ast.NodeListId, kind: k.Kind) ast.NodeId {
         _ = pos
         _ = jsdoc
         _ = modifiers
@@ -592,71 +875,71 @@ const Parser = struct {
         @panic("not ported: parseClassDeclarationOrExpression")
     }
 
-    fn parse_name_of_class_declaration_or_expression(inout self: Parser) ast.NodeId {
+    fn parse_name_of_class_declaration_or_expression(inout p: Parser) ast.NodeId {
         @panic("not ported: parseNameOfClassDeclarationOrExpression")
     }
 
-    fn is_implements_clause(inout self: Parser) bool {
+    fn is_implements_clause(inout p: Parser) bool {
         @panic("not ported: isImplementsClause")
     }
 
-    fn parse_heritage_clauses(inout self: Parser, is_interface: bool) ast.NodeListId {
+    fn parse_heritage_clauses(inout p: Parser, is_interface: bool) ast.NodeListId {
         _ = is_interface
         @panic("not ported: parseHeritageClauses")
     }
 
-    fn parse_heritage_clause(inout self: Parser, is_interface: bool) ast.NodeId {
+    fn parse_heritage_clause(inout p: Parser, is_interface: bool) ast.NodeId {
         _ = is_interface
         @panic("not ported: parseHeritageClause")
     }
 
-    fn parse_type_heritage_clause_element(inout self: Parser) ast.NodeId {
+    fn parse_type_heritage_clause_element(inout p: Parser) ast.NodeId {
         @panic("not ported: parseTypeHeritageClauseElement")
     }
 
-    fn convert_entity_name_expression_to_entity_name(inout self: Parser, node: ast.NodeId) ast.NodeId {
+    fn convert_entity_name_expression_to_entity_name(inout p: Parser, node: ast.NodeId) ast.NodeId {
         _ = node
         @panic("not ported: convertEntityNameExpressionToEntityName")
     }
 
-    fn parse_expression_with_type_arguments(inout self: Parser) ast.NodeId {
+    fn parse_expression_with_type_arguments(inout p: Parser) ast.NodeId {
         @panic("not ported: parseExpressionWithTypeArguments")
     }
 
-    fn parse_class_element(inout self: Parser) ast.NodeId {
+    fn parse_class_element(inout p: Parser) ast.NodeId {
         @panic("not ported: parseClassElement")
     }
 
-    fn parse_class_static_block_declaration(inout self: Parser, pos: i64, jsdoc: JsdocScannerInfo, modifiers: ast.NodeListId) ast.NodeId {
+    fn parse_class_static_block_declaration(inout p: Parser, pos: i64, jsdoc: JsdocScannerInfo, modifiers: ast.NodeListId) ast.NodeId {
         _ = pos
         _ = jsdoc
         _ = modifiers
         @panic("not ported: parseClassStaticBlockDeclaration")
     }
 
-    fn parse_class_static_block_body(inout self: Parser) ast.NodeId {
+    fn parse_class_static_block_body(inout p: Parser) ast.NodeId {
         @panic("not ported: parseClassStaticBlockBody")
     }
 
-    fn try_parse_constructor_declaration(inout self: Parser, pos: i64, jsdoc: JsdocScannerInfo, modifiers: ast.NodeListId) ast.NodeId {
+    fn try_parse_constructor_declaration(inout p: Parser, pos: i64, jsdoc: JsdocScannerInfo, modifiers: ast.NodeListId) ast.NodeId {
         _ = pos
         _ = jsdoc
         _ = modifiers
         @panic("not ported: tryParseConstructorDeclaration")
     }
 
-    fn next_token_is_open_paren(inout self: Parser) bool {
+    fn next_token_is_open_paren(inout p: Parser) bool {
         @panic("not ported: nextTokenIsOpenParen")
     }
 
-    fn parse_property_or_method_declaration(inout self: Parser, pos: i64, jsdoc: JsdocScannerInfo, modifiers: ast.NodeListId) ast.NodeId {
+    fn parse_property_or_method_declaration(inout p: Parser, pos: i64, jsdoc: JsdocScannerInfo, modifiers: ast.NodeListId) ast.NodeId {
         _ = pos
         _ = jsdoc
         _ = modifiers
         @panic("not ported: parsePropertyOrMethodDeclaration")
     }
 
-    fn parse_method_declaration(inout self: Parser, pos: i64, jsdoc: JsdocScannerInfo, modifiers: ast.NodeListId, asterisk_token: ast.NodeId, name: ast.NodeId, question_token: ast.NodeId, diagnostic_message: msgs.Message) ast.NodeId {
+    fn parse_method_declaration(inout p: Parser, pos: i64, jsdoc: JsdocScannerInfo, modifiers: ast.NodeListId, asterisk_token: ast.NodeId, name: ast.NodeId, question_token: ast.NodeId, diagnostic_message: msgs.Message) ast.NodeId {
         _ = pos
         _ = jsdoc
         _ = modifiers
@@ -667,7 +950,7 @@ const Parser = struct {
         @panic("not ported: parseMethodDeclaration")
     }
 
-    fn parse_property_declaration(inout self: Parser, pos: i64, jsdoc: JsdocScannerInfo, modifiers: ast.NodeListId, name: ast.NodeId, question_token: ast.NodeId) ast.NodeId {
+    fn parse_property_declaration(inout p: Parser, pos: i64, jsdoc: JsdocScannerInfo, modifiers: ast.NodeListId, name: ast.NodeId, question_token: ast.NodeId) ast.NodeId {
         _ = pos
         _ = jsdoc
         _ = modifiers
@@ -676,73 +959,73 @@ const Parser = struct {
         @panic("not ported: parsePropertyDeclaration")
     }
 
-    fn parse_semicolon_after_property_name(inout self: Parser, name: ast.NodeId, type_node: ast.NodeId, initializer: ast.NodeId) void {
+    fn parse_semicolon_after_property_name(inout p: Parser, name: ast.NodeId, type_node: ast.NodeId, initializer: ast.NodeId) void {
         _ = name
         _ = type_node
         _ = initializer
         @panic("not ported: parseSemicolonAfterPropertyName")
     }
 
-    fn parse_error_for_missing_semicolon_after(inout self: Parser, node: ast.NodeId) void {
+    fn parse_error_for_missing_semicolon_after(inout p: Parser, node: ast.NodeId) void {
         _ = node
         @panic("not ported: parseErrorForMissingSemicolonAfter")
     }
 
-    fn parse_error_for_invalid_name(inout self: Parser, name_diagnostic: msgs.Message, blank_diagnostic: msgs.Message, token_if_blank_name: k.Kind) void {
+    fn parse_error_for_invalid_name(inout p: Parser, name_diagnostic: msgs.Message, blank_diagnostic: msgs.Message, token_if_blank_name: k.Kind) void {
         _ = name_diagnostic
         _ = blank_diagnostic
         _ = token_if_blank_name
         @panic("not ported: parseErrorForInvalidName")
     }
 
-    fn parse_interface_declaration(inout self: Parser, pos: i64, jsdoc: JsdocScannerInfo, modifiers: ast.NodeListId) ast.NodeId {
+    fn parse_interface_declaration(inout p: Parser, pos: i64, jsdoc: JsdocScannerInfo, modifiers: ast.NodeListId) ast.NodeId {
         _ = pos
         _ = jsdoc
         _ = modifiers
         @panic("not ported: parseInterfaceDeclaration")
     }
 
-    fn parse_type_alias_declaration(inout self: Parser, pos: i64, jsdoc: JsdocScannerInfo, modifiers: ast.NodeListId) ast.NodeId {
+    fn parse_type_alias_declaration(inout p: Parser, pos: i64, jsdoc: JsdocScannerInfo, modifiers: ast.NodeListId) ast.NodeId {
         _ = pos
         _ = jsdoc
         _ = modifiers
         @panic("not ported: parseTypeAliasDeclaration")
     }
 
-    fn next_is_not_dot(inout self: Parser) bool {
+    fn next_is_not_dot(inout p: Parser) bool {
         @panic("not ported: nextIsNotDot")
     }
 
-    fn parse_enum_member(inout self: Parser) ast.NodeId {
+    fn parse_enum_member(inout p: Parser) ast.NodeId {
         @panic("not ported: parseEnumMember")
     }
 
-    fn parse_enum_declaration(inout self: Parser, pos: i64, jsdoc: JsdocScannerInfo, modifiers: ast.NodeListId) ast.NodeId {
+    fn parse_enum_declaration(inout p: Parser, pos: i64, jsdoc: JsdocScannerInfo, modifiers: ast.NodeListId) ast.NodeId {
         _ = pos
         _ = jsdoc
         _ = modifiers
         @panic("not ported: parseEnumDeclaration")
     }
 
-    fn parse_module_declaration(inout self: Parser, pos: i64, jsdoc: JsdocScannerInfo, modifiers: ast.NodeListId) ast.NodeId {
+    fn parse_module_declaration(inout p: Parser, pos: i64, jsdoc: JsdocScannerInfo, modifiers: ast.NodeListId) ast.NodeId {
         _ = pos
         _ = jsdoc
         _ = modifiers
         @panic("not ported: parseModuleDeclaration")
     }
 
-    fn parse_ambient_external_module_declaration(inout self: Parser, pos: i64, jsdoc: JsdocScannerInfo, modifiers: ast.NodeListId) ast.NodeId {
+    fn parse_ambient_external_module_declaration(inout p: Parser, pos: i64, jsdoc: JsdocScannerInfo, modifiers: ast.NodeListId) ast.NodeId {
         _ = pos
         _ = jsdoc
         _ = modifiers
         @panic("not ported: parseAmbientExternalModuleDeclaration")
     }
 
-    fn parse_module_block(inout self: Parser) ast.NodeId {
+    fn parse_module_block(inout p: Parser) ast.NodeId {
         @panic("not ported: parseModuleBlock")
     }
 
-    fn parse_module_or_namespace_declaration(inout self: Parser, pos: i64, jsdoc: JsdocScannerInfo, modifiers: ast.NodeListId, nested: bool, keyword: k.Kind) ast.NodeId {
+    fn parse_module_or_namespace_declaration(inout p: Parser, pos: i64, jsdoc: JsdocScannerInfo, modifiers: ast.NodeListId, nested: bool, keyword: k.Kind) ast.NodeId {
         _ = pos
         _ = jsdoc
         _ = modifiers
@@ -751,34 +1034,34 @@ const Parser = struct {
         @panic("not ported: parseModuleOrNamespaceDeclaration")
     }
 
-    fn parse_import_declaration_or_import_equals_declaration(inout self: Parser, pos: i64, jsdoc: JsdocScannerInfo, modifiers: ast.NodeListId) ast.NodeId {
+    fn parse_import_declaration_or_import_equals_declaration(inout p: Parser, pos: i64, jsdoc: JsdocScannerInfo, modifiers: ast.NodeListId) ast.NodeId {
         _ = pos
         _ = jsdoc
         _ = modifiers
         @panic("not ported: parseImportDeclarationOrImportEqualsDeclaration")
     }
 
-    fn next_token_is_from_keyword_or_equals_token(inout self: Parser) bool {
+    fn next_token_is_from_keyword_or_equals_token(inout p: Parser) bool {
         @panic("not ported: nextTokenIsFromKeywordOrEqualsToken")
     }
 
-    fn should_parse_import_phase_modifier(inout self: Parser) bool {
+    fn should_parse_import_phase_modifier(inout p: Parser) bool {
         @panic("not ported: shouldParseImportPhaseModifier")
     }
 
-    fn current_import_phase_modifier(inout self: Parser) k.Kind {
+    fn current_import_phase_modifier(inout p: Parser) k.Kind {
         @panic("not ported: currentImportPhaseModifier")
     }
 
-    fn token_after_import_definitely_produces_import_declaration(inout self: Parser) bool {
+    fn token_after_import_definitely_produces_import_declaration(inout p: Parser) bool {
         @panic("not ported: tokenAfterImportDefinitelyProducesImportDeclaration")
     }
 
-    fn token_after_imported_identifier_allows_import_equals_declaration(inout self: Parser) bool {
+    fn token_after_imported_identifier_allows_import_equals_declaration(inout p: Parser) bool {
         @panic("not ported: tokenAfterImportedIdentifierAllowsImportEqualsDeclaration")
     }
 
-    fn parse_import_equals_declaration(inout self: Parser, pos: i64, jsdoc: JsdocScannerInfo, modifiers: ast.NodeListId, identifier: ast.NodeId, is_type_only: bool) ast.NodeId {
+    fn parse_import_equals_declaration(inout p: Parser, pos: i64, jsdoc: JsdocScannerInfo, modifiers: ast.NodeListId, identifier: ast.NodeId, is_type_only: bool) ast.NodeId {
         _ = pos
         _ = jsdoc
         _ = modifiers
@@ -787,19 +1070,19 @@ const Parser = struct {
         @panic("not ported: parseImportEqualsDeclaration")
     }
 
-    fn parse_module_reference(inout self: Parser) ast.NodeId {
+    fn parse_module_reference(inout p: Parser) ast.NodeId {
         @panic("not ported: parseModuleReference")
     }
 
-    fn parse_external_module_reference(inout self: Parser) ast.NodeId {
+    fn parse_external_module_reference(inout p: Parser) ast.NodeId {
         @panic("not ported: parseExternalModuleReference")
     }
 
-    fn parse_module_specifier(inout self: Parser) ast.NodeId {
+    fn parse_module_specifier(inout p: Parser) ast.NodeId {
         @panic("not ported: parseModuleSpecifier")
     }
 
-    fn try_parse_import_clause(inout self: Parser, identifier: ast.NodeId, pos: i64, phase_modifier: k.Kind, skip_jsdoc_leading_asterisks: bool) ast.NodeId {
+    fn try_parse_import_clause(inout p: Parser, identifier: ast.NodeId, pos: i64, phase_modifier: k.Kind, skip_jsdoc_leading_asterisks: bool) ast.NodeId {
         _ = identifier
         _ = pos
         _ = phase_modifier
@@ -807,7 +1090,7 @@ const Parser = struct {
         @panic("not ported: tryParseImportClause")
     }
 
-    fn parse_import_clause(inout self: Parser, identifier: ast.NodeId, pos: i64, phase_modifier: k.Kind, skip_jsdoc_leading_asterisks: bool) ast.NodeId {
+    fn parse_import_clause(inout p: Parser, identifier: ast.NodeId, pos: i64, phase_modifier: k.Kind, skip_jsdoc_leading_asterisks: bool) ast.NodeId {
         _ = identifier
         _ = pos
         _ = phase_modifier
@@ -815,327 +1098,327 @@ const Parser = struct {
         @panic("not ported: parseImportClause")
     }
 
-    fn parse_namespace_import(inout self: Parser) ast.NodeId {
+    fn parse_namespace_import(inout p: Parser) ast.NodeId {
         @panic("not ported: parseNamespaceImport")
     }
 
-    fn parse_named_imports(inout self: Parser) ast.NodeId {
+    fn parse_named_imports(inout p: Parser) ast.NodeId {
         @panic("not ported: parseNamedImports")
     }
 
-    fn parse_import_specifier(inout self: Parser) ast.NodeId {
+    fn parse_import_specifier(inout p: Parser) ast.NodeId {
         @panic("not ported: parseImportSpecifier")
     }
 
-    fn parse_import_or_export_specifier(inout self: Parser, kind: k.Kind) ImportOrExportSpecifier {
+    fn parse_import_or_export_specifier(inout p: Parser, kind: k.Kind) ImportOrExportSpecifier {
         _ = kind
         @panic("not ported: parseImportOrExportSpecifier")
     }
 
-    fn can_parse_module_export_name(inout self: Parser) bool {
+    fn can_parse_module_export_name(inout p: Parser) bool {
         @panic("not ported: canParseModuleExportName")
     }
 
-    fn parse_module_export_name(inout self: Parser, disallow_keywords: bool) ModuleExportName {
+    fn parse_module_export_name(inout p: Parser, disallow_keywords: bool) ModuleExportName {
         _ = disallow_keywords
         @panic("not ported: parseModuleExportName")
     }
 
-    fn try_parse_import_attributes(inout self: Parser) ast.NodeId {
+    fn try_parse_import_attributes(inout p: Parser) ast.NodeId {
         @panic("not ported: tryParseImportAttributes")
     }
 
-    fn parse_export_assignment(inout self: Parser, pos: i64, jsdoc: JsdocScannerInfo, modifiers: ast.NodeListId) ast.NodeId {
+    fn parse_export_assignment(inout p: Parser, pos: i64, jsdoc: JsdocScannerInfo, modifiers: ast.NodeListId) ast.NodeId {
         _ = pos
         _ = jsdoc
         _ = modifiers
         @panic("not ported: parseExportAssignment")
     }
 
-    fn parse_namespace_export_declaration(inout self: Parser, pos: i64, jsdoc: JsdocScannerInfo, modifiers: ast.NodeListId) ast.NodeId {
+    fn parse_namespace_export_declaration(inout p: Parser, pos: i64, jsdoc: JsdocScannerInfo, modifiers: ast.NodeListId) ast.NodeId {
         _ = pos
         _ = jsdoc
         _ = modifiers
         @panic("not ported: parseNamespaceExportDeclaration")
     }
 
-    fn parse_export_declaration(inout self: Parser, pos: i64, jsdoc: JsdocScannerInfo, modifiers: ast.NodeListId) ast.NodeId {
+    fn parse_export_declaration(inout p: Parser, pos: i64, jsdoc: JsdocScannerInfo, modifiers: ast.NodeListId) ast.NodeId {
         _ = pos
         _ = jsdoc
         _ = modifiers
         @panic("not ported: parseExportDeclaration")
     }
 
-    fn parse_namespace_export(inout self: Parser, pos: i64) ast.NodeId {
+    fn parse_namespace_export(inout p: Parser, pos: i64) ast.NodeId {
         _ = pos
         @panic("not ported: parseNamespaceExport")
     }
 
-    fn parse_named_exports(inout self: Parser) ast.NodeId {
+    fn parse_named_exports(inout p: Parser) ast.NodeId {
         @panic("not ported: parseNamedExports")
     }
 
-    fn parse_export_specifier(inout self: Parser) ast.NodeId {
+    fn parse_export_specifier(inout p: Parser) ast.NodeId {
         @panic("not ported: parseExportSpecifier")
     }
 
-    fn parse_type(inout self: Parser) ast.NodeId {
+    fn parse_type(inout p: Parser) ast.NodeId {
         @panic("not ported: parseType")
     }
 
-    fn parse_union_type_or_higher(inout self: Parser) ast.NodeId {
+    fn parse_union_type_or_higher(inout p: Parser) ast.NodeId {
         @panic("not ported: parseUnionTypeOrHigher")
     }
 
-    fn parse_intersection_type_or_higher(inout self: Parser) ast.NodeId {
+    fn parse_intersection_type_or_higher(inout p: Parser) ast.NodeId {
         @panic("not ported: parseIntersectionTypeOrHigher")
     }
 
-    fn parse_union_or_intersection_type(inout self: Parser, operator: k.Kind, parse_constituent_type: fn(inout Parser) ast.NodeId) ast.NodeId {
+    fn parse_union_or_intersection_type(inout p: Parser, operator: k.Kind, parse_constituent_type: fn(inout Parser) ast.NodeId) ast.NodeId {
         _ = operator
         _ = parse_constituent_type
         @panic("not ported: parseUnionOrIntersectionType")
     }
 
-    fn create_union_or_intersection_type_node(inout self: Parser, operator: k.Kind, types: ast.NodeListId) ast.NodeId {
+    fn create_union_or_intersection_type_node(inout p: Parser, operator: k.Kind, types: ast.NodeListId) ast.NodeId {
         _ = operator
         _ = types
         @panic("not ported: createUnionOrIntersectionTypeNode")
     }
 
-    fn parse_type_operator_or_higher(inout self: Parser) ast.NodeId {
+    fn parse_type_operator_or_higher(inout p: Parser) ast.NodeId {
         @panic("not ported: parseTypeOperatorOrHigher")
     }
 
-    fn parse_type_operator(inout self: Parser, operator: k.Kind) ast.NodeId {
+    fn parse_type_operator(inout p: Parser, operator: k.Kind) ast.NodeId {
         _ = operator
         @panic("not ported: parseTypeOperator")
     }
 
-    fn parse_infer_type(inout self: Parser) ast.NodeId {
+    fn parse_infer_type(inout p: Parser) ast.NodeId {
         @panic("not ported: parseInferType")
     }
 
-    fn parse_type_parameter_of_infer_type(inout self: Parser) ast.NodeId {
+    fn parse_type_parameter_of_infer_type(inout p: Parser) ast.NodeId {
         @panic("not ported: parseTypeParameterOfInferType")
     }
 
-    fn try_parse_constraint_of_infer_type(inout self: Parser) ast.NodeId {
+    fn try_parse_constraint_of_infer_type(inout p: Parser) ast.NodeId {
         @panic("not ported: tryParseConstraintOfInferType")
     }
 
-    fn parse_postfix_type_or_higher(inout self: Parser) ast.NodeId {
+    fn parse_postfix_type_or_higher(inout p: Parser) ast.NodeId {
         @panic("not ported: parsePostfixTypeOrHigher")
     }
 
-    fn next_is_start_of_type(inout self: Parser) bool {
+    fn next_is_start_of_type(inout p: Parser) bool {
         @panic("not ported: nextIsStartOfType")
     }
 
-    fn parse_non_array_type(inout self: Parser) ast.NodeId {
+    fn parse_non_array_type(inout p: Parser) ast.NodeId {
         @panic("not ported: parseNonArrayType")
     }
 
-    fn parse_keyword_type_node(inout self: Parser) ast.NodeId {
+    fn parse_keyword_type_node(inout p: Parser) ast.NodeId {
         @panic("not ported: parseKeywordTypeNode")
     }
 
-    fn parse_this_type_node(inout self: Parser) ast.NodeId {
+    fn parse_this_type_node(inout p: Parser) ast.NodeId {
         @panic("not ported: parseThisTypeNode")
     }
 
-    fn parse_this_type_predicate(inout self: Parser, lhs: ast.NodeId) ast.NodeId {
+    fn parse_this_type_predicate(inout p: Parser, lhs: ast.NodeId) ast.NodeId {
         _ = lhs
         @panic("not ported: parseThisTypePredicate")
     }
 
-    fn parse_jsdoc_all_type(inout self: Parser) ast.NodeId {
+    fn parse_jsdoc_all_type(inout p: Parser) ast.NodeId {
         @panic("not ported: parseJSDocAllType")
     }
 
-    fn parse_jsdoc_non_nullable_type(inout self: Parser) ast.NodeId {
+    fn parse_jsdoc_non_nullable_type(inout p: Parser) ast.NodeId {
         @panic("not ported: parseJSDocNonNullableType")
     }
 
-    fn parse_jsdoc_nullable_type(inout self: Parser) ast.NodeId {
+    fn parse_jsdoc_nullable_type(inout p: Parser) ast.NodeId {
         @panic("not ported: parseJSDocNullableType")
     }
 
-    fn parse_jsdoc_type(inout self: Parser) ast.NodeId {
+    fn parse_jsdoc_type(inout p: Parser) ast.NodeId {
         @panic("not ported: parseJSDocType")
     }
 
-    fn parse_literal_type_node(inout self: Parser, negative: bool) ast.NodeId {
+    fn parse_literal_type_node(inout p: Parser, negative: bool) ast.NodeId {
         _ = negative
         @panic("not ported: parseLiteralTypeNode")
     }
 
-    fn parse_type_reference(inout self: Parser) ast.NodeId {
+    fn parse_type_reference(inout p: Parser) ast.NodeId {
         @panic("not ported: parseTypeReference")
     }
 
-    fn parse_entity_name_of_type_reference(inout self: Parser) ast.NodeId {
+    fn parse_entity_name_of_type_reference(inout p: Parser) ast.NodeId {
         @panic("not ported: parseEntityNameOfTypeReference")
     }
 
-    fn parse_entity_name(inout self: Parser, allow_reserved_words: bool, allow_private_name: bool, diagnostic_message: msgs.Message) ast.NodeId {
+    fn parse_entity_name(inout p: Parser, allow_reserved_words: bool, allow_private_name: bool, diagnostic_message: msgs.Message) ast.NodeId {
         _ = allow_reserved_words
         _ = allow_private_name
         _ = diagnostic_message
         @panic("not ported: parseEntityName")
     }
 
-    fn parse_right_side_of_dot(inout self: Parser, allow_identifier_names: bool, allow_private_identifiers: bool, allow_unicode_escape_sequence_in_identifier_name: bool) ast.NodeId {
+    fn parse_right_side_of_dot(inout p: Parser, allow_identifier_names: bool, allow_private_identifiers: bool, allow_unicode_escape_sequence_in_identifier_name: bool) ast.NodeId {
         _ = allow_identifier_names
         _ = allow_private_identifiers
         _ = allow_unicode_escape_sequence_in_identifier_name
         @panic("not ported: parseRightSideOfDot")
     }
 
-    fn new_identifier(inout self: Parser, text: str) ast.NodeId {
+    fn new_identifier(inout p: Parser, text: str) ast.NodeId {
         _ = text
         @panic("not ported: newIdentifier")
     }
 
-    fn create_missing_identifier(inout self: Parser) ast.NodeId {
+    fn create_missing_identifier(inout p: Parser) ast.NodeId {
         @panic("not ported: createMissingIdentifier")
     }
 
-    fn parse_private_identifier(inout self: Parser) ast.NodeId {
+    fn parse_private_identifier(inout p: Parser) ast.NodeId {
         @panic("not ported: parsePrivateIdentifier")
     }
 
-    fn re_scan_less_than_token(inout self: Parser) k.Kind {
+    fn re_scan_less_than_token(inout p: Parser) k.Kind {
         @panic("not ported: reScanLessThanToken")
     }
 
-    fn re_scan_greater_than_token(inout self: Parser) k.Kind {
+    fn re_scan_greater_than_token(inout p: Parser) k.Kind {
         @panic("not ported: reScanGreaterThanToken")
     }
 
-    fn re_scan_slash_token(inout self: Parser) k.Kind {
+    fn re_scan_slash_token(inout p: Parser) k.Kind {
         @panic("not ported: reScanSlashToken")
     }
 
-    fn re_scan_template_token(inout self: Parser, is_tagged_template: bool) k.Kind {
+    fn re_scan_template_token(inout p: Parser, is_tagged_template: bool) k.Kind {
         _ = is_tagged_template
         @panic("not ported: reScanTemplateToken")
     }
 
-    fn parse_type_arguments_of_type_reference(inout self: Parser) ast.NodeListId {
+    fn parse_type_arguments_of_type_reference(inout p: Parser) ast.NodeListId {
         @panic("not ported: parseTypeArgumentsOfTypeReference")
     }
 
-    fn parse_type_arguments(inout self: Parser) ast.NodeListId {
+    fn parse_type_arguments(inout p: Parser) ast.NodeListId {
         @panic("not ported: parseTypeArguments")
     }
 
-    fn next_is_start_of_type_of_import_type(inout self: Parser) bool {
+    fn next_is_start_of_type_of_import_type(inout p: Parser) bool {
         @panic("not ported: nextIsStartOfTypeOfImportType")
     }
 
-    fn parse_import_type(inout self: Parser) ast.NodeId {
+    fn parse_import_type(inout p: Parser) ast.NodeId {
         @panic("not ported: parseImportType")
     }
 
-    fn parse_import_attribute(inout self: Parser) ast.NodeId {
+    fn parse_import_attribute(inout p: Parser) ast.NodeId {
         @panic("not ported: parseImportAttribute")
     }
 
-    fn parse_import_attributes(inout self: Parser, token: k.Kind, skip_keyword: bool) ast.NodeId {
+    fn parse_import_attributes(inout p: Parser, token: k.Kind, skip_keyword: bool) ast.NodeId {
         _ = token
         _ = skip_keyword
         @panic("not ported: parseImportAttributes")
     }
 
-    fn parse_type_query(inout self: Parser) ast.NodeId {
+    fn parse_type_query(inout p: Parser) ast.NodeId {
         @panic("not ported: parseTypeQuery")
     }
 
-    fn next_is_start_of_mapped_type(inout self: Parser) bool {
+    fn next_is_start_of_mapped_type(inout p: Parser) bool {
         @panic("not ported: nextIsStartOfMappedType")
     }
 
-    fn parse_mapped_type(inout self: Parser) ast.NodeId {
+    fn parse_mapped_type(inout p: Parser) ast.NodeId {
         @panic("not ported: parseMappedType")
     }
 
-    fn parse_mapped_type_parameter(inout self: Parser) ast.NodeId {
+    fn parse_mapped_type_parameter(inout p: Parser) ast.NodeId {
         @panic("not ported: parseMappedTypeParameter")
     }
 
-    fn parse_type_member(inout self: Parser) ast.NodeId {
+    fn parse_type_member(inout p: Parser) ast.NodeId {
         @panic("not ported: parseTypeMember")
     }
 
-    fn next_token_is_open_paren_or_less_than(inout self: Parser) bool {
+    fn next_token_is_open_paren_or_less_than(inout p: Parser) bool {
         @panic("not ported: nextTokenIsOpenParenOrLessThan")
     }
 
-    fn parse_signature_member(inout self: Parser, kind: k.Kind) ast.NodeId {
+    fn parse_signature_member(inout p: Parser, kind: k.Kind) ast.NodeId {
         _ = kind
         @panic("not ported: parseSignatureMember")
     }
 
-    fn parse_type_parameters(inout self: Parser) ast.NodeListId {
+    fn parse_type_parameters(inout p: Parser) ast.NodeListId {
         @panic("not ported: parseTypeParameters")
     }
 
-    fn parse_type_parameter(inout self: Parser) ast.NodeId {
+    fn parse_type_parameter(inout p: Parser) ast.NodeId {
         @panic("not ported: parseTypeParameter")
     }
 
-    fn parse_parameters(inout self: Parser, flags: ParseFlags) ast.NodeListId {
+    fn parse_parameters(inout p: Parser, flags: ParseFlags) ast.NodeListId {
         _ = flags
         @panic("not ported: parseParameters")
     }
 
-    fn parse_parameters_worker(inout self: Parser, flags: ParseFlags, allow_ambiguity: bool) ast.NodeListId {
+    fn parse_parameters_worker(inout p: Parser, flags: ParseFlags, allow_ambiguity: bool) ast.NodeListId {
         _ = flags
         _ = allow_ambiguity
         @panic("not ported: parseParametersWorker")
     }
 
-    fn parse_parameter(inout self: Parser) ast.NodeId {
+    fn parse_parameter(inout p: Parser) ast.NodeId {
         @panic("not ported: parseParameter")
     }
 
-    fn parse_parameter_ex(inout self: Parser, in_outer_await_context: bool, allow_ambiguity: bool) ast.NodeId {
+    fn parse_parameter_ex(inout p: Parser, in_outer_await_context: bool, allow_ambiguity: bool) ast.NodeId {
         _ = in_outer_await_context
         _ = allow_ambiguity
         @panic("not ported: parseParameterEx")
     }
 
-    fn is_parameter_name_start(inout self: Parser) bool {
+    fn is_parameter_name_start(inout p: Parser) bool {
         @panic("not ported: isParameterNameStart")
     }
 
-    fn parse_name_of_parameter(inout self: Parser, modifiers: ast.NodeListId) ast.NodeId {
+    fn parse_name_of_parameter(inout p: Parser, modifiers: ast.NodeListId) ast.NodeId {
         _ = modifiers
         @panic("not ported: parseNameOfParameter")
     }
 
-    fn parse_return_type(inout self: Parser, return_token: k.Kind, is_type: bool) ast.NodeId {
+    fn parse_return_type(inout p: Parser, return_token: k.Kind, is_type: bool) ast.NodeId {
         _ = return_token
         _ = is_type
         @panic("not ported: parseReturnType")
     }
 
-    fn should_parse_return_type(inout self: Parser, return_token: k.Kind, is_type: bool) bool {
+    fn should_parse_return_type(inout p: Parser, return_token: k.Kind, is_type: bool) bool {
         _ = return_token
         _ = is_type
         @panic("not ported: shouldParseReturnType")
     }
 
-    fn parse_type_or_type_predicate(inout self: Parser) ast.NodeId {
+    fn parse_type_or_type_predicate(inout p: Parser) ast.NodeId {
         @panic("not ported: parseTypeOrTypePredicate")
     }
 
-    fn parse_type_member_semicolon(inout self: Parser) void {
+    fn parse_type_member_semicolon(inout p: Parser) void {
         @panic("not ported: parseTypeMemberSemicolon")
     }
 
-    fn parse_accessor_declaration(inout self: Parser, pos: i64, jsdoc: JsdocScannerInfo, modifiers: ast.NodeListId, kind: k.Kind, flags: ParseFlags) ast.NodeId {
+    fn parse_accessor_declaration(inout p: Parser, pos: i64, jsdoc: JsdocScannerInfo, modifiers: ast.NodeListId, kind: k.Kind, flags: ParseFlags) ast.NodeId {
         _ = pos
         _ = jsdoc
         _ = modifiers
@@ -1144,314 +1427,314 @@ const Parser = struct {
         @panic("not ported: parseAccessorDeclaration")
     }
 
-    fn parse_property_name(inout self: Parser) ast.NodeId {
+    fn parse_property_name(inout p: Parser) ast.NodeId {
         @panic("not ported: parsePropertyName")
     }
 
-    fn parse_property_name_worker(inout self: Parser, allow_computed_property_names: bool) ast.NodeId {
+    fn parse_property_name_worker(inout p: Parser, allow_computed_property_names: bool) ast.NodeId {
         _ = allow_computed_property_names
         @panic("not ported: parsePropertyNameWorker")
     }
 
-    fn parse_computed_property_name(inout self: Parser) ast.NodeId {
+    fn parse_computed_property_name(inout p: Parser) ast.NodeId {
         @panic("not ported: parseComputedPropertyName")
     }
 
-    fn parse_function_block_or_semicolon(inout self: Parser, flags: ParseFlags, diagnostic_message: msgs.Message) ast.NodeId {
+    fn parse_function_block_or_semicolon(inout p: Parser, flags: ParseFlags, diagnostic_message: msgs.Message) ast.NodeId {
         _ = flags
         _ = diagnostic_message
         @panic("not ported: parseFunctionBlockOrSemicolon")
     }
 
-    fn parse_function_block(inout self: Parser, flags: ParseFlags, diagnostic_message: msgs.Message) ast.NodeId {
+    fn parse_function_block(inout p: Parser, flags: ParseFlags, diagnostic_message: msgs.Message) ast.NodeId {
         _ = flags
         _ = diagnostic_message
         @panic("not ported: parseFunctionBlock")
     }
 
-    fn is_index_signature(inout self: Parser) bool {
+    fn is_index_signature(inout p: Parser) bool {
         @panic("not ported: isIndexSignature")
     }
 
-    fn next_is_unambiguously_index_signature(inout self: Parser) bool {
+    fn next_is_unambiguously_index_signature(inout p: Parser) bool {
         @panic("not ported: nextIsUnambiguouslyIndexSignature")
     }
 
-    fn parse_index_signature_declaration(inout self: Parser, pos: i64, jsdoc: JsdocScannerInfo, modifiers: ast.NodeListId) ast.NodeId {
+    fn parse_index_signature_declaration(inout p: Parser, pos: i64, jsdoc: JsdocScannerInfo, modifiers: ast.NodeListId) ast.NodeId {
         _ = pos
         _ = jsdoc
         _ = modifiers
         @panic("not ported: parseIndexSignatureDeclaration")
     }
 
-    fn parse_property_or_method_signature(inout self: Parser, pos: i64, jsdoc: JsdocScannerInfo, modifiers: ast.NodeListId) ast.NodeId {
+    fn parse_property_or_method_signature(inout p: Parser, pos: i64, jsdoc: JsdocScannerInfo, modifiers: ast.NodeListId) ast.NodeId {
         _ = pos
         _ = jsdoc
         _ = modifiers
         @panic("not ported: parsePropertyOrMethodSignature")
     }
 
-    fn parse_type_literal(inout self: Parser) ast.NodeId {
+    fn parse_type_literal(inout p: Parser) ast.NodeId {
         @panic("not ported: parseTypeLiteral")
     }
 
-    fn parse_object_type_members(inout self: Parser) ast.NodeListId {
+    fn parse_object_type_members(inout p: Parser) ast.NodeListId {
         @panic("not ported: parseObjectTypeMembers")
     }
 
-    fn parse_tuple_type(inout self: Parser) ast.NodeId {
+    fn parse_tuple_type(inout p: Parser) ast.NodeId {
         @panic("not ported: parseTupleType")
     }
 
-    fn parse_tuple_element_name_or_tuple_element_type(inout self: Parser) ast.NodeId {
+    fn parse_tuple_element_name_or_tuple_element_type(inout p: Parser) ast.NodeId {
         @panic("not ported: parseTupleElementNameOrTupleElementType")
     }
 
-    fn scan_start_of_named_tuple_element(inout self: Parser) bool {
+    fn scan_start_of_named_tuple_element(inout p: Parser) bool {
         @panic("not ported: scanStartOfNamedTupleElement")
     }
 
-    fn next_token_is_colon_or_question_colon(inout self: Parser) bool {
+    fn next_token_is_colon_or_question_colon(inout p: Parser) bool {
         @panic("not ported: nextTokenIsColonOrQuestionColon")
     }
 
-    fn parse_tuple_element_type(inout self: Parser) ast.NodeId {
+    fn parse_tuple_element_type(inout p: Parser) ast.NodeId {
         @panic("not ported: parseTupleElementType")
     }
 
-    fn parse_parenthesized_type(inout self: Parser) ast.NodeId {
+    fn parse_parenthesized_type(inout p: Parser) ast.NodeId {
         @panic("not ported: parseParenthesizedType")
     }
 
-    fn parse_asserts_type_predicate(inout self: Parser) ast.NodeId {
+    fn parse_asserts_type_predicate(inout p: Parser) ast.NodeId {
         @panic("not ported: parseAssertsTypePredicate")
     }
 
-    fn parse_template_type(inout self: Parser) ast.NodeId {
+    fn parse_template_type(inout p: Parser) ast.NodeId {
         @panic("not ported: parseTemplateType")
     }
 
-    fn parse_template_head(inout self: Parser, is_tagged_template: bool) ast.NodeId {
+    fn parse_template_head(inout p: Parser, is_tagged_template: bool) ast.NodeId {
         _ = is_tagged_template
         @panic("not ported: parseTemplateHead")
     }
 
-    fn get_template_literal_raw_text(inout self: Parser, end_length: i64) str {
+    fn get_template_literal_raw_text(inout p: Parser, end_length: i64) str {
         _ = end_length
         @panic("not ported: getTemplateLiteralRawText")
     }
 
-    fn parse_template_type_spans(inout self: Parser) ast.NodeListId {
+    fn parse_template_type_spans(inout p: Parser) ast.NodeListId {
         @panic("not ported: parseTemplateTypeSpans")
     }
 
-    fn parse_template_type_span(inout self: Parser) ast.NodeId {
+    fn parse_template_type_span(inout p: Parser) ast.NodeId {
         @panic("not ported: parseTemplateTypeSpan")
     }
 
-    fn parse_literal_of_template_span(inout self: Parser, is_tagged_template: bool) ast.NodeId {
+    fn parse_literal_of_template_span(inout p: Parser, is_tagged_template: bool) ast.NodeId {
         _ = is_tagged_template
         @panic("not ported: parseLiteralOfTemplateSpan")
     }
 
-    fn parse_template_middle_or_tail(inout self: Parser) ast.NodeId {
+    fn parse_template_middle_or_tail(inout p: Parser) ast.NodeId {
         @panic("not ported: parseTemplateMiddleOrTail")
     }
 
-    fn parse_function_or_constructor_type_to_error(inout self: Parser, is_in_union_type: bool, parse_constituent_type: fn(inout Parser) ast.NodeId) ast.NodeId {
+    fn parse_function_or_constructor_type_to_error(inout p: Parser, is_in_union_type: bool, parse_constituent_type: fn(inout Parser) ast.NodeId) ast.NodeId {
         _ = is_in_union_type
         _ = parse_constituent_type
         @panic("not ported: parseFunctionOrConstructorTypeToError")
     }
 
-    fn is_start_of_function_type_or_constructor_type(inout self: Parser) bool {
+    fn is_start_of_function_type_or_constructor_type(inout p: Parser) bool {
         @panic("not ported: isStartOfFunctionTypeOrConstructorType")
     }
 
-    fn parse_function_or_constructor_type(inout self: Parser) ast.NodeId {
+    fn parse_function_or_constructor_type(inout p: Parser) ast.NodeId {
         @panic("not ported: parseFunctionOrConstructorType")
     }
 
-    fn parse_modifiers_for_constructor_type(inout self: Parser) ast.NodeListId {
+    fn parse_modifiers_for_constructor_type(inout p: Parser) ast.NodeListId {
         @panic("not ported: parseModifiersForConstructorType")
     }
 
-    fn next_token_is_new_keyword(inout self: Parser) bool {
+    fn next_token_is_new_keyword(inout p: Parser) bool {
         @panic("not ported: nextTokenIsNewKeyword")
     }
 
-    fn next_is_unambiguously_start_of_function_type(inout self: Parser) bool {
+    fn next_is_unambiguously_start_of_function_type(inout p: Parser) bool {
         @panic("not ported: nextIsUnambiguouslyStartOfFunctionType")
     }
 
-    fn skip_parameter_start(inout self: Parser) bool {
+    fn skip_parameter_start(inout p: Parser) bool {
         @panic("not ported: skipParameterStart")
     }
 
-    fn parse_modifiers(inout self: Parser) ast.NodeListId {
+    fn parse_modifiers(inout p: Parser) ast.NodeListId {
         @panic("not ported: parseModifiers")
     }
 
-    fn parse_modifiers_ex(inout self: Parser, allow_decorators: bool, permit_const_as_modifier: bool, stop_on_start_of_class_static_block: bool) ast.NodeListId {
+    fn parse_modifiers_ex(inout p: Parser, allow_decorators: bool, permit_const_as_modifier: bool, stop_on_start_of_class_static_block: bool) ast.NodeListId {
         _ = allow_decorators
         _ = permit_const_as_modifier
         _ = stop_on_start_of_class_static_block
         @panic("not ported: parseModifiersEx")
     }
 
-    fn parse_decorator(inout self: Parser) ast.NodeId {
+    fn parse_decorator(inout p: Parser) ast.NodeId {
         @panic("not ported: parseDecorator")
     }
 
-    fn parse_decorator_expression(inout self: Parser) ast.NodeId {
+    fn parse_decorator_expression(inout p: Parser) ast.NodeId {
         @panic("not ported: parseDecoratorExpression")
     }
 
-    fn try_parse_modifier(inout self: Parser, has_seen_static_modifier: bool, permit_const_as_modifier: bool, stop_on_start_of_class_static_block: bool) ast.NodeId {
+    fn try_parse_modifier(inout p: Parser, has_seen_static_modifier: bool, permit_const_as_modifier: bool, stop_on_start_of_class_static_block: bool) ast.NodeId {
         _ = has_seen_static_modifier
         _ = permit_const_as_modifier
         _ = stop_on_start_of_class_static_block
         @panic("not ported: tryParseModifier")
     }
 
-    fn parse_contextual_modifier(inout self: Parser, t: k.Kind) bool {
+    fn parse_contextual_modifier(inout p: Parser, t: k.Kind) bool {
         _ = t
         @panic("not ported: parseContextualModifier")
     }
 
-    fn parse_any_contextual_modifier(inout self: Parser) bool {
+    fn parse_any_contextual_modifier(inout p: Parser) bool {
         @panic("not ported: parseAnyContextualModifier")
     }
 
-    fn next_token_can_follow_modifier(inout self: Parser) bool {
+    fn next_token_can_follow_modifier(inout p: Parser) bool {
         @panic("not ported: nextTokenCanFollowModifier")
     }
 
-    fn next_token_can_follow_default_keyword(inout self: Parser) bool {
+    fn next_token_can_follow_default_keyword(inout p: Parser) bool {
         @panic("not ported: nextTokenCanFollowDefaultKeyword")
     }
 
-    fn next_token_is_identifier_or_keyword(inout self: Parser) bool {
+    fn next_token_is_identifier_or_keyword(inout p: Parser) bool {
         @panic("not ported: nextTokenIsIdentifierOrKeyword")
     }
 
-    fn next_token_is_identifier_or_keyword_or_greater_than(inout self: Parser) bool {
+    fn next_token_is_identifier_or_keyword_or_greater_than(inout p: Parser) bool {
         @panic("not ported: nextTokenIsIdentifierOrKeywordOrGreaterThan")
     }
 
-    fn next_token_is_identifier_or_keyword_on_same_line(inout self: Parser) bool {
+    fn next_token_is_identifier_or_keyword_on_same_line(inout p: Parser) bool {
         @panic("not ported: nextTokenIsIdentifierOrKeywordOnSameLine")
     }
 
-    fn next_token_is_identifier_or_keyword_or_literal_on_same_line(inout self: Parser) bool {
+    fn next_token_is_identifier_or_keyword_or_literal_on_same_line(inout p: Parser) bool {
         @panic("not ported: nextTokenIsIdentifierOrKeywordOrLiteralOnSameLine")
     }
 
-    fn next_token_is_class_keyword_on_same_line(inout self: Parser) bool {
+    fn next_token_is_class_keyword_on_same_line(inout p: Parser) bool {
         @panic("not ported: nextTokenIsClassKeywordOnSameLine")
     }
 
-    fn next_token_is_function_keyword_on_same_line(inout self: Parser) bool {
+    fn next_token_is_function_keyword_on_same_line(inout p: Parser) bool {
         @panic("not ported: nextTokenIsFunctionKeywordOnSameLine")
     }
 
-    fn next_token_can_follow_export_modifier(inout self: Parser) bool {
+    fn next_token_can_follow_export_modifier(inout p: Parser) bool {
         @panic("not ported: nextTokenCanFollowExportModifier")
     }
 
-    fn can_follow_export_modifier(inout self: Parser) bool {
+    fn can_follow_export_modifier(inout p: Parser) bool {
         @panic("not ported: canFollowExportModifier")
     }
 
-    fn can_follow_modifier(inout self: Parser) bool {
+    fn can_follow_modifier(inout p: Parser) bool {
         @panic("not ported: canFollowModifier")
     }
 
-    fn can_follow_get_or_set_keyword(inout self: Parser) bool {
+    fn can_follow_get_or_set_keyword(inout p: Parser) bool {
         @panic("not ported: canFollowGetOrSetKeyword")
     }
 
-    fn next_token_is_on_same_line_and_can_follow_modifier(inout self: Parser) bool {
+    fn next_token_is_on_same_line_and_can_follow_modifier(inout p: Parser) bool {
         @panic("not ported: nextTokenIsOnSameLineAndCanFollowModifier")
     }
 
-    fn next_token_is_open_brace(inout self: Parser) bool {
+    fn next_token_is_open_brace(inout p: Parser) bool {
         @panic("not ported: nextTokenIsOpenBrace")
     }
 
-    fn parse_expression(inout self: Parser) ast.NodeId {
+    fn parse_expression(inout p: Parser) ast.NodeId {
         @panic("not ported: parseExpression")
     }
 
-    fn parse_expression_allow_in(inout self: Parser) ast.NodeId {
+    fn parse_expression_allow_in(inout p: Parser) ast.NodeId {
         @panic("not ported: parseExpressionAllowIn")
     }
 
-    fn parse_assignment_expression_or_higher(inout self: Parser) ast.NodeId {
+    fn parse_assignment_expression_or_higher(inout p: Parser) ast.NodeId {
         @panic("not ported: parseAssignmentExpressionOrHigher")
     }
 
-    fn parse_assignment_expression_or_higher_worker(inout self: Parser, allow_return_type_in_arrow_function: bool) ast.NodeId {
+    fn parse_assignment_expression_or_higher_worker(inout p: Parser, allow_return_type_in_arrow_function: bool) ast.NodeId {
         _ = allow_return_type_in_arrow_function
         @panic("not ported: parseAssignmentExpressionOrHigherWorker")
     }
 
-    fn is_yield_expression(inout self: Parser) bool {
+    fn is_yield_expression(inout p: Parser) bool {
         @panic("not ported: isYieldExpression")
     }
 
-    fn parse_yield_expression(inout self: Parser) ast.NodeId {
+    fn parse_yield_expression(inout p: Parser) ast.NodeId {
         @panic("not ported: parseYieldExpression")
     }
 
-    fn is_parenthesized_arrow_function_expression(inout self: Parser) tristate.Tristate {
+    fn is_parenthesized_arrow_function_expression(inout p: Parser) tristate.Tristate {
         @panic("not ported: isParenthesizedArrowFunctionExpression")
     }
 
-    fn next_is_parenthesized_arrow_function_expression(inout self: Parser) tristate.Tristate {
+    fn next_is_parenthesized_arrow_function_expression(inout p: Parser) tristate.Tristate {
         @panic("not ported: nextIsParenthesizedArrowFunctionExpression")
     }
 
-    fn try_parse_parenthesized_arrow_function_expression(inout self: Parser, allow_return_type_in_arrow_function: bool) ast.NodeId {
+    fn try_parse_parenthesized_arrow_function_expression(inout p: Parser, allow_return_type_in_arrow_function: bool) ast.NodeId {
         _ = allow_return_type_in_arrow_function
         @panic("not ported: tryParseParenthesizedArrowFunctionExpression")
     }
 
-    fn parse_parenthesized_arrow_function_expression(inout self: Parser, allow_ambiguity: bool, allow_return_type_in_arrow_function: bool) ast.NodeId {
+    fn parse_parenthesized_arrow_function_expression(inout p: Parser, allow_ambiguity: bool, allow_return_type_in_arrow_function: bool) ast.NodeId {
         _ = allow_ambiguity
         _ = allow_return_type_in_arrow_function
         @panic("not ported: parseParenthesizedArrowFunctionExpression")
     }
 
-    fn parse_modifiers_for_arrow_function(inout self: Parser) ast.NodeListId {
+    fn parse_modifiers_for_arrow_function(inout p: Parser) ast.NodeListId {
         @panic("not ported: parseModifiersForArrowFunction")
     }
 
-    fn parse_arrow_function_expression_body(inout self: Parser, is_async: bool, allow_return_type_in_arrow_function: bool) ast.NodeId {
+    fn parse_arrow_function_expression_body(inout p: Parser, is_async: bool, allow_return_type_in_arrow_function: bool) ast.NodeId {
         _ = is_async
         _ = allow_return_type_in_arrow_function
         @panic("not ported: parseArrowFunctionExpressionBody")
     }
 
-    fn is_start_of_expression_statement(inout self: Parser) bool {
+    fn is_start_of_expression_statement(inout p: Parser) bool {
         @panic("not ported: isStartOfExpressionStatement")
     }
 
-    fn parse_possible_parenthesized_arrow_function_expression(inout self: Parser, allow_return_type_in_arrow_function: bool) ast.NodeId {
+    fn parse_possible_parenthesized_arrow_function_expression(inout p: Parser, allow_return_type_in_arrow_function: bool) ast.NodeId {
         _ = allow_return_type_in_arrow_function
         @panic("not ported: parsePossibleParenthesizedArrowFunctionExpression")
     }
 
-    fn try_parse_async_simple_arrow_function_expression(inout self: Parser, allow_return_type_in_arrow_function: bool) ast.NodeId {
+    fn try_parse_async_simple_arrow_function_expression(inout p: Parser, allow_return_type_in_arrow_function: bool) ast.NodeId {
         _ = allow_return_type_in_arrow_function
         @panic("not ported: tryParseAsyncSimpleArrowFunctionExpression")
     }
 
-    fn next_is_un_parenthesized_async_arrow_function(inout self: Parser) bool {
+    fn next_is_un_parenthesized_async_arrow_function(inout p: Parser) bool {
         @panic("not ported: nextIsUnParenthesizedAsyncArrowFunction")
     }
 
-    fn parse_simple_arrow_function_expression(inout self: Parser, pos: i64, identifier: ast.NodeId, allow_return_type_in_arrow_function: bool, jsdoc: JsdocScannerInfo, async_modifier: ast.NodeListId) ast.NodeId {
+    fn parse_simple_arrow_function_expression(inout p: Parser, pos: i64, identifier: ast.NodeId, allow_return_type_in_arrow_function: bool, jsdoc: JsdocScannerInfo, async_modifier: ast.NodeListId) ast.NodeId {
         _ = pos
         _ = identifier
         _ = allow_return_type_in_arrow_function
@@ -1460,38 +1743,38 @@ const Parser = struct {
         @panic("not ported: parseSimpleArrowFunctionExpression")
     }
 
-    fn parse_conditional_expression_rest(inout self: Parser, left_operand: ast.NodeId, pos: i64, allow_return_type_in_arrow_function: bool) ast.NodeId {
+    fn parse_conditional_expression_rest(inout p: Parser, left_operand: ast.NodeId, pos: i64, allow_return_type_in_arrow_function: bool) ast.NodeId {
         _ = left_operand
         _ = pos
         _ = allow_return_type_in_arrow_function
         @panic("not ported: parseConditionalExpressionRest")
     }
 
-    fn parse_binary_expression_or_higher(inout self: Parser, precedence: prec.OperatorPrecedence) ast.NodeId {
+    fn parse_binary_expression_or_higher(inout p: Parser, precedence: prec.OperatorPrecedence) ast.NodeId {
         _ = precedence
         @panic("not ported: parseBinaryExpressionOrHigher")
     }
 
-    fn parse_binary_expression_rest(inout self: Parser, precedence: prec.OperatorPrecedence, left_operand: ast.NodeId, pos: i64) ast.NodeId {
+    fn parse_binary_expression_rest(inout p: Parser, precedence: prec.OperatorPrecedence, left_operand: ast.NodeId, pos: i64) ast.NodeId {
         _ = precedence
         _ = left_operand
         _ = pos
         @panic("not ported: parseBinaryExpressionRest")
     }
 
-    fn make_satisfies_expression(inout self: Parser, expression: ast.NodeId, type_node: ast.NodeId) ast.NodeId {
+    fn make_satisfies_expression(inout p: Parser, expression: ast.NodeId, type_node: ast.NodeId) ast.NodeId {
         _ = expression
         _ = type_node
         @panic("not ported: makeSatisfiesExpression")
     }
 
-    fn make_as_expression(inout self: Parser, left: ast.NodeId, right: ast.NodeId) ast.NodeId {
+    fn make_as_expression(inout p: Parser, left: ast.NodeId, right: ast.NodeId) ast.NodeId {
         _ = left
         _ = right
         @panic("not ported: makeAsExpression")
     }
 
-    fn make_binary_expression(inout self: Parser, left: ast.NodeId, operator_token: ast.NodeId, right: ast.NodeId, pos: i64) ast.NodeId {
+    fn make_binary_expression(inout p: Parser, left: ast.NodeId, operator_token: ast.NodeId, right: ast.NodeId, pos: i64) ast.NodeId {
         _ = left
         _ = operator_token
         _ = right
@@ -1499,19 +1782,19 @@ const Parser = struct {
         @panic("not ported: makeBinaryExpression")
     }
 
-    fn parse_unary_expression_or_higher(inout self: Parser) ast.NodeId {
+    fn parse_unary_expression_or_higher(inout p: Parser) ast.NodeId {
         @panic("not ported: parseUnaryExpressionOrHigher")
     }
 
-    fn is_update_expression(inout self: Parser) bool {
+    fn is_update_expression(inout p: Parser) bool {
         @panic("not ported: isUpdateExpression")
     }
 
-    fn parse_update_expression(inout self: Parser) ast.NodeId {
+    fn parse_update_expression(inout p: Parser) ast.NodeId {
         @panic("not ported: parseUpdateExpression")
     }
 
-    fn parse_jsx_element_or_self_closing_element_or_fragment(inout self: Parser, in_expression_context: bool, top_invalid_node_position: i64, opening_tag: ast.NodeId, must_be_unary: bool) ast.NodeId {
+    fn parse_jsx_element_or_self_closing_element_or_fragment(inout p: Parser, in_expression_context: bool, top_invalid_node_position: i64, opening_tag: ast.NodeId, must_be_unary: bool) ast.NodeId {
         _ = in_expression_context
         _ = top_invalid_node_position
         _ = opening_tag
@@ -1519,203 +1802,203 @@ const Parser = struct {
         @panic("not ported: parseJsxElementOrSelfClosingElementOrFragment")
     }
 
-    fn parse_jsx_children(inout self: Parser, opening_tag: ast.NodeId) ast.NodeListId {
+    fn parse_jsx_children(inout p: Parser, opening_tag: ast.NodeId) ast.NodeListId {
         _ = opening_tag
         @panic("not ported: parseJsxChildren")
     }
 
-    fn parse_jsx_child(inout self: Parser, opening_tag: ast.NodeId, token: k.Kind) ast.NodeId {
+    fn parse_jsx_child(inout p: Parser, opening_tag: ast.NodeId, token: k.Kind) ast.NodeId {
         _ = opening_tag
         _ = token
         @panic("not ported: parseJsxChild")
     }
 
-    fn parse_jsx_text(inout self: Parser) ast.NodeId {
+    fn parse_jsx_text(inout p: Parser) ast.NodeId {
         @panic("not ported: parseJsxText")
     }
 
-    fn parse_jsx_expression(inout self: Parser, in_expression_context: bool) ast.NodeId {
+    fn parse_jsx_expression(inout p: Parser, in_expression_context: bool) ast.NodeId {
         _ = in_expression_context
         @panic("not ported: parseJsxExpression")
     }
 
-    fn scan_jsx_text(inout self: Parser) k.Kind {
+    fn scan_jsx_text(inout p: Parser) k.Kind {
         @panic("not ported: scanJsxText")
     }
 
-    fn scan_jsx_identifier(inout self: Parser) k.Kind {
+    fn scan_jsx_identifier(inout p: Parser) k.Kind {
         @panic("not ported: scanJsxIdentifier")
     }
 
-    fn scan_jsx_attribute_value(inout self: Parser) k.Kind {
+    fn scan_jsx_attribute_value(inout p: Parser) k.Kind {
         @panic("not ported: scanJsxAttributeValue")
     }
 
-    fn parse_jsx_closing_element(inout self: Parser, open: ast.NodeId, in_expression_context: bool) ast.NodeId {
+    fn parse_jsx_closing_element(inout p: Parser, open: ast.NodeId, in_expression_context: bool) ast.NodeId {
         _ = open
         _ = in_expression_context
         @panic("not ported: parseJsxClosingElement")
     }
 
-    fn parse_jsx_opening_or_self_closing_element_or_opening_fragment(inout self: Parser, in_expression_context: bool) ast.NodeId {
+    fn parse_jsx_opening_or_self_closing_element_or_opening_fragment(inout p: Parser, in_expression_context: bool) ast.NodeId {
         _ = in_expression_context
         @panic("not ported: parseJsxOpeningOrSelfClosingElementOrOpeningFragment")
     }
 
-    fn parse_jsx_element_name(inout self: Parser) ast.NodeId {
+    fn parse_jsx_element_name(inout p: Parser) ast.NodeId {
         @panic("not ported: parseJsxElementName")
     }
 
-    fn parse_jsx_tag_name(inout self: Parser) ast.NodeId {
+    fn parse_jsx_tag_name(inout p: Parser) ast.NodeId {
         @panic("not ported: parseJsxTagName")
     }
 
-    fn parse_jsx_attributes(inout self: Parser) ast.NodeId {
+    fn parse_jsx_attributes(inout p: Parser) ast.NodeId {
         @panic("not ported: parseJsxAttributes")
     }
 
-    fn parse_jsx_attribute(inout self: Parser) ast.NodeId {
+    fn parse_jsx_attribute(inout p: Parser) ast.NodeId {
         @panic("not ported: parseJsxAttribute")
     }
 
-    fn parse_jsx_spread_attribute(inout self: Parser) ast.NodeId {
+    fn parse_jsx_spread_attribute(inout p: Parser) ast.NodeId {
         @panic("not ported: parseJsxSpreadAttribute")
     }
 
-    fn parse_jsx_attribute_name(inout self: Parser) ast.NodeId {
+    fn parse_jsx_attribute_name(inout p: Parser) ast.NodeId {
         @panic("not ported: parseJsxAttributeName")
     }
 
-    fn parse_jsx_attribute_value(inout self: Parser) ast.NodeId {
+    fn parse_jsx_attribute_value(inout p: Parser) ast.NodeId {
         @panic("not ported: parseJsxAttributeValue")
     }
 
-    fn parse_jsx_closing_fragment(inout self: Parser, in_expression_context: bool) ast.NodeId {
+    fn parse_jsx_closing_fragment(inout p: Parser, in_expression_context: bool) ast.NodeId {
         _ = in_expression_context
         @panic("not ported: parseJsxClosingFragment")
     }
 
-    fn parse_simple_unary_expression(inout self: Parser) ast.NodeId {
+    fn parse_simple_unary_expression(inout p: Parser) ast.NodeId {
         @panic("not ported: parseSimpleUnaryExpression")
     }
 
-    fn parse_prefix_unary_expression(inout self: Parser) ast.NodeId {
+    fn parse_prefix_unary_expression(inout p: Parser) ast.NodeId {
         @panic("not ported: parsePrefixUnaryExpression")
     }
 
-    fn parse_delete_expression(inout self: Parser) ast.NodeId {
+    fn parse_delete_expression(inout p: Parser) ast.NodeId {
         @panic("not ported: parseDeleteExpression")
     }
 
-    fn parse_type_of_expression(inout self: Parser) ast.NodeId {
+    fn parse_type_of_expression(inout p: Parser) ast.NodeId {
         @panic("not ported: parseTypeOfExpression")
     }
 
-    fn parse_void_expression(inout self: Parser) ast.NodeId {
+    fn parse_void_expression(inout p: Parser) ast.NodeId {
         @panic("not ported: parseVoidExpression")
     }
 
-    fn is_await_expression(inout self: Parser) bool {
+    fn is_await_expression(inout p: Parser) bool {
         @panic("not ported: isAwaitExpression")
     }
 
-    fn parse_await_expression(inout self: Parser) ast.NodeId {
+    fn parse_await_expression(inout p: Parser) ast.NodeId {
         @panic("not ported: parseAwaitExpression")
     }
 
-    fn parse_type_assertion(inout self: Parser) ast.NodeId {
+    fn parse_type_assertion(inout p: Parser) ast.NodeId {
         @panic("not ported: parseTypeAssertion")
     }
 
-    fn parse_left_hand_side_expression_or_higher(inout self: Parser) ast.NodeId {
+    fn parse_left_hand_side_expression_or_higher(inout p: Parser) ast.NodeId {
         @panic("not ported: parseLeftHandSideExpressionOrHigher")
     }
 
-    fn next_token_is_dot(inout self: Parser) bool {
+    fn next_token_is_dot(inout p: Parser) bool {
         @panic("not ported: nextTokenIsDot")
     }
 
-    fn parse_import_meta_property_name(inout self: Parser) ast.NodeId {
+    fn parse_import_meta_property_name(inout p: Parser) ast.NodeId {
         @panic("not ported: parseImportMetaPropertyName")
     }
 
-    fn parse_super_expression(inout self: Parser) ast.NodeId {
+    fn parse_super_expression(inout p: Parser) ast.NodeId {
         @panic("not ported: parseSuperExpression")
     }
 
-    fn is_template_start_of_tagged_template(inout self: Parser) bool {
+    fn is_template_start_of_tagged_template(inout p: Parser) bool {
         @panic("not ported: isTemplateStartOfTaggedTemplate")
     }
 
-    fn try_parse_type_arguments_in_expression(inout self: Parser) ast.NodeListId {
+    fn try_parse_type_arguments_in_expression(inout p: Parser) ast.NodeListId {
         @panic("not ported: tryParseTypeArgumentsInExpression")
     }
 
-    fn can_follow_type_arguments_in_expression(inout self: Parser) bool {
+    fn can_follow_type_arguments_in_expression(inout p: Parser) bool {
         @panic("not ported: canFollowTypeArgumentsInExpression")
     }
 
-    fn parse_member_expression_or_higher(inout self: Parser) ast.NodeId {
+    fn parse_member_expression_or_higher(inout p: Parser) ast.NodeId {
         @panic("not ported: parseMemberExpressionOrHigher")
     }
 
-    fn parse_member_expression_rest(inout self: Parser, pos: i64, expression: ast.NodeId, allow_optional_chain: bool) ast.NodeId {
+    fn parse_member_expression_rest(inout p: Parser, pos: i64, expression: ast.NodeId, allow_optional_chain: bool) ast.NodeId {
         _ = pos
         _ = expression
         _ = allow_optional_chain
         @panic("not ported: parseMemberExpressionRest")
     }
 
-    fn is_start_of_optional_property_or_element_access_chain(inout self: Parser) bool {
+    fn is_start_of_optional_property_or_element_access_chain(inout p: Parser) bool {
         @panic("not ported: isStartOfOptionalPropertyOrElementAccessChain")
     }
 
-    fn next_token_is_identifier_or_keyword_or_open_bracket_or_template(inout self: Parser) bool {
+    fn next_token_is_identifier_or_keyword_or_open_bracket_or_template(inout p: Parser) bool {
         @panic("not ported: nextTokenIsIdentifierOrKeywordOrOpenBracketOrTemplate")
     }
 
-    fn parse_property_access_expression_rest(inout self: Parser, pos: i64, expression: ast.NodeId, question_dot_token: ast.NodeId) ast.NodeId {
+    fn parse_property_access_expression_rest(inout p: Parser, pos: i64, expression: ast.NodeId, question_dot_token: ast.NodeId) ast.NodeId {
         _ = pos
         _ = expression
         _ = question_dot_token
         @panic("not ported: parsePropertyAccessExpressionRest")
     }
 
-    fn try_reparse_optional_chain(inout self: Parser, node: ast.NodeId) bool {
+    fn try_reparse_optional_chain(inout p: Parser, node: ast.NodeId) bool {
         _ = node
         @panic("not ported: tryReparseOptionalChain")
     }
 
-    fn parse_element_access_expression_rest(inout self: Parser, pos: i64, expression: ast.NodeId, question_dot_token: ast.NodeId) ast.NodeId {
+    fn parse_element_access_expression_rest(inout p: Parser, pos: i64, expression: ast.NodeId, question_dot_token: ast.NodeId) ast.NodeId {
         _ = pos
         _ = expression
         _ = question_dot_token
         @panic("not ported: parseElementAccessExpressionRest")
     }
 
-    fn parse_call_expression_rest(inout self: Parser, pos: i64, expression: ast.NodeId) ast.NodeId {
+    fn parse_call_expression_rest(inout p: Parser, pos: i64, expression: ast.NodeId) ast.NodeId {
         _ = pos
         _ = expression
         @panic("not ported: parseCallExpressionRest")
     }
 
-    fn parse_argument_list(inout self: Parser) ast.NodeListId {
+    fn parse_argument_list(inout p: Parser) ast.NodeListId {
         @panic("not ported: parseArgumentList")
     }
 
-    fn parse_argument_expression(inout self: Parser) ast.NodeId {
+    fn parse_argument_expression(inout p: Parser) ast.NodeId {
         @panic("not ported: parseArgumentExpression")
     }
 
-    fn parse_argument_or_array_literal_element(inout self: Parser) ast.NodeId {
+    fn parse_argument_or_array_literal_element(inout p: Parser) ast.NodeId {
         @panic("not ported: parseArgumentOrArrayLiteralElement")
     }
 
-    fn parse_spread_element(inout self: Parser) ast.NodeId {
+    fn parse_spread_element(inout p: Parser) ast.NodeId {
         @panic("not ported: parseSpreadElement")
     }
 
-    fn parse_tagged_template_rest(inout self: Parser, pos: i64, tag: ast.NodeId, question_dot_token: ast.NodeId, type_arguments: ast.NodeListId) ast.NodeId {
+    fn parse_tagged_template_rest(inout p: Parser, pos: i64, tag: ast.NodeId, question_dot_token: ast.NodeId, type_arguments: ast.NodeListId) ast.NodeId {
         _ = pos
         _ = tag
         _ = question_dot_token
@@ -1723,361 +2006,361 @@ const Parser = struct {
         @panic("not ported: parseTaggedTemplateRest")
     }
 
-    fn parse_template_expression(inout self: Parser, is_tagged_template: bool) ast.NodeId {
+    fn parse_template_expression(inout p: Parser, is_tagged_template: bool) ast.NodeId {
         _ = is_tagged_template
         @panic("not ported: parseTemplateExpression")
     }
 
-    fn parse_template_spans(inout self: Parser, is_tagged_template: bool) ast.NodeListId {
+    fn parse_template_spans(inout p: Parser, is_tagged_template: bool) ast.NodeListId {
         _ = is_tagged_template
         @panic("not ported: parseTemplateSpans")
     }
 
-    fn parse_template_span(inout self: Parser, is_tagged_template: bool) ast.NodeId {
+    fn parse_template_span(inout p: Parser, is_tagged_template: bool) ast.NodeId {
         _ = is_tagged_template
         @panic("not ported: parseTemplateSpan")
     }
 
-    fn parse_primary_expression(inout self: Parser) ast.NodeId {
+    fn parse_primary_expression(inout p: Parser) ast.NodeId {
         @panic("not ported: parsePrimaryExpression")
     }
 
-    fn parse_parenthesized_expression(inout self: Parser) ast.NodeId {
+    fn parse_parenthesized_expression(inout p: Parser) ast.NodeId {
         @panic("not ported: parseParenthesizedExpression")
     }
 
-    fn parse_array_literal_expression(inout self: Parser) ast.NodeId {
+    fn parse_array_literal_expression(inout p: Parser) ast.NodeId {
         @panic("not ported: parseArrayLiteralExpression")
     }
 
-    fn parse_object_literal_expression(inout self: Parser) ast.NodeId {
+    fn parse_object_literal_expression(inout p: Parser) ast.NodeId {
         @panic("not ported: parseObjectLiteralExpression")
     }
 
-    fn parse_object_literal_element(inout self: Parser) ast.NodeId {
+    fn parse_object_literal_element(inout p: Parser) ast.NodeId {
         @panic("not ported: parseObjectLiteralElement")
     }
 
-    fn parse_function_expression(inout self: Parser) ast.NodeId {
+    fn parse_function_expression(inout p: Parser) ast.NodeId {
         @panic("not ported: parseFunctionExpression")
     }
 
-    fn parse_optional_binding_identifier(inout self: Parser) ast.NodeId {
+    fn parse_optional_binding_identifier(inout p: Parser) ast.NodeId {
         @panic("not ported: parseOptionalBindingIdentifier")
     }
 
-    fn parse_decorated_expression(inout self: Parser) ast.NodeId {
+    fn parse_decorated_expression(inout p: Parser) ast.NodeId {
         @panic("not ported: parseDecoratedExpression")
     }
 
-    fn unparse_expression_with_type_arguments(inout self: Parser, expression: ast.NodeId, type_arguments: ast.NodeListId, result: ast.NodeId) void {
+    fn unparse_expression_with_type_arguments(inout p: Parser, expression: ast.NodeId, type_arguments: ast.NodeListId, result: ast.NodeId) void {
         _ = expression
         _ = type_arguments
         _ = result
         @panic("not ported: unparseExpressionWithTypeArguments")
     }
 
-    fn parse_new_expression_or_new_dot_target(inout self: Parser) ast.NodeId {
+    fn parse_new_expression_or_new_dot_target(inout p: Parser) ast.NodeId {
         @panic("not ported: parseNewExpressionOrNewDotTarget")
     }
 
-    fn parse_keyword_expression(inout self: Parser) ast.NodeId {
+    fn parse_keyword_expression(inout p: Parser) ast.NodeId {
         @panic("not ported: parseKeywordExpression")
     }
 
-    fn parse_literal_expression(inout self: Parser) ast.NodeId {
+    fn parse_literal_expression(inout p: Parser) ast.NodeId {
         @panic("not ported: parseLiteralExpression")
     }
 
-    fn parse_identifier_name_error_on_unicode_escape_sequence(inout self: Parser) ast.NodeId {
+    fn parse_identifier_name_error_on_unicode_escape_sequence(inout p: Parser) ast.NodeId {
         @panic("not ported: parseIdentifierNameErrorOnUnicodeEscapeSequence")
     }
 
-    fn parse_binding_identifier(inout self: Parser) ast.NodeId {
+    fn parse_binding_identifier(inout p: Parser) ast.NodeId {
         @panic("not ported: parseBindingIdentifier")
     }
 
-    fn parse_binding_identifier_with_diagnostic(inout self: Parser, private_identifier_diagnostic_message: msgs.Message) ast.NodeId {
+    fn parse_binding_identifier_with_diagnostic(inout p: Parser, private_identifier_diagnostic_message: msgs.Message) ast.NodeId {
         _ = private_identifier_diagnostic_message
         @panic("not ported: parseBindingIdentifierWithDiagnostic")
     }
 
-    fn parse_identifier_name(inout self: Parser) ast.NodeId {
+    fn parse_identifier_name(inout p: Parser) ast.NodeId {
         @panic("not ported: parseIdentifierName")
     }
 
-    fn parse_identifier_name_with_diagnostic(inout self: Parser, diagnostic_message: msgs.Message) ast.NodeId {
+    fn parse_identifier_name_with_diagnostic(inout p: Parser, diagnostic_message: msgs.Message) ast.NodeId {
         _ = diagnostic_message
         @panic("not ported: parseIdentifierNameWithDiagnostic")
     }
 
-    fn parse_identifier(inout self: Parser) ast.NodeId {
+    fn parse_identifier(inout p: Parser) ast.NodeId {
         @panic("not ported: parseIdentifier")
     }
 
-    fn parse_identifier_with_diagnostic(inout self: Parser, diagnostic_message: msgs.Message, private_identifier_diagnostic_message: msgs.Message) ast.NodeId {
+    fn parse_identifier_with_diagnostic(inout p: Parser, diagnostic_message: msgs.Message, private_identifier_diagnostic_message: msgs.Message) ast.NodeId {
         _ = diagnostic_message
         _ = private_identifier_diagnostic_message
         @panic("not ported: parseIdentifierWithDiagnostic")
     }
 
-    fn create_identifier(inout self: Parser, is_identifier: bool) ast.NodeId {
+    fn create_identifier(inout p: Parser, is_identifier: bool) ast.NodeId {
         _ = is_identifier
         @panic("not ported: createIdentifier")
     }
 
-    fn create_identifier_with_diagnostic(inout self: Parser, is_identifier: bool, diagnostic_message: msgs.Message, private_identifier_diagnostic_message: msgs.Message) ast.NodeId {
+    fn create_identifier_with_diagnostic(inout p: Parser, is_identifier: bool, diagnostic_message: msgs.Message, private_identifier_diagnostic_message: msgs.Message) ast.NodeId {
         _ = is_identifier
         _ = diagnostic_message
         _ = private_identifier_diagnostic_message
         @panic("not ported: createIdentifierWithDiagnostic")
     }
 
-    fn new_node_list(inout self: Parser, loc: core_text.TextRange, nodes: []ast.NodeId) ast.NodeListId {
+    fn new_node_list(inout p: Parser, loc: core_text.TextRange, nodes: []ast.NodeId) ast.NodeListId {
         _ = loc
         _ = nodes
         @panic("not ported: newNodeList")
     }
 
-    fn new_modifier_list(inout self: Parser, loc: core_text.TextRange, nodes: []ast.NodeId) ast.NodeListId {
+    fn new_modifier_list(inout p: Parser, loc: core_text.TextRange, nodes: []ast.NodeId) ast.NodeListId {
         _ = loc
         _ = nodes
         @panic("not ported: newModifierList")
     }
 
-    fn finish_node(inout self: Parser, node: ast.NodeId, pos: i64) ast.NodeId {
+    fn finish_node(inout p: Parser, node: ast.NodeId, pos: i64) ast.NodeId {
         _ = node
         _ = pos
         @panic("not ported: finishNode")
     }
 
-    fn finish_node_with_end(inout self: Parser, node: ast.NodeId, pos: i64, end: i64) ast.NodeId {
+    fn finish_node_with_end(inout p: Parser, node: ast.NodeId, pos: i64, end: i64) ast.NodeId {
         _ = node
         _ = pos
         _ = end
         @panic("not ported: finishNodeWithEnd")
     }
 
-    fn override_parent_in_immediate_children(inout self: Parser, node: ast.NodeId) void {
+    fn override_parent_in_immediate_children(inout p: Parser, node: ast.NodeId) void {
         _ = node
         @panic("not ported: overrideParentInImmediateChildren")
     }
 
-    fn next_token_is_slash(inout self: Parser) bool {
+    fn next_token_is_slash(inout p: Parser) bool {
         @panic("not ported: nextTokenIsSlash")
     }
 
-    fn scan_type_member_start(inout self: Parser) bool {
+    fn scan_type_member_start(inout p: Parser) bool {
         @panic("not ported: scanTypeMemberStart")
     }
 
-    fn scan_class_member_start(inout self: Parser) bool {
+    fn scan_class_member_start(inout p: Parser) bool {
         @panic("not ported: scanClassMemberStart")
     }
 
-    fn can_parse_semicolon(inout self: Parser) bool {
+    fn can_parse_semicolon(inout p: Parser) bool {
         @panic("not ported: canParseSemicolon")
     }
 
-    fn try_parse_semicolon(inout self: Parser) bool {
+    fn try_parse_semicolon(inout p: Parser) bool {
         @panic("not ported: tryParseSemicolon")
     }
 
-    fn parse_semicolon(inout self: Parser) bool {
+    fn parse_semicolon(inout p: Parser) bool {
         @panic("not ported: parseSemicolon")
     }
 
-    fn is_literal_property_name(inout self: Parser) bool {
+    fn is_literal_property_name(inout p: Parser) bool {
         @panic("not ported: isLiteralPropertyName")
     }
 
-    fn is_start_of_statement(inout self: Parser) bool {
+    fn is_start_of_statement(inout p: Parser) bool {
         @panic("not ported: isStartOfStatement")
     }
 
-    fn is_start_of_declaration(inout self: Parser) bool {
+    fn is_start_of_declaration(inout p: Parser) bool {
         @panic("not ported: isStartOfDeclaration")
     }
 
-    fn scan_start_of_declaration(inout self: Parser) bool {
+    fn scan_start_of_declaration(inout p: Parser) bool {
         @panic("not ported: scanStartOfDeclaration")
     }
 
-    fn is_start_of_expression(inout self: Parser) bool {
+    fn is_start_of_expression(inout p: Parser) bool {
         @panic("not ported: isStartOfExpression")
     }
 
-    fn is_start_of_left_hand_side_expression(inout self: Parser) bool {
+    fn is_start_of_left_hand_side_expression(inout p: Parser) bool {
         @panic("not ported: isStartOfLeftHandSideExpression")
     }
 
-    fn is_start_of_type(inout self: Parser, in_start_of_parameter: bool) bool {
+    fn is_start_of_type(inout p: Parser, in_start_of_parameter: bool) bool {
         _ = in_start_of_parameter
         @panic("not ported: isStartOfType")
     }
 
-    fn next_token_is_numeric_or_big_int_literal(inout self: Parser) bool {
+    fn next_token_is_numeric_or_big_int_literal(inout p: Parser) bool {
         @panic("not ported: nextTokenIsNumericOrBigIntLiteral")
     }
 
-    fn next_is_parenthesized_or_function_type(inout self: Parser) bool {
+    fn next_is_parenthesized_or_function_type(inout p: Parser) bool {
         @panic("not ported: nextIsParenthesizedOrFunctionType")
     }
 
-    fn is_start_of_parameter(inout self: Parser, is_jsdoc_parameter: bool) bool {
+    fn is_start_of_parameter(inout p: Parser, is_jsdoc_parameter: bool) bool {
         _ = is_jsdoc_parameter
         @panic("not ported: isStartOfParameter")
     }
 
-    fn is_binding_identifier_or_private_identifier_or_pattern(inout self: Parser) bool {
+    fn is_binding_identifier_or_private_identifier_or_pattern(inout p: Parser) bool {
         @panic("not ported: isBindingIdentifierOrPrivateIdentifierOrPattern")
     }
 
-    fn is_next_token_open_paren_or_less_than_or_dot(inout self: Parser) bool {
+    fn is_next_token_open_paren_or_less_than_or_dot(inout p: Parser) bool {
         @panic("not ported: isNextTokenOpenParenOrLessThanOrDot")
     }
 
-    fn next_token_is_open_paren_or_less_than_or_dot(inout self: Parser) bool {
+    fn next_token_is_open_paren_or_less_than_or_dot(inout p: Parser) bool {
         @panic("not ported: nextTokenIsOpenParenOrLessThanOrDot")
     }
 
-    fn next_token_is_identifier_on_same_line(inout self: Parser) bool {
+    fn next_token_is_identifier_on_same_line(inout p: Parser) bool {
         @panic("not ported: nextTokenIsIdentifierOnSameLine")
     }
 
-    fn next_token_is_identifier_or_string_literal_on_same_line(inout self: Parser) bool {
+    fn next_token_is_identifier_or_string_literal_on_same_line(inout p: Parser) bool {
         @panic("not ported: nextTokenIsIdentifierOrStringLiteralOnSameLine")
     }
 
-    fn is_identifier(inout self: Parser) bool {
+    fn is_identifier(inout p: Parser) bool {
         @panic("not ported: isIdentifier")
     }
 
-    fn is_binding_identifier(inout self: Parser) bool {
+    fn is_binding_identifier(inout p: Parser) bool {
         @panic("not ported: isBindingIdentifier")
     }
 
-    fn is_import_attribute_name(inout self: Parser) bool {
+    fn is_import_attribute_name(inout p: Parser) bool {
         @panic("not ported: isImportAttributeName")
     }
 
-    fn is_binary_operator(inout self: Parser) bool {
+    fn is_binary_operator(inout p: Parser) bool {
         @panic("not ported: isBinaryOperator")
     }
 
-    fn is_valid_heritage_clause_object_literal(inout self: Parser) bool {
+    fn is_valid_heritage_clause_object_literal(inout p: Parser) bool {
         @panic("not ported: isValidHeritageClauseObjectLiteral")
     }
 
-    fn next_is_valid_heritage_clause_object_literal(inout self: Parser) bool {
+    fn next_is_valid_heritage_clause_object_literal(inout p: Parser) bool {
         @panic("not ported: nextIsValidHeritageClauseObjectLiteral")
     }
 
-    fn is_heritage_clause(inout self: Parser) bool {
+    fn is_heritage_clause(inout p: Parser) bool {
         @panic("not ported: isHeritageClause")
     }
 
-    fn is_heritage_clause_extends_or_implements_keyword(inout self: Parser) bool {
+    fn is_heritage_clause_extends_or_implements_keyword(inout p: Parser) bool {
         @panic("not ported: isHeritageClauseExtendsOrImplementsKeyword")
     }
 
-    fn next_is_start_of_expression(inout self: Parser) bool {
+    fn next_is_start_of_expression(inout p: Parser) bool {
         @panic("not ported: nextIsStartOfExpression")
     }
 
-    fn is_using_declaration(inout self: Parser) bool {
+    fn is_using_declaration(inout p: Parser) bool {
         @panic("not ported: isUsingDeclaration")
     }
 
-    fn next_token_is_equals_or_semicolon_or_colon_token(inout self: Parser) bool {
+    fn next_token_is_equals_or_semicolon_or_colon_token(inout p: Parser) bool {
         @panic("not ported: nextTokenIsEqualsOrSemicolonOrColonToken")
     }
 
-    fn next_token_is_binding_identifier_or_start_of_destructuring_on_same_line(inout self: Parser, disallow_of: bool) bool {
+    fn next_token_is_binding_identifier_or_start_of_destructuring_on_same_line(inout p: Parser, disallow_of: bool) bool {
         _ = disallow_of
         @panic("not ported: nextTokenIsBindingIdentifierOrStartOfDestructuringOnSameLine")
     }
 
-    fn next_token_is_binding_identifier_or_start_of_destructuring_on_same_line_disallow_of(inout self: Parser) bool {
+    fn next_token_is_binding_identifier_or_start_of_destructuring_on_same_line_disallow_of(inout p: Parser) bool {
         @panic("not ported: nextTokenIsBindingIdentifierOrStartOfDestructuringOnSameLineDisallowOf")
     }
 
-    fn is_await_using_declaration(inout self: Parser) bool {
+    fn is_await_using_declaration(inout p: Parser) bool {
         @panic("not ported: isAwaitUsingDeclaration")
     }
 
-    fn next_is_using_keyword_then_binding_identifier_or_start_of_object_destructuring_on_same_line(inout self: Parser) bool {
+    fn next_is_using_keyword_then_binding_identifier_or_start_of_object_destructuring_on_same_line(inout p: Parser) bool {
         @panic("not ported: nextIsUsingKeywordThenBindingIdentifierOrStartOfObjectDestructuringOnSameLine")
     }
 
-    fn next_token_is_token_string_literal(inout self: Parser) bool {
+    fn next_token_is_token_string_literal(inout p: Parser) bool {
         @panic("not ported: nextTokenIsTokenStringLiteral")
     }
 
-    fn set_context_flags(inout self: Parser, flags: nf.NodeFlags, value: bool) void {
+    fn set_context_flags(inout p: Parser, flags: nf.NodeFlags, value: bool) void {
         _ = flags
         _ = value
         @panic("not ported: setContextFlags")
     }
 
     // Go's T is a node for every caller in tsgo.
-    fn do_in_context(inout self: Parser, flags: nf.NodeFlags, value: bool, f: fn(inout Parser) ast.NodeId) ast.NodeId {
+    fn do_in_context(inout p: Parser, flags: nf.NodeFlags, value: bool, f: fn(inout Parser) ast.NodeId) ast.NodeId {
         _ = flags
         _ = value
         _ = f
         @panic("not ported: doInContext")
     }
 
-    fn in_yield_context(inout self: Parser) bool {
+    fn in_yield_context(inout p: Parser) bool {
         @panic("not ported: inYieldContext")
     }
 
-    fn in_disallow_in_context(inout self: Parser) bool {
+    fn in_disallow_in_context(inout p: Parser) bool {
         @panic("not ported: inDisallowInContext")
     }
 
-    fn in_disallow_conditional_types_context(inout self: Parser) bool {
+    fn in_disallow_conditional_types_context(inout p: Parser) bool {
         @panic("not ported: inDisallowConditionalTypesContext")
     }
 
-    fn in_decorator_context(inout self: Parser) bool {
+    fn in_decorator_context(inout p: Parser) bool {
         @panic("not ported: inDecoratorContext")
     }
 
-    fn in_await_context(inout self: Parser) bool {
+    fn in_await_context(inout p: Parser) bool {
         @panic("not ported: inAwaitContext")
     }
 
-    fn skip_range_trivia(inout self: Parser, text_range: core_text.TextRange) core_text.TextRange {
+    fn skip_range_trivia(inout p: Parser, text_range: core_text.TextRange) core_text.TextRange {
         _ = text_range
         @panic("not ported: skipRangeTrivia")
     }
 
-    fn process_pragmas_into_fields(inout self: Parser, context: ast.NodeId) void {
+    fn process_pragmas_into_fields(inout p: Parser, context: ast.NodeId) void {
         _ = context
         @panic("not ported: processPragmasIntoFields")
     }
 
-    fn parse_resolution_mode(inout self: Parser, mode: str, pos: i64, end: i64) i32 {
+    fn parse_resolution_mode(inout p: Parser, mode: str, pos: i64, end: i64) i32 {
         _ = mode
         _ = pos
         _ = end
         @panic("not ported: parseResolutionMode")
     }
 
-    fn js_error_at_range(inout self: Parser, loc: core_text.TextRange, message: msgs.Message, args: []str) void {
+    fn js_error_at_range(inout p: Parser, loc: core_text.TextRange, message: msgs.Message, args: []str) void {
         _ = loc
         _ = message
         _ = args
         @panic("not ported: jsErrorAtRange")
     }
 
-    fn check_js_decorator_syntax(inout self: Parser, node: ast.NodeId) void {
+    fn check_js_decorator_syntax(inout p: Parser, node: ast.NodeId) void {
         _ = node
         @panic("not ported: checkJSDecoratorSyntax")
     }
 
-    fn check_js_syntax(inout self: Parser, node: ast.NodeId) ast.NodeId {
+    fn check_js_syntax(inout p: Parser, node: ast.NodeId) ast.NodeId {
         _ = node
         @panic("not ported: checkJSSyntax")
     }
@@ -2101,15 +2384,16 @@ fn parse_source_file(opts: parseoptions.SourceFileParseOptions, source_text: str
     @panic("not ported: ParseSourceFile")
 }
 
-fn get_error_span_for_node(source_text: str, node: ast.NodeId) core_text.TextRange {
-    _ = source_text
-    _ = node
-    @panic("not ported: getErrorSpanForNode")
+fn get_error_span_for_node(f: ast.AstStore, source_text: str, node: ast.NodeId) core_text.TextRange {
+    var pos = f.pos(node)
+    if (!ast_util.node_is_missing(f, node)) {
+        pos = tokens.skip_trivia(source_text, pos)
+    }
+    return core_text.new_text_range(pos, f.end(node))
 }
 
-fn is_double_quoted_string(node: ast.NodeId) bool {
-    _ = node
-    @panic("not ported: isDoubleQuotedString")
+fn is_double_quoted_string(f: ast.AstStore, node: ast.NodeId) bool {
+    return f.is_string_literal(node) and f.string_literal(node).token_flags & tf.TOKEN_FLAGS_SINGLE_QUOTE == 0
 }
 
 fn parse_isolated_entity_name(text: str) ast.NodeId {
@@ -2170,10 +2454,20 @@ fn is_reserved_word(token: k.Kind) bool {
     @panic("not ported: isReservedWord")
 }
 
-fn attach_file_to_diagnostics(diagnostics: []diag.DiagnosticId, file: ast.NodeId) Buf(diag.DiagnosticId) {
-    _ = diagnostics
-    _ = file
-    @panic("not ported: attachFileToDiagnostics")
+// Go returns the diagnostics: here they are a span of the store.
+fn attach_file_to_diagnostics(inout s: diag.DiagnosticStore, a: Allocator, diagnostics: []diag.DiagnosticId, file: ast.NodeId) diag.Span {
+    for (diagnostics) |d| {
+        s.set_file(d, file)
+        var related: Buf(diag.DiagnosticId) = .empty
+        defer a.free(related)
+        for (s.related_information(d)) |r| {
+            a.push(&related, r)
+        }
+        for (related) |r| {
+            s.set_file(r, file)
+        }
+    }
+    return s.new_ids(a, diagnostics)
 }
 
 // getCommentPragmas: ported with the part that uses it.

@@ -492,3 +492,15 @@ fn skip_trivia_ex(text: []u8, start_pos: i64, options: SkipTriviaOptions) i64 {
     }
     return pos
 }
+
+// Go builds this from its keyword map, in the map's (random) order; here it
+// is in the order of the keyword table.
+fn get_viable_keyword_suggestions(a: Allocator) Buf(str) {
+    var result: Buf(str) = .empty
+    for (KEYWORDS) |e| {
+        if (@len(e.text) > 2) {
+            a.push(&result, e.text)
+        }
+    }
+    return result
+}

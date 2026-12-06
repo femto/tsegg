@@ -254,3 +254,15 @@ fn is_class_member_modifier(token: k.Kind) bool {
 fn is_parameter_property_modifier(kind: k.Kind) bool {
     return modifier_to_flag(kind) & mf.MODIFIER_FLAGS_PARAMETER_PROPERTY_MODIFIER != 0
 }
+
+fn is_optional_chain(f: g.AstStore, node: g.NodeId) bool {
+    if (f.flags(node) & nf.NODE_FLAGS_OPTIONAL_CHAIN != 0) {
+        switch (f.kind(node)) {
+            k.KIND_PROPERTY_ACCESS_EXPRESSION, k.KIND_ELEMENT_ACCESS_EXPRESSION, k.KIND_CALL_EXPRESSION, k.KIND_NON_NULL_EXPRESSION => {
+                return true
+            }
+            else => {}
+        }
+    }
+    return false
+}

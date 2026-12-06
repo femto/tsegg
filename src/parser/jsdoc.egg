@@ -1,0 +1,31 @@
+// Port of tsc/internal/parser/jsdoc.go: Parser methods of another file are
+// functions taking the parser (PORTING.md). So far: withJSDoc's lazy path
+// (TS files); the JSDoc parser itself comes later.
+
+const ast = @import("../ast/ast_generated.egg")
+const nf = @import("../ast/nodeflags.egg")
+const parser = @import("parser.egg")
+
+// Go returns the parsed JSDoc, which no caller uses.
+fn with_jsdoc(inout p: parser.Parser, node: ast.NodeId, info: parser.JsdocScannerInfo) void {
+    if (info & parser.JSDOC_SCANNER_INFO_HAS_JSDOC == 0) {
+        return
+    }
+
+    // For TS/TSX files, defer JSDoc parsing to first access, unless the comment
+    // contains @see/@link (needed for unused-identifier checks).
+    // @deprecated is detected via cheap text scan to set PossiblyContainsDeprecatedTag;
+    // callers must confirm via JSDoc lookup.
+    if (!p.is_java_script()) {
+        p.factory.set_flags(node, p.factory.flags(node) | nf.NODE_FLAGS_HAS_JSDOC)
+        if (info & parser.JSDOC_SCANNER_INFO_HAS_DEPRECATED != 0) {
+            p.factory.set_flags(node, p.factory.flags(node) | nf.NODE_FLAGS_POSSIBLY_CONTAINS_DEPRECATED_TAG)
+        }
+        if (info & parser.JSDOC_SCANNER_INFO_HAS_SEE_OR_LINK == 0) {
+            return
+        }
+        // Fall through to eager parse for @see/@link
+    }
+
+    @panic("not ported: withJSDoc (eager JSDoc parsing)")
+}

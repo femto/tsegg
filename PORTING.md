@@ -155,6 +155,31 @@ a change, it landed in Egg first, before the code that needs it is ported.
   context as its first parameter, since an Egg function value captures
   nothing.
 
+## The parser
+
+- `parser.go` is one `src/parser/parser.egg`: `Parser`'s methods are its
+  methods, with the receiver named `p` as in Go; `jsdoc.go`'s and
+  `reparser.go`'s are functions taking `inout p: Parser`.
+- `ParseSourceFile` takes the program's `AstStore` and `DiagnosticStore`
+  and hands them back with the file (`ParseResult`): Go's parser owns its
+  factory, and an Egg struct cannot hold a reference. Counts Go keeps per
+  factory (`NodeCount`, `TextCount`) count from where the file began.
+- `(*Parser).parseStatement` passed as a callback is
+  `Parser.parse_statement` (femto/egg#175); a Go closure
+  `func(p *Parser) bool { ... }` is `fn(inout p2: Parser) bool { ... }`.
+- Go's scanner reports errors through a callback set by `SetOnError`; the
+  Egg scanner keeps them, and the parser hands them to `scan_error` right
+  after each call that scans (`report_scan_errors`), so they come in Go's
+  order.
+- Go marks a missing `NodeList` by its backing array; the parser keeps the
+  ids of the lists `createMissingList` made.
+- Parts not ported yet are functions that panic with `not ported: <Go
+  name>` at their place in Go's order; calls into packages not ported yet
+  (pragmas, external module references, the JSDoc cache) are marked
+  `// not ported yet:` where Go makes them.
+- Message arguments are `[_]str{ ... }[0..]`, and no arguments are
+  `NO_ARGS[0..]`.
+
 ## Generated code
 
 Go files generated from a schema are not ported: their generator is, as a

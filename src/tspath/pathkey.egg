@@ -1,0 +1,8 @@
+// Port of tsc/internal/tspath/pathkey.go (so far: the type).
+
+// PathKey is a canonical rooted path used as a map key.
+const PathKey = distinct str {
+    fn as_string(self: PathKey) str {
+        return @as(str, self)
+    }
+}

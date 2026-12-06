@@ -1,0 +1,26 @@
+// Port of tsc/internal/scanner/utilities.go (so far: GetTextOfNodeFromSourceText
+// for nodes outside JSDoc that the reparser did not transform).
+uses alloc
+
+const g = @import("../ast/ast_generated.egg")
+const nf = @import("../ast/nodeflags.egg")
+const ast_util = @import("../ast/utilities.egg")
+const tokens = @import("tokens.egg")
+
+fn get_text_of_node_from_source_text(f: g.AstStore, a: Allocator, source_text: str, node: g.NodeId, include_trivia: bool) Buf(u8) {
+    if (ast_util.node_is_missing(f, node)) {
+        return .empty
+    }
+    var pos = f.pos(node)
+    if (!include_trivia) {
+        pos = tokens.skip_trivia(source_text, pos)
+    }
+    const text = source_text[pos..f.end(node)]
+    if (f.is_jsdoc_type_expression(node) or f.flags(node) & (nf.NODE_FLAGS_JSDOC | nf.NODE_FLAGS_REPARSED) != 0) {
+        @panic("not ported: GetTextOfNodeFromSourceText for JSDoc (isJSDocTypeExpressionOrChild)")
+    }
+    if (f.flags(node) & nf.NODE_FLAGS_REPARSER_TRANSFORMED_LITERAL != 0) {
+        @panic("not ported: GetTextOfNodeFromSourceText for reparser-transformed literals")
+    }
+    return a.concat(text, "")
+}

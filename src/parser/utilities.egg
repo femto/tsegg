@@ -1,0 +1,36 @@
+// Port of tsc/internal/parser/utilities.go. GetJSDocCommentRanges comes
+// with the JSDoc parser (it needs the scanner's comment ranges).
+
+const k = @import("../ast/kind_generated.egg")
+const ast = @import("../ast/ast_generated.egg")
+const scriptkind = @import("../core/scriptkind.egg")
+const languagevariant = @import("../core/languagevariant.egg")
+
+fn get_language_variant(script_kind: scriptkind.ScriptKind) languagevariant.LanguageVariant {
+    switch (script_kind) {
+        scriptkind.SCRIPT_KIND_TSX, scriptkind.SCRIPT_KIND_JSX, scriptkind.SCRIPT_KIND_JS, scriptkind.SCRIPT_KIND_JSON => {
+            // .tsx and .jsx files are treated as jsx language variant.
+            return languagevariant.LANGUAGE_VARIANT_JSX
+        }
+        else => {}
+    }
+    return languagevariant.LANGUAGE_VARIANT_STANDARD
+}
+
+fn token_is_identifier_or_keyword(token: k.Kind) bool {
+    return token >= k.KIND_IDENTIFIER
+}
+
+fn token_is_identifier_or_keyword_or_greater_than(token: k.Kind) bool {
+    return token == k.KIND_GREATER_THAN_TOKEN or token_is_identifier_or_keyword(token)
+}
+
+// GetJSDocCommentRanges: ported with the JSDoc parser.
+
+fn is_keyword_or_punctuation(token: k.Kind) bool {
+    return ast.is_keyword_kind(token) or ast.is_punctuation_kind(token)
+}
+
+fn is_jsdoc_like_text(text: []u8) bool {
+    return @len(text) >= 4 and text[1] == '*' and text[2] == '*' and text[3] != '/'
+}

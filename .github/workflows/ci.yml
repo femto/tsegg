@@ -10,9 +10,9 @@ permissions:
 
 env:
   # The Egg tsegg is built with: main at a commit with everything the port
-  # uses (noreturn and @panic, femto/egg#168; slices of slices, femto/egg#169).
+  # uses (noreturn and @panic, femto/egg#168; slices of slices, femto/egg#169; T.method values, femto/egg#175; array-literal borrows, femto/egg#177).
   EGG_REPO: femto/egg
-  EGG_REF: ab6012bd628fcab7f8615384cc793731e8df1511
+  EGG_REF: 4fe6d29d6d1730549b3d6f2d47b7bfb82afd8430
 
 jobs:
   test:

@@ -1,0 +1,11 @@
+// Port of tsc/internal/parser/types.go.
+
+// ParseFlags
+const ParseFlags = distinct u32
+
+const PARSE_FLAGS_NONE: ParseFlags = 0
+const PARSE_FLAGS_YIELD: ParseFlags = 1 << 0
+const PARSE_FLAGS_AWAIT: ParseFlags = 1 << 1
+const PARSE_FLAGS_TYPE: ParseFlags = 1 << 2
+const PARSE_FLAGS_IGNORE_MISSING_OPEN_BRACE: ParseFlags = 1 << 4
+const PARSE_FLAGS_JSDOC: ParseFlags = 1 << 5

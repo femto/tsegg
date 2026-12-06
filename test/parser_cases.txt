@@ -1,0 +1,54 @@
+=== statements
+let x = 1 + 2 * f(a, b.c);
+if (x) { y = [1, 'a'] } else return x?.y;
+var a, b = 3, c;
+const d = { e, f: 1, ...g, [h]: 2, "i": 3, 4: 5 };
+=== loops
+for (let i = 0; i < n; i++) { continue; }
+for (const k in o) break;
+for (var v of xs) {}
+for (;;) ;
+do x--; while (x > 0)
+while (true) { if (a) break outer; }
+outer: for (;;) {}
+=== switch and try
+switch (k) { case 1: case 2: a(); break; default: b() }
+try { t() } catch (e) { c(e) } finally { f() }
+try {} catch { }
+throw new Error("x");
+debugger;
+with (o) p;
+=== expressions
+a = b ? c : d, e;
+x **= 2 ** 3 ** 4;
+-x ** 2;
+!a && b || c ?? d;
+typeof a === "string" && void 0 !== delete o.p;
+new Foo;
+new Foo.Bar(1)(2)[3];
+a?.[0]?.(1);
+x = /re+/g.test(s);
+++a + b-- - +c;
+f(...args, ,);
+o.p.q.r = a[b][c];
+y = x => x * 2;
+z = async w => w;
+=== destructuring
+let { a, b: [c, ...d], e = 1 } = o;
+var [, f, , ...g] = h;
+=== errors
+let = ;
+if (x { y }
+f(1, 2;
+a.;
+x = { a: 1 b: 2 };
+var 1;
+return
+)
+let s = "unterminated
+=== asi
+let a = 1
+let b = a
+++b
+x
+(y)

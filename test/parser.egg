@@ -1,0 +1,114 @@
+// The parser on test/parser_cases.txt: test/parser.expected is what the Go
+// code prints for the same text (tools/goref.sh parser).
+uses io, alloc, fs
+
+const parser = @import("tsegg/parser/parser")
+const ast = @import("tsegg/ast/ast_generated")
+const hand = @import("tsegg/ast/ast")
+const diag = @import("tsegg/ast/diagnostic")
+const po = @import("tsegg/ast/parseoptions")
+const k = @import("tsegg/ast/kind_generated")
+const sk = @import("tsegg/core/scriptkind")
+const rooted_path = @import("tsegg/tspath/rooted_path")
+
+fn has_text(kind: k.Kind) bool {
+    switch (kind) {
+        k.KIND_IDENTIFIER, k.KIND_PRIVATE_IDENTIFIER, k.KIND_STRING_LITERAL, k.KIND_NUMERIC_LITERAL, k.KIND_BIG_INT_LITERAL, k.KIND_REGULAR_EXPRESSION_LITERAL, k.KIND_NO_SUBSTITUTION_TEMPLATE_LITERAL => {
+            return true
+        }
+        else => {
+            return false
+        }
+    }
+}
+
+fn dump(io: Io, a: Allocator, f: ast.AstStore, n: ast.NodeId, depth: i64) void {
+    var line: Buf(u8) = .empty
+    defer a.free(line)
+    var i: i64 = 0
+    while (i < depth) {
+        a.append_str(&line, "  ")
+        i = i + 1
+    }
+    a.append_str(&line, f.kind(n).string(a))
+    a.append_str(&line, " [")
+    a.append_int(&line, f.pos(n))
+    a.append_str(&line, ",")
+    a.append_int(&line, f.end(n))
+    a.append_str(&line, "] ")
+    a.append_int(&line, @as(i64, @as(u32, f.flags(n))))
+    if (has_text(f.kind(n))) {
+        a.append_str(&line, " |")
+        a.append_str(&line, hand.text(f, a, n))
+        a.append_str(&line, "|")
+    }
+    io.print(line)
+    _ = f.for_each_child(n, fn(c: ast.NodeId) bool {
+        dump(io, a, f, c, depth + 1)
+        return false
+    })
+}
+
+fn main(io: Io, a: Allocator, fs: Fs) !void {
+    const data = try fs.read(a, "test/parser_cases.txt")
+    defer a.free(data)
+    var factory = ast.new_ast_store(a)
+    var diags = diag.new_diagnostic_store(a)
+    // "=== name\ntext" cases, as Go's strings.Split(data, "=== ")[1:]
+    var starts: Buf(i64) = .empty
+    defer a.free(starts)
+    var i: i64 = 0
+    while (i + 4 <= @len(data)) {
+        if (data[i..i + 4] == "=== ") {
+            a.push(&starts, i)
+        }
+        i = i + 1
+    }
+    var c: i64 = 0
+    while (c < @len(starts)) {
+        const start = starts[c] + 4
+        const end = if (c + 1 < @len(starts)) starts[c + 1] else @len(data)
+        var nl = start
+        while (data[nl] != '\n') {
+            nl = nl + 1
+        }
+        const name_buf = a.concat(data[start..nl], "")
+        defer a.free(name_buf)
+        const name = a.leak(name_buf)
+        const text_buf = a.concat(data[nl + 1..end], "")
+        defer a.free(text_buf)
+        const text = a.leak(text_buf)
+        io.print("=== ", name)
+        var file_name: Buf(u8) = .empty
+        defer a.free(file_name)
+        a.append_str(&file_name, "/")
+        for (name) |ch| {
+            a.push(&file_name, if (ch == ' ') '_' else ch)
+        }
+        a.append_str(&file_name, ".ts")
+        const opts = po.SourceFileParseOptions{ .file_name = @as(rooted_path.RootedFilePath, a.leak(file_name)), .path_key = "", .external_module_indicator_options = po.ExternalModuleIndicatorOptions{ .jsx = false, .force = false } }
+        const r = parser.parse_source_file(a, factory, diags, opts, text, sk.SCRIPT_KIND_TS)
+        factory = r.factory
+        diags = r.diags
+        dump(io, a, factory, r.file, 0)
+        const data_ = factory.source_file(r.file)
+        const span = data_.diagnostics
+        var j: i64 = 0
+        while (j < @as(i64, span.count)) {
+            const d = diags.ids[@as(i64, span.start) + j]
+            const message = diags.localize(a, d)
+            defer a.free(message)
+            io.print("error ", diags.code(d), " [", diags.pos(d), ",", diags.end(d), ") ", message)
+            for (diags.related_information(d)) |rel| {
+                const rm = diags.localize(a, rel)
+                defer a.free(rm)
+                io.print("  related ", diags.code(rel), " [", diags.pos(rel), ",", diags.end(rel), ") ", rm)
+            }
+            j = j + 1
+        }
+        io.print("nodes=", data_.node_count, " identifiers=", data_.identifier_count)
+        c = c + 1
+    }
+    factory.free(a)
+    diags.free(a)
+}

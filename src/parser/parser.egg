@@ -139,6 +139,22 @@ const Parser = struct {
     // The lists createMissingList made (Go's missingListNodes sentinel).
     missing_lists: Buf(ast.NodeListId)
 
+    // Ends the parser and gives the program's stores back with the file.
+    fn finish(sink self: Parser, file: ast.NodeId) ParseResult {
+        const a = self.a
+        self.scanner.free(a)
+        a.free(self.diagnostics)
+        a.free(self.js_diagnostics)
+        a.free(self.jsdoc_diagnostics)
+        a.free(self.not_parenthesized_arrow)
+        a.free(self.jsdoc_infos)
+        a.free(self.possible_await_spans)
+        a.free(self.reparse_list)
+        a.free(self.reparsed_clones)
+        a.free(self.missing_lists)
+        return ParseResult{ .file = file, .factory = self.factory, .diags = self.diags }
+    }
+
     fn free(sink self: Parser, a: Allocator) void {
         self.scanner.free(a)
         self.factory.free(a)
@@ -5063,11 +5079,58 @@ fn is_missing_node_list(p: Parser, list: ast.NodeListId) bool {
 
 // putParser: ported with the part that uses it.
 
-fn parse_source_file(opts: parseoptions.SourceFileParseOptions, source_text: str, script_kind: scriptkind.ScriptKind) ast.NodeId {
-    _ = opts
-    _ = source_text
-    _ = script_kind
-    @panic("not ported: ParseSourceFile")
+// What ParseSourceFile gives back: the source file, and the program's
+// stores, which the parser had while it parsed.
+const ParseResult = struct {
+    file: ast.NodeId
+    factory: ast.AstStore
+    diags: diag.DiagnosticStore
+}
+
+// Go takes a parser from its pool; here one is made for the file and given
+// the program's stores (PORTING.md).
+fn parse_source_file(a: Allocator, sink factory: ast.AstStore, sink diags: diag.DiagnosticStore, opts: parseoptions.SourceFileParseOptions, source_text: str, script_kind: scriptkind.ScriptKind) ParseResult {
+    var p = new_parser(a, factory, diags)
+    p.initialize_state(opts, source_text, script_kind)
+    _ = p.next_token()
+    var file = ast.NODE_ID_NONE
+    if (p.script_kind == scriptkind.SCRIPT_KIND_JSON) {
+        file = p.parse_json_text()
+    } else {
+        file = p.parse_source_file_worker()
+    }
+    return p.finish(file)
+}
+
+fn new_parser(a: Allocator, sink factory: ast.AstStore, sink diags: diag.DiagnosticStore) Parser {
+    return Parser{
+        .a = a,
+        .scanner = scanner.new_scanner(),
+        .factory = factory,
+        .diags = diags,
+        .opts = parseoptions.SourceFileParseOptions{ .file_name = "", .path_key = "", .external_module_indicator_options = parseoptions.ExternalModuleIndicatorOptions{ .jsx = false, .force = false } },
+        .source_text = "",
+        .script_kind = scriptkind.SCRIPT_KIND_UNKNOWN,
+        .language_variant = languagevariant.LANGUAGE_VARIANT_STANDARD,
+        .diagnostics = .empty,
+        .js_diagnostics = .empty,
+        .jsdoc_diagnostics = .empty,
+        .token = k.KIND_UNKNOWN,
+        .source_flags = nf.NODE_FLAGS_NONE,
+        .context_flags = nf.NODE_FLAGS_NONE,
+        .parsing_contexts = 0,
+        .statement_has_await_identifier = false,
+        .has_deprecated_tag = false,
+        .has_parse_error = false,
+        .identifier_count = 0,
+        .not_parenthesized_arrow = .empty,
+        .jsdoc_infos = .empty,
+        .possible_await_spans = .empty,
+        .reparse_list = .empty,
+        .current_parent = ast.NODE_ID_NONE,
+        .reparsed_clones = .empty,
+        .missing_lists = .empty,
+    }
 }
 
 fn get_error_span_for_node(f: ast.AstStore, source_text: str, node: ast.NodeId) core_text.TextRange {

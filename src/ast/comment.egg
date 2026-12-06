@@ -1,4 +1,5 @@
-// Port of CommentDirective and CommentDirectiveKind from tsc/internal/ast/ast.go.
+// Port of CommentDirective, CommentDirectiveKind, CommentRange and
+// NewCommentRange from tsc/internal/ast/ast.go.
 const text = @import("../core/text.egg")
 
 const CommentDirectiveKind = distinct i32
@@ -10,4 +11,21 @@ const COMMENT_DIRECTIVE_KIND_IGNORE: CommentDirectiveKind = 2
 const CommentDirective = struct {
     loc: text.TextRange
     kind: CommentDirectiveKind
+}
+
+const k = @import("kind_generated.egg")
+
+// CommentRange
+const CommentRange = struct {
+    loc: text.TextRange
+    kind: k.Kind
+    has_trailing_new_line: bool
+}
+
+fn new_comment_range(kind: k.Kind, pos: i64, end: i64, has_trailing_new_line: bool) CommentRange {
+    return CommentRange{
+        .loc = text.new_text_range(pos, end),
+        .kind = kind,
+        .has_trailing_new_line = has_trailing_new_line,
+    }
 }

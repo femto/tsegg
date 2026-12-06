@@ -1,0 +1,2 @@
+// Port of tsc/internal/parser/jsdoc.go: its Parser methods are functions
+// taking the parser (PORTING.md). Not ported yet but withJSDoc's lazy path.

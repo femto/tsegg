@@ -1,0 +1,17 @@
+// Port of tsc/internal/ast/parseoptions.go (so far: the options; Go's
+// GetExternalModuleIndicatorOptions needs the compiler options, and
+// SetExternalModuleIndicator comes with the parser's finishSourceFile).
+
+const rooted_path = @import("../tspath/rooted_path.egg")
+const pathkey = @import("../tspath/pathkey.egg")
+
+const SourceFileParseOptions = struct {
+    file_name: rooted_path.RootedFilePath
+    path_key: pathkey.PathKey
+    external_module_indicator_options: ExternalModuleIndicatorOptions
+}
+
+const ExternalModuleIndicatorOptions = struct {
+    jsx: bool
+    force: bool
+}

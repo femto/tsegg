@@ -3478,114 +3478,445 @@ const Parser = struct {
     }
 
     fn parse_left_hand_side_expression_or_higher(inout p: Parser) ast.NodeId {
-        @panic("not ported: parseLeftHandSideExpressionOrHigher")
+        // Original Ecma:
+        // LeftHandSideExpression: See 11.2
+        //      NewExpression
+        //      CallExpression
+        //
+        // Our simplification:
+        //
+        // LeftHandSideExpression: See 11.2
+        //      MemberExpression
+        //      CallExpression
+        //
+        // See comment in parseMemberExpressionOrHigher on how we replaced NewExpression with
+        // MemberExpression to make our lives easier.
+        //
+        // to best understand the below code, it's important to see how CallExpression expands
+        // out into its own productions:
+        //
+        // CallExpression:
+        //      MemberExpression Arguments
+        //      CallExpression Arguments
+        //      CallExpression[Expression]
+        //      CallExpression.IdentifierName
+        //      import (AssignmentExpression)
+        //      super Arguments
+        //      super.IdentifierName
+        //
+        // Because of the recursion in these calls, we need to bottom out first. There are three
+        // bottom out states we can run into: 1) We see 'super' which must start either of
+        // the last two CallExpression productions. 2) We see 'import' which must start import call.
+        // 3)we have a MemberExpression which either completes the LeftHandSideExpression,
+        // or starts the beginning of the first four CallExpression productions.
+        const pos = p.node_pos()
+        var expression = ast.NODE_ID_NONE
+        if (p.token == k.KIND_IMPORT_KEYWORD) {
+            if (p.look_ahead(Parser.next_token_is_open_paren_or_less_than)) {
+                // We don't want to eagerly consume all import keyword as import call expression so we look ahead to find "("
+                // For example:
+                //      var foo3 = require("subfolder
+                //      import * as foo1 from "module-from-node
+                // We want this import to be a statement rather than import call expression
+                p.source_flags = p.source_flags | nf.NODE_FLAGS_POSSIBLY_CONTAINS_DYNAMIC_IMPORT
+                expression = p.parse_keyword_expression()
+            } else if (p.look_ahead(Parser.next_token_is_dot)) {
+                // This is an 'import.*' metaproperty (i.e. 'import.meta')
+                _ = p.next_token() // advance past the 'import'
+                _ = p.next_token() // advance past the dot
+                const name = p.parse_import_meta_property_name()
+                expression = p.finish_node(p.factory.new_meta_property(p.a, k.KIND_IMPORT_KEYWORD, name), pos)
+                if (ast_util.is_import_phase_meta_property(p.factory, p.a, expression)) {
+                    if (p.token == k.KIND_OPEN_PAREN_TOKEN or p.token == k.KIND_LESS_THAN_TOKEN) {
+                        p.source_flags = p.source_flags | nf.NODE_FLAGS_POSSIBLY_CONTAINS_DYNAMIC_IMPORT
+                    }
+                } else {
+                    p.source_flags = p.source_flags | nf.NODE_FLAGS_POSSIBLY_CONTAINS_IMPORT_META
+                }
+            } else {
+                expression = p.parse_member_expression_or_higher()
+            }
+        } else if (p.token == k.KIND_SUPER_KEYWORD) {
+            expression = p.parse_super_expression()
+        } else {
+            expression = p.parse_member_expression_or_higher()
+        }
+        // Now, we *may* be complete.  However, we might have consumed the start of a
+        // CallExpression or OptionalExpression.  As such, we need to consume the rest
+        // of it here to be complete.
+        return p.parse_call_expression_rest(pos, expression)
     }
 
     fn next_token_is_dot(inout p: Parser) bool {
-        @panic("not ported: nextTokenIsDot")
+        return p.next_token() == k.KIND_DOT_TOKEN
     }
 
     fn parse_import_meta_property_name(inout p: Parser) ast.NodeId {
-        @panic("not ported: parseImportMetaPropertyName")
+        switch (p.token) {
+            k.KIND_DEFER_KEYWORD, k.KIND_SOURCE_KEYWORD => {
+                if (p.current_import_phase_modifier() == k.KIND_UNKNOWN) {
+                    _ = p.parse_error_at_current_token(m.KEYWORDS_CANNOT_CONTAIN_ESCAPE_CHARACTERS, NO_ARGS[0..])
+                }
+            }
+            else => {}
+        }
+        return p.parse_identifier_name()
     }
 
     fn parse_super_expression(inout p: Parser) ast.NodeId {
-        @panic("not ported: parseSuperExpression")
+        const pos = p.node_pos()
+        var expression = p.parse_keyword_expression()
+        if (p.token == k.KIND_LESS_THAN_TOKEN) {
+            const start_pos = p.node_pos()
+            const type_arguments = p.try_parse_type_arguments_in_expression()
+            if (type_arguments != ast.NODE_LIST_ID_NONE) {
+                _ = p.parse_error_at(start_pos, p.node_pos(), m.X_SUPER_MAY_NOT_USE_TYPE_ARGUMENTS, NO_ARGS[0..])
+                if (!p.is_template_start_of_tagged_template()) {
+                    expression = p.finish_node(p.factory.new_expression_with_type_arguments(p.a, expression, type_arguments), pos)
+                }
+            }
+        }
+        if (p.token == k.KIND_OPEN_PAREN_TOKEN or p.token == k.KIND_DOT_TOKEN or p.token == k.KIND_OPEN_BRACKET_TOKEN) {
+            return expression
+        }
+        // If we have seen "super" it must be followed by '(' or '.'.
+        // If it wasn't then just try to parse out a '.' and report an error.
+        _ = p.parse_error_at_current_token(m.X_SUPER_MUST_BE_FOLLOWED_BY_AN_ARGUMENT_LIST_OR_MEMBER_ACCESS, NO_ARGS[0..])
+        // private names will never work with `super` (`super.#foo`), but that's a semantic error, not syntactic
+        const name = p.parse_right_side_of_dot(true, true, true)
+        return p.finish_node(p.factory.new_property_access_expression(p.a, expression, ast.NODE_ID_NONE, name, nf.NODE_FLAGS_NONE), pos)
     }
 
     fn is_template_start_of_tagged_template(inout p: Parser) bool {
-        @panic("not ported: isTemplateStartOfTaggedTemplate")
+        return p.token == k.KIND_NO_SUBSTITUTION_TEMPLATE_LITERAL or p.token == k.KIND_TEMPLATE_HEAD
     }
 
     fn try_parse_type_arguments_in_expression(inout p: Parser) ast.NodeListId {
-        @panic("not ported: tryParseTypeArgumentsInExpression")
+        // TypeArguments must not be parsed in JavaScript files to avoid ambiguity with binary operators.
+        // Check the cheap preconditions before saving the parser state: unless the current token is `<`
+        // (or `<<`, which reScanLessThanToken would split), there is nothing to speculatively parse and
+        // the mark/rewind would be a no-op.
+        if (p.context_flags & nf.NODE_FLAGS_JAVA_SCRIPT_FILE != 0 or (p.token != k.KIND_LESS_THAN_TOKEN and p.token != k.KIND_LESS_THAN_LESS_THAN_TOKEN)) {
+            return ast.NODE_LIST_ID_NONE
+        }
+        const state = p.mark()
+        if (p.re_scan_less_than_token() == k.KIND_LESS_THAN_TOKEN) {
+            _ = p.next_token()
+            const type_arguments = p.parse_delimited_list(PC_TYPE_ARGUMENTS, Parser.parse_type)
+            // If it doesn't have the closing `>` then it's definitely not an type argument list.
+            if (p.re_scan_greater_than_token() == k.KIND_GREATER_THAN_TOKEN) {
+                _ = p.next_token()
+                // We successfully parsed a type argument list. The next token determines whether we want to
+                // treat it as such. If the type argument list is followed by `(` or a template literal, as in
+                // `f<number>(42)`, we favor the type argument interpretation even though JavaScript would view
+                // it as a relational expression.
+                if (p.can_follow_type_arguments_in_expression()) {
+                    return type_arguments
+                }
+            }
+        }
+        p.rewind(state)
+        return ast.NODE_LIST_ID_NONE
     }
 
     fn can_follow_type_arguments_in_expression(inout p: Parser) bool {
-        @panic("not ported: canFollowTypeArgumentsInExpression")
+        switch (p.token) {
+            // These tokens can follow a type argument list in a call expression:
+            // foo<x>(
+            // foo<T> `...`
+            // foo<T> `...${100}...`
+            k.KIND_OPEN_PAREN_TOKEN, k.KIND_NO_SUBSTITUTION_TEMPLATE_LITERAL, k.KIND_TEMPLATE_HEAD => {
+                return true
+            }
+            // A type argument list followed by `<` never makes sense, and a type argument list followed
+            // by `>` is ambiguous with a (re-scanned) `>>` operator, so we disqualify both. Also, in
+            // this context, `+` and `-` are unary operators, not binary operators.
+            k.KIND_LESS_THAN_TOKEN, k.KIND_GREATER_THAN_TOKEN, k.KIND_PLUS_TOKEN, k.KIND_MINUS_TOKEN => {
+                return false
+            }
+            else => {}
+        }
+        // We favor the type argument list interpretation when it is immediately followed by
+        // a line break, a binary operator, or something that can't start an expression.
+        return p.has_preceding_line_break() or p.is_binary_operator() or !p.is_start_of_expression()
     }
 
     fn parse_member_expression_or_higher(inout p: Parser) ast.NodeId {
-        @panic("not ported: parseMemberExpressionOrHigher")
+        // Note: to make our lives simpler, we decompose the NewExpression productions and
+        // place ObjectCreationExpression and FunctionExpression into PrimaryExpression.
+        // like so:
+        //
+        //   PrimaryExpression : See 11.1
+        //      this
+        //      Identifier
+        //      Literal
+        //      ArrayLiteral
+        //      ObjectLiteral
+        //      (Expression)
+        //      FunctionExpression
+        //      new MemberExpression Arguments?
+        //
+        //   MemberExpression : See 11.2
+        //      PrimaryExpression
+        //      MemberExpression[Expression]
+        //      MemberExpression.IdentifierName
+        //
+        //   CallExpression : See 11.2
+        //      MemberExpression
+        //      CallExpression Arguments
+        //      CallExpression[Expression]
+        //      CallExpression.IdentifierName
+        //
+        // Technically this is ambiguous.  i.e. CallExpression defines:
+        //
+        //   CallExpression:
+        //      CallExpression Arguments
+        //
+        // If you see: "new Foo()"
+        //
+        // Then that could be treated as a single ObjectCreationExpression, or it could be
+        // treated as the invocation of "new Foo".  We disambiguate that in code (to match
+        // the original grammar) by making sure that if we see an ObjectCreationExpression
+        // we always consume arguments if they are there. So we treat "new Foo()" as an
+        // object creation only, and not at all as an invocation.  Another way to think
+        // about this is that for every "new" that we see, we will consume an argument list if
+        // it is there as part of the *associated* object creation node.  Any additional
+        // argument lists we see, will become invocation expressions.
+        //
+        // Because there are no other places in the grammar now that refer to FunctionExpression
+        // or ObjectCreationExpression, it is safe to push down into the PrimaryExpression
+        // production.
+        //
+        // Because CallExpression and MemberExpression are left recursive, we need to bottom out
+        // of the recursion immediately.  So we parse out a primary expression to start with.
+        const pos = p.node_pos()
+        const expression = p.parse_primary_expression()
+        return p.parse_member_expression_rest(pos, expression, true)
     }
 
-    fn parse_member_expression_rest(inout p: Parser, pos: i64, expression: ast.NodeId, allow_optional_chain: bool) ast.NodeId {
-        _ = pos
-        _ = expression
-        _ = allow_optional_chain
-        @panic("not ported: parseMemberExpressionRest")
+    fn parse_member_expression_rest(inout p: Parser, pos: i64, expr: ast.NodeId, allow_optional_chain: bool) ast.NodeId {
+        var expression = expr
+        while (true) {
+            var question_dot_token = ast.NODE_ID_NONE
+            var is_property_access = false
+            if (allow_optional_chain and p.is_start_of_optional_property_or_element_access_chain()) {
+                question_dot_token = p.parse_expected_token(k.KIND_QUESTION_DOT_TOKEN)
+                is_property_access = utilities.token_is_identifier_or_keyword(p.token)
+            } else {
+                is_property_access = p.parse_optional(k.KIND_DOT_TOKEN)
+            }
+            if (is_property_access) {
+                expression = p.parse_property_access_expression_rest(pos, expression, question_dot_token)
+                continue
+            }
+            // when in the [Decorator] context, we do not parse ElementAccess as it could be part of a ComputedPropertyName
+            if ((question_dot_token != ast.NODE_ID_NONE or !p.in_decorator_context()) and p.parse_optional(k.KIND_OPEN_BRACKET_TOKEN)) {
+                expression = p.parse_element_access_expression_rest(pos, expression, question_dot_token)
+                continue
+            }
+            if (p.is_template_start_of_tagged_template()) {
+                // Absorb type arguments into TemplateExpression when preceding expression is ExpressionWithTypeArguments
+                if (question_dot_token == ast.NODE_ID_NONE and p.factory.is_expression_with_type_arguments(expression)) {
+                    const original = p.factory.expression_with_type_arguments(expression)
+                    expression = p.parse_tagged_template_rest(pos, original.expression, question_dot_token, original.type_arguments)
+                    p.unparse_expression_with_type_arguments(original.expression, original.type_arguments, expression)
+                } else {
+                    expression = p.parse_tagged_template_rest(pos, expression, question_dot_token, ast.NODE_LIST_ID_NONE)
+                }
+                continue
+            }
+            if (question_dot_token == ast.NODE_ID_NONE) {
+                if (p.token == k.KIND_EXCLAMATION_TOKEN and !p.has_preceding_line_break()) {
+                    _ = p.next_token()
+                    const node = p.finish_node(p.factory.new_non_null_expression(p.a, expression, nf.NODE_FLAGS_NONE), pos)
+                    expression = p.check_js_syntax(node)
+                    continue
+                }
+                const type_arguments = p.try_parse_type_arguments_in_expression()
+                if (type_arguments != ast.NODE_LIST_ID_NONE) {
+                    expression = p.finish_node(p.factory.new_expression_with_type_arguments(p.a, expression, type_arguments), pos)
+                    continue
+                }
+            }
+            return expression
+        }
+        @panic("unreachable")
     }
 
     fn is_start_of_optional_property_or_element_access_chain(inout p: Parser) bool {
-        @panic("not ported: isStartOfOptionalPropertyOrElementAccessChain")
+        return p.token == k.KIND_QUESTION_DOT_TOKEN and p.look_ahead(Parser.next_token_is_identifier_or_keyword_or_open_bracket_or_template)
     }
 
     fn next_token_is_identifier_or_keyword_or_open_bracket_or_template(inout p: Parser) bool {
-        @panic("not ported: nextTokenIsIdentifierOrKeywordOrOpenBracketOrTemplate")
+        _ = p.next_token()
+        return utilities.token_is_identifier_or_keyword(p.token) or p.token == k.KIND_OPEN_BRACKET_TOKEN or p.is_template_start_of_tagged_template()
     }
 
     fn parse_property_access_expression_rest(inout p: Parser, pos: i64, expression: ast.NodeId, question_dot_token: ast.NodeId) ast.NodeId {
-        _ = pos
-        _ = expression
-        _ = question_dot_token
-        @panic("not ported: parsePropertyAccessExpressionRest")
+        const name = p.parse_right_side_of_dot(true, true, true)
+        const is_optional_chain = question_dot_token != ast.NODE_ID_NONE or p.try_reparse_optional_chain(expression)
+        const flags = if (is_optional_chain) nf.NODE_FLAGS_OPTIONAL_CHAIN else nf.NODE_FLAGS_NONE
+        const property_access = p.factory.new_property_access_expression(p.a, expression, question_dot_token, name, flags)
+        if (is_optional_chain and p.factory.is_private_identifier(name)) {
+            _ = p.parse_error_at_range(p.skip_range_trivia(p.factory.loc(name)), m.AN_OPTIONAL_CHAIN_CANNOT_CONTAIN_PRIVATE_IDENTIFIERS, NO_ARGS[0..])
+        }
+        if (p.factory.is_expression_with_type_arguments(expression)) {
+            const type_arguments = hand.type_argument_list(p.factory, expression)
+            if (type_arguments != ast.NODE_LIST_ID_NONE) {
+                const list_loc = p.factory.node_list_loc(type_arguments)
+                const loc = core_text.new_text_range(list_loc.pos() - 1, tokens.skip_trivia(p.source_text, list_loc.end()) + 1)
+                _ = p.parse_error_at_range(loc, m.AN_INSTANTIATION_EXPRESSION_CANNOT_BE_FOLLOWED_BY_A_PROPERTY_ACCESS, NO_ARGS[0..])
+            }
+        }
+        return p.finish_node(property_access, pos)
     }
 
-    fn try_reparse_optional_chain(inout p: Parser, node: ast.NodeId) bool {
-        _ = node
-        @panic("not ported: tryReparseOptionalChain")
+    fn try_reparse_optional_chain(inout p: Parser, n: ast.NodeId) bool {
+        var node = n
+        if (p.factory.flags(node) & nf.NODE_FLAGS_OPTIONAL_CHAIN != 0) {
+            return true
+        }
+        // check for an optional chain in a non-null expression
+        if (p.factory.is_non_null_expression(node)) {
+            var expr = hand.expression(p.factory, p.a, node)
+            while (p.factory.is_non_null_expression(expr) and p.factory.flags(expr) & nf.NODE_FLAGS_OPTIONAL_CHAIN == 0) {
+                expr = hand.expression(p.factory, p.a, expr)
+            }
+            if (p.factory.flags(expr) & nf.NODE_FLAGS_OPTIONAL_CHAIN != 0) {
+                // this is part of an optional chain. Walk down from `node` to `expression` and set the flag.
+                while (p.factory.is_non_null_expression(node)) {
+                    p.factory.set_flags(node, p.factory.flags(node) | nf.NODE_FLAGS_OPTIONAL_CHAIN)
+                    node = hand.expression(p.factory, p.a, node)
+                }
+                return true
+            }
+        }
+        return false
     }
 
     fn parse_element_access_expression_rest(inout p: Parser, pos: i64, expression: ast.NodeId, question_dot_token: ast.NodeId) ast.NodeId {
-        _ = pos
-        _ = expression
-        _ = question_dot_token
-        @panic("not ported: parseElementAccessExpressionRest")
+        var argument_expression = p.create_missing_identifier()
+        if (p.token == k.KIND_CLOSE_BRACKET_TOKEN) {
+            _ = p.parse_error_at(p.node_pos(), p.node_pos(), m.AN_ELEMENT_ACCESS_EXPRESSION_SHOULD_TAKE_AN_ARGUMENT, NO_ARGS[0..])
+        } else {
+            argument_expression = p.parse_expression_allow_in()
+        }
+        _ = p.parse_expected(k.KIND_CLOSE_BRACKET_TOKEN)
+        const is_optional_chain = question_dot_token != ast.NODE_ID_NONE or p.try_reparse_optional_chain(expression)
+        const flags = if (is_optional_chain) nf.NODE_FLAGS_OPTIONAL_CHAIN else nf.NODE_FLAGS_NONE
+        return p.finish_node(p.factory.new_element_access_expression(p.a, expression, question_dot_token, argument_expression, flags), pos)
     }
 
-    fn parse_call_expression_rest(inout p: Parser, pos: i64, expression: ast.NodeId) ast.NodeId {
-        _ = pos
-        _ = expression
-        @panic("not ported: parseCallExpressionRest")
+    fn parse_call_expression_rest(inout p: Parser, pos: i64, expr: ast.NodeId) ast.NodeId {
+        var expression = expr
+        while (true) {
+            expression = p.parse_member_expression_rest(pos, expression, true)
+            var type_arguments = ast.NODE_LIST_ID_NONE
+            const question_dot_token = p.parse_optional_token(k.KIND_QUESTION_DOT_TOKEN)
+            if (question_dot_token != ast.NODE_ID_NONE) {
+                type_arguments = p.try_parse_type_arguments_in_expression()
+                if (p.is_template_start_of_tagged_template()) {
+                    expression = p.parse_tagged_template_rest(pos, expression, question_dot_token, type_arguments)
+                    continue
+                }
+            }
+            if (type_arguments != ast.NODE_LIST_ID_NONE or p.token == k.KIND_OPEN_PAREN_TOKEN) {
+                // Absorb type arguments into CallExpression when preceding expression is ExpressionWithTypeArguments
+                if (question_dot_token == ast.NODE_ID_NONE and p.factory.kind(expression) == k.KIND_EXPRESSION_WITH_TYPE_ARGUMENTS) {
+                    type_arguments = hand.type_argument_list(p.factory, expression)
+                    expression = p.factory.expression_with_type_arguments(expression).expression
+                }
+                const inner = expression
+                const argument_list = p.parse_argument_list()
+                const is_optional_chain = question_dot_token != ast.NODE_ID_NONE or p.try_reparse_optional_chain(expression)
+                const flags = if (is_optional_chain) nf.NODE_FLAGS_OPTIONAL_CHAIN else nf.NODE_FLAGS_NONE
+                const call = p.finish_node(p.factory.new_call_expression(p.a, expression, question_dot_token, type_arguments, argument_list, flags), pos)
+                expression = p.check_js_syntax(call)
+                p.unparse_expression_with_type_arguments(inner, type_arguments, expression)
+                continue
+            }
+            if (question_dot_token != ast.NODE_ID_NONE) {
+                // We parsed `?.` but then failed to parse anything, so report a missing identifier here.
+                _ = p.parse_error_at_current_token(m.IDENTIFIER_EXPECTED, NO_ARGS[0..])
+                const name = p.create_missing_identifier()
+                expression = p.finish_node(p.factory.new_property_access_expression(p.a, expression, question_dot_token, name, nf.NODE_FLAGS_OPTIONAL_CHAIN), pos)
+            }
+            break
+        }
+        return expression
     }
 
     fn parse_argument_list(inout p: Parser) ast.NodeListId {
-        @panic("not ported: parseArgumentList")
+        _ = p.parse_expected(k.KIND_OPEN_PAREN_TOKEN)
+        const result = p.parse_delimited_list(PC_ARGUMENT_EXPRESSIONS, Parser.parse_argument_expression)
+        _ = p.parse_expected(k.KIND_CLOSE_PAREN_TOKEN)
+        return result
     }
 
     fn parse_argument_expression(inout p: Parser) ast.NodeId {
-        @panic("not ported: parseArgumentExpression")
+        return p.do_in_context(nf.NODE_FLAGS_DISALLOW_IN_CONTEXT | nf.NODE_FLAGS_DECORATOR_CONTEXT, false, Parser.parse_argument_or_array_literal_element)
     }
 
     fn parse_argument_or_array_literal_element(inout p: Parser) ast.NodeId {
-        @panic("not ported: parseArgumentOrArrayLiteralElement")
+        switch (p.token) {
+            k.KIND_DOT_DOT_DOT_TOKEN => {
+                return p.parse_spread_element()
+            }
+            k.KIND_COMMA_TOKEN => {
+                return p.finish_node(p.factory.new_omitted_expression(p.a), p.node_pos())
+            }
+            else => {}
+        }
+        return p.parse_assignment_expression_or_higher()
     }
 
     fn parse_spread_element(inout p: Parser) ast.NodeId {
-        @panic("not ported: parseSpreadElement")
+        const pos = p.node_pos()
+        _ = p.parse_expected(k.KIND_DOT_DOT_DOT_TOKEN)
+        const expression = p.parse_assignment_expression_or_higher()
+        return p.finish_node(p.factory.new_spread_element(p.a, expression), pos)
     }
 
     fn parse_tagged_template_rest(inout p: Parser, pos: i64, tag: ast.NodeId, question_dot_token: ast.NodeId, type_arguments: ast.NodeListId) ast.NodeId {
-        _ = pos
-        _ = tag
-        _ = question_dot_token
-        _ = type_arguments
-        @panic("not ported: parseTaggedTemplateRest")
+        var template = ast.NODE_ID_NONE
+        if (p.token == k.KIND_NO_SUBSTITUTION_TEMPLATE_LITERAL) {
+            _ = p.re_scan_template_token(true)
+            template = p.parse_literal_expression()
+        } else {
+            template = p.parse_template_expression(true)
+        }
+        const is_optional_chain = question_dot_token != ast.NODE_ID_NONE or p.factory.flags(tag) & nf.NODE_FLAGS_OPTIONAL_CHAIN != 0
+        const flags = if (is_optional_chain) nf.NODE_FLAGS_OPTIONAL_CHAIN else nf.NODE_FLAGS_NONE
+        const node = p.finish_node(p.factory.new_tagged_template_expression(p.a, tag, question_dot_token, type_arguments, template, flags), pos)
+        return p.check_js_syntax(node)
     }
 
     fn parse_template_expression(inout p: Parser, is_tagged_template: bool) ast.NodeId {
-        _ = is_tagged_template
-        @panic("not ported: parseTemplateExpression")
+        const pos = p.node_pos()
+        const head = p.parse_template_head(is_tagged_template)
+        const spans = p.parse_template_spans(is_tagged_template)
+        return p.finish_node(p.factory.new_template_expression(p.a, head, spans), pos)
     }
 
     fn parse_template_spans(inout p: Parser, is_tagged_template: bool) ast.NodeListId {
-        _ = is_tagged_template
-        @panic("not ported: parseTemplateSpans")
+        const pos = p.node_pos()
+        var list: Buf(ast.NodeId) = .empty
+        defer p.a.free(list)
+        while (true) {
+            const span = p.parse_template_span(is_tagged_template)
+            p.a.push(&list, span)
+            if (p.factory.kind(p.factory.template_span(span).literal) != k.KIND_TEMPLATE_MIDDLE) {
+                break
+            }
+        }
+        return p.new_node_list(core_text.new_text_range(pos, p.node_pos()), list[0..])
     }
 
     fn parse_template_span(inout p: Parser, is_tagged_template: bool) ast.NodeId {
-        _ = is_tagged_template
-        @panic("not ported: parseTemplateSpan")
+        const pos = p.node_pos()
+        const expression = p.parse_expression_allow_in()
+        const literal = p.parse_literal_of_template_span(is_tagged_template)
+        return p.finish_node(p.factory.new_template_span(p.a, expression, literal), pos)
     }
 
     fn parse_primary_expression(inout p: Parser) ast.NodeId {
@@ -3621,10 +3952,18 @@ const Parser = struct {
     }
 
     fn unparse_expression_with_type_arguments(inout p: Parser, expression: ast.NodeId, type_arguments: ast.NodeListId, result: ast.NodeId) void {
-        _ = expression
-        _ = type_arguments
-        _ = result
-        @panic("not ported: unparseExpressionWithTypeArguments")
+        // force overwrite the `.Parent` of the expression and type arguments to erase the fact that they may have originally been parsed as an ExpressionWithTypeArguments and be parented to such
+        if (expression != ast.NODE_ID_NONE) {
+            p.factory.set_parent(expression, result)
+        }
+        if (type_arguments != ast.NODE_LIST_ID_NONE) {
+            var i: i64 = 0
+            while (i < p.factory.node_list_len(type_arguments)) {
+                const arg = p.factory.node_list_nodes(type_arguments)[i]
+                p.factory.set_parent(arg, result)
+                i = i + 1
+            }
+        }
     }
 
     fn parse_new_expression_or_new_dot_target(inout p: Parser) ast.NodeId {
@@ -3899,8 +4238,7 @@ const Parser = struct {
     }
 
     fn skip_range_trivia(inout p: Parser, text_range: core_text.TextRange) core_text.TextRange {
-        _ = text_range
-        @panic("not ported: skipRangeTrivia")
+        return core_text.new_text_range(tokens.skip_trivia(p.source_text, text_range.pos()), text_range.end())
     }
 
     fn process_pragmas_into_fields(inout p: Parser, context: ast.NodeId) void {

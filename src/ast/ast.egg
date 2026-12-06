@@ -55,7 +55,7 @@ const SourceFileData = struct {
     external_module_indicator: g.NodeId
 }
 
-fn new_source_file(inout f: g.AstStore, a: Allocator, opts: parseoptions.SourceFileParseOptions, text: str, statements: g.NodeListId, end_of_file_token: g.NodeId) g.NodeId {
+fn new_source_file(inout f: g.AstStore, a: Allocator, opts: parseoptions.SourceFileParseOptions, text_: str, statements: g.NodeListId, end_of_file_token: g.NodeId) g.NodeId {
     const idx = @as(u32, @len(f.source_file_data))
     a.push(&f.source_file_data, SourceFileData{
         .symbol = 0,
@@ -64,7 +64,7 @@ fn new_source_file(inout f: g.AstStore, a: Allocator, opts: parseoptions.SourceF
         .facts = 0,
         .file_name = opts.file_name,
         .parse_options = opts,
-        .text = text,
+        .text = text_,
         .statements = statements,
         .end_of_file_token = end_of_file_token,
         .diagnostics = diag.empty_span(),
@@ -382,4 +382,112 @@ fn type_(f: g.AstStore, n: g.NodeId) g.NodeId {
 // f.NewModifier(kind) (ast.go).
 fn new_modifier(inout f: g.AstStore, a: Allocator, kind: k.Kind) g.NodeId {
     return f.new_token(a, kind)
+}
+
+// n.Text() (ast.go). The text a JSX namespaced name or JSDoc text joins is
+// made with a.leak, as text a caller keeps is (PORTING.md).
+fn text(f: g.AstStore, a: Allocator, n: g.NodeId) str {
+    switch (f.kind(n)) {
+        k.KIND_IDENTIFIER => {
+            return f.identifier(n).text
+        }
+        k.KIND_PRIVATE_IDENTIFIER => {
+            return f.private_identifier(n).text
+        }
+        k.KIND_STRING_LITERAL => {
+            return f.string_literal(n).text
+        }
+        k.KIND_NUMERIC_LITERAL => {
+            return f.numeric_literal(n).text
+        }
+        k.KIND_BIG_INT_LITERAL => {
+            return f.big_int_literal(n).text
+        }
+        k.KIND_META_PROPERTY => {
+            return text(f, a, f.meta_property(n).name)
+        }
+        k.KIND_NO_SUBSTITUTION_TEMPLATE_LITERAL => {
+            return f.no_substitution_template_literal(n).text
+        }
+        k.KIND_TEMPLATE_HEAD => {
+            return f.template_head(n).text
+        }
+        k.KIND_TEMPLATE_MIDDLE => {
+            return f.template_middle(n).text
+        }
+        k.KIND_TEMPLATE_TAIL => {
+            return f.template_tail(n).text
+        }
+        k.KIND_JSX_NAMESPACED_NAME => {
+            const d = f.jsx_namespaced_name(n)
+            const joined = a.concat(text(f, a, d.namespace), ":", text(f, a, d.name))
+            defer a.free(joined)
+            return a.leak(joined)
+        }
+        k.KIND_REGULAR_EXPRESSION_LITERAL => {
+            return f.regular_expression_literal(n).text
+        }
+        k.KIND_JSDOC_TEXT => {
+            return join_texts(f, a, f.jsdoc_text(n).text)
+        }
+        k.KIND_JSDOC_LINK => {
+            return join_texts(f, a, f.jsdoc_link(n).text)
+        }
+        k.KIND_JSDOC_LINK_CODE => {
+            return join_texts(f, a, f.jsdoc_link_code(n).text)
+        }
+        k.KIND_JSDOC_LINK_PLAIN => {
+            return join_texts(f, a, f.jsdoc_link_plain(n).text)
+        }
+        else => {}
+    }
+    var b: Buf(u8) = .empty
+    a.append_str(&b, "Unhandled case in Node.Text: ")
+    a.append_str(&b, f.kind(n).string(a))
+    @panic(b)
+}
+
+// strings.Join(texts, "")
+fn join_texts(f: g.AstStore, a: Allocator, texts: g.TextListId) str {
+    var b: Buf(u8) = .empty
+    defer a.free(b)
+    for (f.text_list(texts)) |t| {
+        a.append_str(&b, t)
+    }
+    return a.leak(b)
+}
+
+// n.TypeArgumentList() (ast.go).
+fn type_argument_list(f: g.AstStore, n: g.NodeId) g.NodeListId {
+    switch (f.kind(n)) {
+        k.KIND_CALL_EXPRESSION => {
+            return f.call_expression(n).type_arguments
+        }
+        k.KIND_NEW_EXPRESSION => {
+            return f.new_expression(n).type_arguments
+        }
+        k.KIND_TAGGED_TEMPLATE_EXPRESSION => {
+            return f.tagged_template_expression(n).type_arguments
+        }
+        k.KIND_TYPE_REFERENCE => {
+            return f.type_reference_node(n).type_arguments
+        }
+        k.KIND_EXPRESSION_WITH_TYPE_ARGUMENTS => {
+            return f.expression_with_type_arguments(n).type_arguments
+        }
+        k.KIND_IMPORT_TYPE => {
+            return f.import_type_node(n).type_arguments
+        }
+        k.KIND_TYPE_QUERY => {
+            return f.type_query_node(n).type_arguments
+        }
+        k.KIND_JSX_OPENING_ELEMENT => {
+            return f.jsx_opening_element(n).type_arguments
+        }
+        k.KIND_JSX_SELF_CLOSING_ELEMENT => {
+            return f.jsx_self_closing_element(n).type_arguments
+        }
+        else => {}
+    }
+    @panic("Unhandled case in Node.TypeArguments")
 }

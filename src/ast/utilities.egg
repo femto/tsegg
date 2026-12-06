@@ -229,3 +229,19 @@ fn skip_parentheses(f: g.AstStore, a: Allocator, node: g.NodeId) g.NodeId {
 fn skip_partially_emitted_expressions(f: g.AstStore, a: Allocator, node: g.NodeId) g.NodeId {
     return skip_outer_expressions(f, a, node, OEK_PARTIALLY_EMITTED_EXPRESSIONS)
 }
+
+fn is_import_phase_meta_property(f: g.AstStore, a: Allocator, node: g.NodeId) bool {
+    return is_import_defer_meta_property(f, a, node) or is_import_source_meta_property(f, a, node)
+}
+
+fn is_import_defer_meta_property(f: g.AstStore, a: Allocator, node: g.NodeId) bool {
+    return is_import_meta_property(f, a, node, "defer")
+}
+
+fn is_import_source_meta_property(f: g.AstStore, a: Allocator, node: g.NodeId) bool {
+    return is_import_meta_property(f, a, node, "source")
+}
+
+fn is_import_meta_property(f: g.AstStore, a: Allocator, node: g.NodeId, name: []u8) bool {
+    return f.is_meta_property(node) and f.meta_property(node).keyword_token == k.KIND_IMPORT_KEYWORD and hand.text(f, a, f.meta_property(node).name) == name
+}

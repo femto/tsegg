@@ -88,3 +88,79 @@ let b: (x;
 let c: { a: number b: string };
 let d: | string;
 let e: () => | number;
+=== functions and classes
+function f(a: number, b = 2, ...c: string[]): void { return; }
+async function* g<T>(x?: T) { yield await x; }
+function h(): number;
+export default function () {}
+abstract class A<T> extends B<T> implements C, D {
+  private x: number = 1;
+  static readonly y?: string;
+  #z = 2;
+  constructor(public a: number, protected b?: string) { super(); }
+  get v(): number { return this.x; }
+  set v(n) { this.x = n; }
+  abstract m(): void;
+  static { init(); }
+  [key: string]: any;
+  async *gen() {}
+  declare d: number;
+  override o() {}
+}
+@dec class E { @prop() p; method(@param x) {} }
+let k = class extends Base {};
+=== declarations
+interface I<T> extends J, K<T> { a: T; b?(): void; readonly [k: string]: unknown; new (x: number): I<T>; }
+type Alias<T> = T | null;
+type Intr = intrinsic;
+enum Color { Red, Green = 2, "Blue" = Green * 2 }
+const enum CE { A }
+declare enum DE { B = 1 }
+namespace N.M { export const x = 1; }
+module Mod { }
+declare module "ext" { export function f(): void; }
+declare global { interface Window { a: number } }
+declare module "with" with { "resolution-mode": "import" };
+=== imports and exports
+import a from "a";
+import * as b from "b";
+import { c, d as e, type f, type g as h, "str" as i } from "c";
+import type { T } from "t";
+import type U from "u";
+import j, { k } from "j";
+import l, * as m from "l";
+import "side-effect";
+import n = require("n");
+import o = P.Q.R;
+import type p = require("p");
+import defer * as q from "q";
+import source r from "r";
+import s from "s" with { type: "json" };
+import t from "t" assert { type: "json" };
+import { type } from "ty";
+import { type as } from "ty";
+import { type as as } from "ty";
+import { type as as as } from "ty";
+export { a, b as c, type d, "e" as "f" };
+export * from "g";
+export * as ns from "h";
+export type { I } from "i";
+export { default } from "j" with { type: "json" };
+export = x;
+export default y + 1;
+export as namespace UMD;
+export const z = 1;
+export class Cl {}
+export abstract class Ab {}
+export declare function df(): void;
+=== declaration errors
+interface { }
+enum { }
+enum E2 { A, B
+import { class } from "x";
+import { "s" } from "x";
+export { x
+class C2 { m() }
+function () {}
+type
+X = 1;

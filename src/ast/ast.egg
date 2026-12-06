@@ -378,3 +378,8 @@ fn type_(f: g.AstStore, n: g.NodeId) g.NodeId {
     }
     return g.NODE_ID_NONE
 }
+
+// f.NewModifier(kind) (ast.go).
+fn new_modifier(inout f: g.AstStore, a: Allocator, kind: k.Kind) g.NodeId {
+    return f.new_token(a, kind)
+}

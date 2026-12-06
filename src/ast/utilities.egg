@@ -245,3 +245,12 @@ fn is_import_source_meta_property(f: g.AstStore, a: Allocator, node: g.NodeId) b
 fn is_import_meta_property(f: g.AstStore, a: Allocator, node: g.NodeId, name: []u8) bool {
     return f.is_meta_property(node) and f.meta_property(node).keyword_token == k.KIND_IMPORT_KEYWORD and hand.text(f, a, f.meta_property(node).name) == name
 }
+
+fn is_class_member_modifier(token: k.Kind) bool {
+    return is_parameter_property_modifier(token) or token == k.KIND_STATIC_KEYWORD or
+        token == k.KIND_OVERRIDE_KEYWORD or token == k.KIND_ACCESSOR_KEYWORD
+}
+
+fn is_parameter_property_modifier(kind: k.Kind) bool {
+    return modifier_to_flag(kind) & mf.MODIFIER_FLAGS_PARAMETER_PROPERTY_MODIFIER != 0
+}

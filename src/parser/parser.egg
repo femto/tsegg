@@ -4346,188 +4346,476 @@ const Parser = struct {
     }
 
     fn next_token_is_slash(inout p: Parser) bool {
-        @panic("not ported: nextTokenIsSlash")
+        return p.next_token() == k.KIND_SLASH_TOKEN
     }
 
     fn scan_type_member_start(inout p: Parser) bool {
-        @panic("not ported: scanTypeMemberStart")
+        // Return true if we have the start of a signature member
+        if (p.token == k.KIND_OPEN_PAREN_TOKEN or p.token == k.KIND_LESS_THAN_TOKEN or p.token == k.KIND_GET_KEYWORD or p.token == k.KIND_SET_KEYWORD) {
+            return true
+        }
+        var id_token = false
+        // Eat up all modifiers, but hold on to the last one in case it is actually an identifier
+        while (ast.is_modifier_kind(p.token)) {
+            id_token = true
+            _ = p.next_token()
+        }
+        // Index signatures and computed property names are type members
+        if (p.token == k.KIND_OPEN_BRACKET_TOKEN) {
+            return true
+        }
+        // Try to get the first property-like token following all modifiers
+        if (p.is_literal_property_name()) {
+            id_token = true
+            _ = p.next_token()
+        }
+        // If we were able to get any potential identifier, check that it is
+        // the start of a member declaration
+        if (id_token) {
+            return p.token == k.KIND_OPEN_PAREN_TOKEN or p.token == k.KIND_LESS_THAN_TOKEN or p.token == k.KIND_QUESTION_TOKEN or p.token == k.KIND_COLON_TOKEN or p.token == k.KIND_COMMA_TOKEN or p.can_parse_semicolon()
+        }
+        return false
     }
 
     fn scan_class_member_start(inout p: Parser) bool {
-        @panic("not ported: scanClassMemberStart")
+        var id_token = k.KIND_UNKNOWN
+        if (p.token == k.KIND_AT_TOKEN) {
+            return true
+        }
+        // Eat up all modifiers, but hold on to the last one in case it is actually an identifier.
+        while (ast.is_modifier_kind(p.token)) {
+            id_token = p.token
+            // If the idToken is a class modifier (protected, private, public, and static), it is
+            // certain that we are starting to parse class member. This allows better error recovery
+            // Example:
+            //      public foo() ...     // true
+            //      public @dec blah ... // true; we will then report an error later
+            //      export public ...    // true; we will then report an error later
+            if (ast_util.is_class_member_modifier(id_token)) {
+                return true
+            }
+            _ = p.next_token()
+        }
+        if (p.token == k.KIND_ASTERISK_TOKEN) {
+            return true
+        }
+        // Try to get the first property-like token following all modifiers.
+        // This can either be an identifier or the 'get' or 'set' keywords.
+        if (p.is_literal_property_name()) {
+            id_token = p.token
+            _ = p.next_token()
+        }
+        // Index signatures and computed properties are class members; we can parse.
+        if (p.token == k.KIND_OPEN_BRACKET_TOKEN) {
+            return true
+        }
+        // If we were able to get any potential identifier...
+        if (id_token != k.KIND_UNKNOWN) {
+            // If we have a non-keyword identifier, or if we have an accessor, then it's safe to parse.
+            if (!ast_util.is_keyword(id_token) or id_token == k.KIND_SET_KEYWORD or id_token == k.KIND_GET_KEYWORD) {
+                return true
+            }
+            // If it *is* a keyword, but not an accessor, check a little farther along
+            // to see if it should actually be parsed as a class member.
+            switch (p.token) {
+                k.KIND_OPEN_PAREN_TOKEN, k.KIND_LESS_THAN_TOKEN, k.KIND_EXCLAMATION_TOKEN, k.KIND_COLON_TOKEN, k.KIND_EQUALS_TOKEN, k.KIND_QUESTION_TOKEN => {
+                    // Method declaration, Generic Method declaration, Non-null assertion on property name,
+                    // Type Annotation for declaration, Initializer for declaration,
+                    // Not valid, but permitted so that it gets caught later on.
+                    return true
+                }
+                else => {}
+            }
+            // Covers
+            //  - Semicolons     (declaration termination)
+            //  - Closing braces (end-of-class, must be declaration)
+            //  - End-of-files   (not valid, but permitted so that it gets caught later on)
+            //  - Line-breaks    (enabling *automatic semicolon insertion*)
+            return p.can_parse_semicolon()
+        }
+        return false
     }
 
     fn can_parse_semicolon(inout p: Parser) bool {
-        @panic("not ported: canParseSemicolon")
+        // If there's a real semicolon, then we can always parse it out.
+        // We can parse out an optional semicolon in ASI cases in the following cases.
+        return p.token == k.KIND_SEMICOLON_TOKEN or p.token == k.KIND_CLOSE_BRACE_TOKEN or p.token == k.KIND_END_OF_FILE or p.has_preceding_line_break()
     }
 
     fn try_parse_semicolon(inout p: Parser) bool {
-        @panic("not ported: tryParseSemicolon")
+        if (!p.can_parse_semicolon()) {
+            return false
+        }
+        if (p.token == k.KIND_SEMICOLON_TOKEN) {
+            // consume the semicolon if it was explicitly provided.
+            _ = p.next_token()
+        }
+        return true
     }
 
     fn parse_semicolon(inout p: Parser) bool {
-        @panic("not ported: parseSemicolon")
+        return p.try_parse_semicolon() or p.parse_expected(k.KIND_SEMICOLON_TOKEN)
     }
 
     fn is_literal_property_name(inout p: Parser) bool {
-        @panic("not ported: isLiteralPropertyName")
+        return utilities.token_is_identifier_or_keyword(p.token) or p.token == k.KIND_STRING_LITERAL or p.token == k.KIND_NUMERIC_LITERAL or p.token == k.KIND_BIG_INT_LITERAL
     }
 
     fn is_start_of_statement(inout p: Parser) bool {
-        @panic("not ported: isStartOfStatement")
+        switch (p.token) {
+            // 'catch' and 'finally' do not actually indicate that the code is part of a statement,
+            // however, we say they are here so that we may gracefully parse them and error later.
+            k.KIND_AT_TOKEN, k.KIND_SEMICOLON_TOKEN, k.KIND_OPEN_BRACE_TOKEN, k.KIND_VAR_KEYWORD, k.KIND_LET_KEYWORD, k.KIND_USING_KEYWORD, k.KIND_FUNCTION_KEYWORD, k.KIND_CLASS_KEYWORD, k.KIND_ENUM_KEYWORD, k.KIND_IF_KEYWORD, k.KIND_DO_KEYWORD, k.KIND_WHILE_KEYWORD, k.KIND_FOR_KEYWORD, k.KIND_CONTINUE_KEYWORD, k.KIND_BREAK_KEYWORD, k.KIND_RETURN_KEYWORD, k.KIND_WITH_KEYWORD, k.KIND_SWITCH_KEYWORD, k.KIND_THROW_KEYWORD, k.KIND_TRY_KEYWORD, k.KIND_DEBUGGER_KEYWORD, k.KIND_CATCH_KEYWORD, k.KIND_FINALLY_KEYWORD => {
+                return true
+            }
+            k.KIND_IMPORT_KEYWORD => {
+                return p.is_start_of_declaration() or p.is_next_token_open_paren_or_less_than_or_dot()
+            }
+            k.KIND_CONST_KEYWORD, k.KIND_EXPORT_KEYWORD => {
+                return p.is_start_of_declaration()
+            }
+            k.KIND_ASYNC_KEYWORD, k.KIND_DECLARE_KEYWORD, k.KIND_INTERFACE_KEYWORD, k.KIND_MODULE_KEYWORD, k.KIND_NAMESPACE_KEYWORD, k.KIND_TYPE_KEYWORD, k.KIND_GLOBAL_KEYWORD, k.KIND_DEFER_KEYWORD, k.KIND_SOURCE_KEYWORD => {
+                // When these don't start a declaration, they're an identifier in an expression statement
+                return true
+            }
+            k.KIND_ACCESSOR_KEYWORD, k.KIND_PUBLIC_KEYWORD, k.KIND_PRIVATE_KEYWORD, k.KIND_PROTECTED_KEYWORD, k.KIND_STATIC_KEYWORD, k.KIND_READONLY_KEYWORD => {
+                // When these don't start a declaration, they may be the start of a class member if an identifier
+                // immediately follows. Otherwise they're an identifier in an expression statement.
+                return p.is_start_of_declaration() or !p.look_ahead(Parser.next_token_is_identifier_or_keyword_on_same_line)
+            }
+            else => {
+                return p.is_start_of_expression()
+            }
+        }
     }
 
     fn is_start_of_declaration(inout p: Parser) bool {
-        @panic("not ported: isStartOfDeclaration")
+        return p.look_ahead(Parser.scan_start_of_declaration)
     }
 
     fn scan_start_of_declaration(inout p: Parser) bool {
-        @panic("not ported: scanStartOfDeclaration")
+        while (true) {
+            switch (p.token) {
+                k.KIND_VAR_KEYWORD, k.KIND_LET_KEYWORD, k.KIND_CONST_KEYWORD, k.KIND_FUNCTION_KEYWORD, k.KIND_CLASS_KEYWORD, k.KIND_ENUM_KEYWORD => {
+                    return true
+                }
+                k.KIND_USING_KEYWORD => {
+                    return p.is_using_declaration()
+                }
+                k.KIND_AWAIT_KEYWORD => {
+                    return p.is_await_using_declaration()
+                }
+                // 'declare', 'module', 'namespace', 'interface'* and 'type' are all legal JavaScript identifiers;
+                // however, an identifier cannot be followed by another identifier on the same line. This is what we
+                // count on to parse out the respective declarations. For instance, we exploit this to say that
+                //
+                //    namespace n
+                //
+                // can be none other than the beginning of a namespace declaration, but need to respect that JavaScript sees
+                //
+                //    namespace
+                //    n
+                //
+                // as the identifier 'namespace' on one line followed by the identifier 'n' on another.
+                // We need to look one token ahead to see if it permissible to try parsing a declaration.
+                //
+                // *Note*: 'interface' is actually a strict mode reserved word. So while
+                //
+                //   "use strict"
+                //   interface
+                //   I {}
+                //
+                // could be legal, it would add complexity for very little gain.
+                k.KIND_INTERFACE_KEYWORD, k.KIND_TYPE_KEYWORD, k.KIND_DEFER_KEYWORD, k.KIND_SOURCE_KEYWORD => {
+                    return p.next_token_is_identifier_on_same_line()
+                }
+                k.KIND_MODULE_KEYWORD, k.KIND_NAMESPACE_KEYWORD => {
+                    return p.next_token_is_identifier_or_string_literal_on_same_line()
+                }
+                k.KIND_ABSTRACT_KEYWORD, k.KIND_ACCESSOR_KEYWORD, k.KIND_ASYNC_KEYWORD, k.KIND_DECLARE_KEYWORD, k.KIND_PRIVATE_KEYWORD, k.KIND_PROTECTED_KEYWORD, k.KIND_PUBLIC_KEYWORD, k.KIND_READONLY_KEYWORD => {
+                    const previous_token = p.token
+                    _ = p.next_token()
+                    // ASI takes effect for this modifier.
+                    if (p.has_preceding_line_break()) {
+                        return false
+                    }
+                    if (previous_token == k.KIND_DECLARE_KEYWORD and p.token == k.KIND_TYPE_KEYWORD) {
+                        // If we see 'declare type', then commit to parsing a type alias. parseTypeAliasDeclaration will
+                        // report Line_break_not_permitted_here if needed.
+                        return true
+                    }
+                    continue
+                }
+                k.KIND_GLOBAL_KEYWORD => {
+                    _ = p.next_token()
+                    return p.token == k.KIND_OPEN_BRACE_TOKEN or p.token == k.KIND_IDENTIFIER or p.token == k.KIND_EXPORT_KEYWORD
+                }
+                k.KIND_IMPORT_KEYWORD => {
+                    _ = p.next_token()
+                    return p.token == k.KIND_DEFER_KEYWORD or p.token == k.KIND_SOURCE_KEYWORD or p.token == k.KIND_STRING_LITERAL or p.token == k.KIND_ASTERISK_TOKEN or p.token == k.KIND_OPEN_BRACE_TOKEN or utilities.token_is_identifier_or_keyword(p.token)
+                }
+                k.KIND_EXPORT_KEYWORD => {
+                    _ = p.next_token()
+                    if (p.token == k.KIND_EQUALS_TOKEN or p.token == k.KIND_ASTERISK_TOKEN or p.token == k.KIND_OPEN_BRACE_TOKEN or
+                        p.token == k.KIND_DEFAULT_KEYWORD or p.token == k.KIND_AS_KEYWORD or p.token == k.KIND_AT_TOKEN) {
+                        return true
+                    }
+                    if (p.token == k.KIND_TYPE_KEYWORD) {
+                        _ = p.next_token()
+                        return p.token == k.KIND_ASTERISK_TOKEN or p.token == k.KIND_OPEN_BRACE_TOKEN or p.is_identifier() and !p.has_preceding_line_break()
+                    }
+                    continue
+                }
+                k.KIND_STATIC_KEYWORD => {
+                    _ = p.next_token()
+                    continue
+                }
+                else => {}
+            }
+            return false
+        }
+        @panic("unreachable")
     }
 
     fn is_start_of_expression(inout p: Parser) bool {
-        @panic("not ported: isStartOfExpression")
+        if (p.is_start_of_left_hand_side_expression()) {
+            return true
+        }
+        switch (p.token) {
+            k.KIND_PLUS_TOKEN, k.KIND_MINUS_TOKEN, k.KIND_TILDE_TOKEN, k.KIND_EXCLAMATION_TOKEN, k.KIND_DELETE_KEYWORD, k.KIND_TYPE_OF_KEYWORD, k.KIND_VOID_KEYWORD, k.KIND_PLUS_PLUS_TOKEN, k.KIND_MINUS_MINUS_TOKEN, k.KIND_LESS_THAN_TOKEN, k.KIND_AWAIT_KEYWORD, k.KIND_YIELD_KEYWORD, k.KIND_PRIVATE_IDENTIFIER, k.KIND_AT_TOKEN => {
+                // Yield/await always starts an expression.  Either it is an identifier (in which case
+                // it is definitely an expression).  Or it's a keyword (either because we're in
+                // a generator or async function, or in strict mode (or both)) and it started a yield or await expression.
+                return true
+            }
+            else => {}
+        }
+        // Error tolerance.  If we see the start of some binary operator, we consider
+        // that the start of an expression.  That way we'll parse out a missing identifier,
+        // give a good message about an identifier being missing, and then consume the
+        // rest of the binary expression.
+        if (p.is_binary_operator()) {
+            return true
+        }
+        return p.is_identifier()
     }
 
     fn is_start_of_left_hand_side_expression(inout p: Parser) bool {
-        @panic("not ported: isStartOfLeftHandSideExpression")
+        switch (p.token) {
+            k.KIND_THIS_KEYWORD, k.KIND_SUPER_KEYWORD, k.KIND_NULL_KEYWORD, k.KIND_TRUE_KEYWORD, k.KIND_FALSE_KEYWORD, k.KIND_NUMERIC_LITERAL, k.KIND_BIG_INT_LITERAL, k.KIND_STRING_LITERAL, k.KIND_NO_SUBSTITUTION_TEMPLATE_LITERAL, k.KIND_TEMPLATE_HEAD, k.KIND_OPEN_PAREN_TOKEN, k.KIND_OPEN_BRACKET_TOKEN, k.KIND_OPEN_BRACE_TOKEN, k.KIND_FUNCTION_KEYWORD, k.KIND_CLASS_KEYWORD, k.KIND_NEW_KEYWORD, k.KIND_SLASH_TOKEN, k.KIND_SLASH_EQUALS_TOKEN, k.KIND_IDENTIFIER => {
+                return true
+            }
+            k.KIND_IMPORT_KEYWORD => {
+                return p.is_next_token_open_paren_or_less_than_or_dot()
+            }
+            else => {}
+        }
+        return p.is_identifier()
     }
 
     fn is_start_of_type(inout p: Parser, in_start_of_parameter: bool) bool {
-        _ = in_start_of_parameter
-        @panic("not ported: isStartOfType")
+        switch (p.token) {
+            k.KIND_ANY_KEYWORD, k.KIND_UNKNOWN_KEYWORD, k.KIND_STRING_KEYWORD, k.KIND_NUMBER_KEYWORD, k.KIND_BIG_INT_KEYWORD, k.KIND_BOOLEAN_KEYWORD, k.KIND_READONLY_KEYWORD, k.KIND_SYMBOL_KEYWORD, k.KIND_UNIQUE_KEYWORD, k.KIND_VOID_KEYWORD, k.KIND_UNDEFINED_KEYWORD, k.KIND_NULL_KEYWORD, k.KIND_THIS_KEYWORD, k.KIND_TYPE_OF_KEYWORD, k.KIND_NEVER_KEYWORD, k.KIND_OPEN_BRACE_TOKEN, k.KIND_OPEN_BRACKET_TOKEN, k.KIND_LESS_THAN_TOKEN, k.KIND_BAR_TOKEN, k.KIND_AMPERSAND_TOKEN, k.KIND_NEW_KEYWORD, k.KIND_STRING_LITERAL, k.KIND_NUMERIC_LITERAL, k.KIND_BIG_INT_LITERAL, k.KIND_TRUE_KEYWORD, k.KIND_FALSE_KEYWORD, k.KIND_OBJECT_KEYWORD, k.KIND_ASTERISK_TOKEN, k.KIND_QUESTION_TOKEN, k.KIND_EXCLAMATION_TOKEN, k.KIND_DOT_DOT_DOT_TOKEN, k.KIND_INFER_KEYWORD, k.KIND_IMPORT_KEYWORD, k.KIND_ASSERTS_KEYWORD, k.KIND_NO_SUBSTITUTION_TEMPLATE_LITERAL, k.KIND_TEMPLATE_HEAD => {
+                return true
+            }
+            k.KIND_FUNCTION_KEYWORD => {
+                return !in_start_of_parameter
+            }
+            k.KIND_MINUS_TOKEN => {
+                return !in_start_of_parameter and p.look_ahead(Parser.next_token_is_numeric_or_big_int_literal)
+            }
+            k.KIND_OPEN_PAREN_TOKEN => {
+                // Only consider '(' the start of a type if followed by ')', '...', an identifier, a modifier,
+                // or something that starts a type. We don't want to consider things like '(1)' a type.
+                return !in_start_of_parameter and p.look_ahead(Parser.next_is_parenthesized_or_function_type)
+            }
+            else => {}
+        }
+        return p.is_identifier()
     }
 
     fn next_token_is_numeric_or_big_int_literal(inout p: Parser) bool {
-        @panic("not ported: nextTokenIsNumericOrBigIntLiteral")
+        _ = p.next_token()
+        return p.token == k.KIND_NUMERIC_LITERAL or p.token == k.KIND_BIG_INT_LITERAL
     }
 
     fn next_is_parenthesized_or_function_type(inout p: Parser) bool {
-        @panic("not ported: nextIsParenthesizedOrFunctionType")
+        _ = p.next_token()
+        return p.token == k.KIND_CLOSE_PAREN_TOKEN or p.is_start_of_parameter(false) or p.is_start_of_type(false)
     }
 
     fn is_start_of_parameter(inout p: Parser, is_jsdoc_parameter: bool) bool {
-        _ = is_jsdoc_parameter
-        @panic("not ported: isStartOfParameter")
+        return p.token == k.KIND_DOT_DOT_DOT_TOKEN or
+            p.is_binding_identifier_or_private_identifier_or_pattern() or
+            ast.is_modifier_kind(p.token) or
+            p.token == k.KIND_AT_TOKEN or
+            p.is_start_of_type(!is_jsdoc_parameter)
     }
 
     fn is_binding_identifier_or_private_identifier_or_pattern(inout p: Parser) bool {
-        @panic("not ported: isBindingIdentifierOrPrivateIdentifierOrPattern")
+        return p.token == k.KIND_OPEN_BRACE_TOKEN or p.token == k.KIND_OPEN_BRACKET_TOKEN or p.token == k.KIND_PRIVATE_IDENTIFIER or p.is_binding_identifier()
     }
 
     fn is_next_token_open_paren_or_less_than_or_dot(inout p: Parser) bool {
-        @panic("not ported: isNextTokenOpenParenOrLessThanOrDot")
+        return p.look_ahead(Parser.next_token_is_open_paren_or_less_than_or_dot)
     }
 
     fn next_token_is_open_paren_or_less_than_or_dot(inout p: Parser) bool {
-        @panic("not ported: nextTokenIsOpenParenOrLessThanOrDot")
+        switch (p.next_token()) {
+            k.KIND_OPEN_PAREN_TOKEN, k.KIND_LESS_THAN_TOKEN, k.KIND_DOT_TOKEN => {
+                return true
+            }
+            else => {}
+        }
+        return false
     }
 
     fn next_token_is_identifier_on_same_line(inout p: Parser) bool {
-        @panic("not ported: nextTokenIsIdentifierOnSameLine")
+        _ = p.next_token()
+        return p.is_identifier() and !p.has_preceding_line_break()
     }
 
     fn next_token_is_identifier_or_string_literal_on_same_line(inout p: Parser) bool {
-        @panic("not ported: nextTokenIsIdentifierOrStringLiteralOnSameLine")
+        _ = p.next_token()
+        return (p.is_identifier() or p.token == k.KIND_STRING_LITERAL) and !p.has_preceding_line_break()
     }
 
+    // Ignore strict mode flag because we will report an error in type checker instead.
     fn is_identifier(inout p: Parser) bool {
-        @panic("not ported: isIdentifier")
+        if (p.token == k.KIND_IDENTIFIER) {
+            return true
+        }
+        // If we have a 'yield' keyword, and we're in the [yield] context, then 'yield' is
+        // considered a keyword and is not an identifier.
+        // If we have a 'await' keyword, and we're in the [Await] context, then 'await' is
+        // considered a keyword and is not an identifier.
+        if (p.token == k.KIND_YIELD_KEYWORD and p.in_yield_context() or p.token == k.KIND_AWAIT_KEYWORD and p.in_await_context()) {
+            return false
+        }
+        return p.token > k.KIND_LAST_RESERVED_WORD
     }
 
     fn is_binding_identifier(inout p: Parser) bool {
-        @panic("not ported: isBindingIdentifier")
+        // `let await`/`let yield` in [Yield] or [Await] are allowed here and disallowed in the binder.
+        return p.token == k.KIND_IDENTIFIER or p.token > k.KIND_LAST_RESERVED_WORD
     }
 
     fn is_import_attribute_name(inout p: Parser) bool {
-        @panic("not ported: isImportAttributeName")
+        return utilities.token_is_identifier_or_keyword(p.token) or p.token == k.KIND_STRING_LITERAL
     }
 
     fn is_binary_operator(inout p: Parser) bool {
-        @panic("not ported: isBinaryOperator")
+        if (p.in_disallow_in_context() and p.token == k.KIND_IN_KEYWORD) {
+            return false
+        }
+        return prec.get_binary_operator_precedence(p.token) != prec.OPERATOR_PRECEDENCE_INVALID
     }
 
     fn is_valid_heritage_clause_object_literal(inout p: Parser) bool {
-        @panic("not ported: isValidHeritageClauseObjectLiteral")
+        return p.look_ahead(Parser.next_is_valid_heritage_clause_object_literal)
     }
 
     fn next_is_valid_heritage_clause_object_literal(inout p: Parser) bool {
-        @panic("not ported: nextIsValidHeritageClauseObjectLiteral")
+        if (p.next_token() == k.KIND_CLOSE_BRACE_TOKEN) {
+            // if we see "extends {}" then only treat the {} as what we're extending (and not
+            // the class body) if we have:
+            //
+            //      extends {} {
+            //      extends {},
+            //      extends {} extends
+            //      extends {} implements
+            const next = p.next_token()
+            return next == k.KIND_COMMA_TOKEN or next == k.KIND_OPEN_BRACE_TOKEN or next == k.KIND_EXTENDS_KEYWORD or next == k.KIND_IMPLEMENTS_KEYWORD
+        }
+        return true
     }
 
     fn is_heritage_clause(inout p: Parser) bool {
-        @panic("not ported: isHeritageClause")
+        return p.token == k.KIND_EXTENDS_KEYWORD or p.token == k.KIND_IMPLEMENTS_KEYWORD
     }
 
     fn is_heritage_clause_extends_or_implements_keyword(inout p: Parser) bool {
-        @panic("not ported: isHeritageClauseExtendsOrImplementsKeyword")
+        return p.is_heritage_clause() and p.look_ahead(Parser.next_is_start_of_expression)
     }
 
     fn next_is_start_of_expression(inout p: Parser) bool {
-        @panic("not ported: nextIsStartOfExpression")
+        _ = p.next_token()
+        return p.is_start_of_expression()
     }
 
     fn is_using_declaration(inout p: Parser) bool {
-        @panic("not ported: isUsingDeclaration")
+        // 'using' always starts a lexical declaration if followed by an identifier. We also eagerly parse
+        // |ObjectBindingPattern| so that we can report a grammar error during check. We don't parse out
+        // |ArrayBindingPattern| since it potentially conflicts with element access (i.e., `using[x]`).
+        return p.look_ahead(fn(inout p2: Parser) bool {
+            return p2.next_token_is_binding_identifier_or_start_of_destructuring_on_same_line(false)
+        })
     }
 
     fn next_token_is_equals_or_semicolon_or_colon_token(inout p: Parser) bool {
-        @panic("not ported: nextTokenIsEqualsOrSemicolonOrColonToken")
+        _ = p.next_token()
+        return p.token == k.KIND_EQUALS_TOKEN or p.token == k.KIND_SEMICOLON_TOKEN or p.token == k.KIND_COLON_TOKEN
     }
 
     fn next_token_is_binding_identifier_or_start_of_destructuring_on_same_line(inout p: Parser, disallow_of: bool) bool {
-        _ = disallow_of
-        @panic("not ported: nextTokenIsBindingIdentifierOrStartOfDestructuringOnSameLine")
+        _ = p.next_token()
+        if (disallow_of and p.token == k.KIND_OF_KEYWORD) {
+            return p.look_ahead(Parser.next_token_is_equals_or_semicolon_or_colon_token)
+        }
+        return (p.is_binding_identifier() or p.token == k.KIND_OPEN_BRACE_TOKEN) and !p.has_preceding_line_break()
     }
 
     fn next_token_is_binding_identifier_or_start_of_destructuring_on_same_line_disallow_of(inout p: Parser) bool {
-        @panic("not ported: nextTokenIsBindingIdentifierOrStartOfDestructuringOnSameLineDisallowOf")
+        return p.next_token_is_binding_identifier_or_start_of_destructuring_on_same_line(true)
     }
 
     fn is_await_using_declaration(inout p: Parser) bool {
-        @panic("not ported: isAwaitUsingDeclaration")
+        return p.look_ahead(Parser.next_is_using_keyword_then_binding_identifier_or_start_of_object_destructuring_on_same_line)
     }
 
     fn next_is_using_keyword_then_binding_identifier_or_start_of_object_destructuring_on_same_line(inout p: Parser) bool {
-        @panic("not ported: nextIsUsingKeywordThenBindingIdentifierOrStartOfObjectDestructuringOnSameLine")
+        return p.next_token() == k.KIND_USING_KEYWORD and p.next_token_is_binding_identifier_or_start_of_destructuring_on_same_line(false)
     }
 
     fn next_token_is_token_string_literal(inout p: Parser) bool {
-        @panic("not ported: nextTokenIsTokenStringLiteral")
+        return p.next_token() == k.KIND_STRING_LITERAL
     }
 
     fn set_context_flags(inout p: Parser, flags: nf.NodeFlags, value: bool) void {
-        _ = flags
-        _ = value
-        @panic("not ported: setContextFlags")
+        if (value) {
+            p.context_flags = p.context_flags | flags
+        } else {
+            p.context_flags = p.context_flags & ~flags
+        }
     }
 
     // Go's T is a node for every caller in tsgo.
     fn do_in_context(inout p: Parser, flags: nf.NodeFlags, value: bool, f: fn(inout Parser) ast.NodeId) ast.NodeId {
-        _ = flags
-        _ = value
-        _ = f
-        @panic("not ported: doInContext")
+        const save_context_flags = p.context_flags
+        p.set_context_flags(flags, value)
+        const result = f(&p)
+        p.context_flags = save_context_flags
+        return result
     }
 
     fn in_yield_context(inout p: Parser) bool {
-        @panic("not ported: inYieldContext")
+        return p.context_flags & nf.NODE_FLAGS_YIELD_CONTEXT != 0
     }
 
     fn in_disallow_in_context(inout p: Parser) bool {
-        @panic("not ported: inDisallowInContext")
+        return p.context_flags & nf.NODE_FLAGS_DISALLOW_IN_CONTEXT != 0
     }
 
     fn in_disallow_conditional_types_context(inout p: Parser) bool {
-        @panic("not ported: inDisallowConditionalTypesContext")
+        return p.context_flags & nf.NODE_FLAGS_DISALLOW_CONDITIONAL_TYPES_CONTEXT != 0
     }
 
     fn in_decorator_context(inout p: Parser) bool {
-        @panic("not ported: inDecoratorContext")
+        return p.context_flags & nf.NODE_FLAGS_DECORATOR_CONTEXT != 0
     }
 
     fn in_await_context(inout p: Parser) bool {
-        @panic("not ported: inAwaitContext")
+        return p.context_flags & nf.NODE_FLAGS_AWAIT_CONTEXT != 0
     }
 
     fn skip_range_trivia(inout p: Parser, text_range: core_text.TextRange) core_text.TextRange {
@@ -4678,8 +4966,7 @@ fn should_consume_binary_operator(operator: k.Kind, operator_precedence: prec.Op
 }
 
 fn is_reserved_word(token: k.Kind) bool {
-    _ = token
-    @panic("not ported: isReservedWord")
+    return k.KIND_FIRST_RESERVED_WORD <= token and token <= k.KIND_LAST_RESERVED_WORD
 }
 
 // Go returns the diagnostics: here they are a span of the store.

@@ -52,3 +52,39 @@ let b = a
 ++b
 x
 (y)
+=== types
+let a: number = 1;
+let b: string[] | undefined;
+let c: Array<Map<string, number>>;
+let d: { x: number; y?: string; [k: string]: any; m(a: number): void; new (): D; (): void };
+let e: (a: number, ...r: string[]) => boolean;
+let f: new () => Foo;
+let g: [number, string?, ...boolean[]];
+let h: [name: string, age?: number];
+let i: keyof T | typeof x | unique symbol | readonly number[];
+let j: T extends (infer U)[] ? U : never;
+let k: { readonly [P in keyof T]?: T[P] };
+let l: `a${B}c`;
+let m: "lit" | 1 | -2 | true | null | this;
+let n: import("./mod").X<number>;
+let o: A.B.C<D>;
+=== typed expressions
+x = y as number;
+z = w satisfies Shape;
+v = <string>u;
+n = m!;
+g = f<number>(1);
+h = new Map<string, number>();
+k = (a: number, b?: string): boolean => true;
+q = async (a) => { await a; };
+r = function* gen(x) { yield x; yield* y; };
+s = function () {};
+t = `head ${a} middle ${b} tail`;
+u = tag`x${1}y`;
+w = <T,>(x: T) => x;
+=== type errors
+let a: number[;
+let b: (x;
+let c: { a: number b: string };
+let d: | string;
+let e: () => | number;

@@ -3106,54 +3106,194 @@ const Parser = struct {
     }
 
     fn parse_conditional_expression_rest(inout p: Parser, left_operand: ast.NodeId, pos: i64, allow_return_type_in_arrow_function: bool) ast.NodeId {
-        _ = left_operand
-        _ = pos
-        _ = allow_return_type_in_arrow_function
-        @panic("not ported: parseConditionalExpressionRest")
+        // Note: we are passed in an expression which was produced from parseBinaryExpressionOrHigher.
+        const question_token = p.parse_optional_token(k.KIND_QUESTION_TOKEN)
+        if (question_token == ast.NODE_ID_NONE) {
+            return left_operand
+        }
+        // Note: we explicitly 'allowIn' in the whenTrue part of the condition expression, and
+        // we do not that for the 'whenFalse' part.
+        const save_context_flags = p.context_flags
+        p.set_context_flags(nf.NODE_FLAGS_DISALLOW_IN_CONTEXT, false)
+        const true_expression = p.parse_assignment_expression_or_higher_worker(false)
+        p.context_flags = save_context_flags
+        const colon_token = p.parse_expected_token(k.KIND_COLON_TOKEN)
+        var false_expression = ast.NODE_ID_NONE
+        if (ast_util.node_is_present(p.factory, colon_token)) {
+            false_expression = p.parse_assignment_expression_or_higher_worker(allow_return_type_in_arrow_function)
+        } else {
+            false_expression = p.create_missing_identifier()
+        }
+        return p.finish_node(p.factory.new_conditional_expression(p.a, left_operand, question_token, true_expression, colon_token, false_expression), pos)
     }
 
     fn parse_binary_expression_or_higher(inout p: Parser, precedence: prec.OperatorPrecedence) ast.NodeId {
-        _ = precedence
-        @panic("not ported: parseBinaryExpressionOrHigher")
+        const pos = p.node_pos()
+        const left_operand = p.parse_unary_expression_or_higher()
+        return p.parse_binary_expression_rest(precedence, left_operand, pos)
     }
 
-    fn parse_binary_expression_rest(inout p: Parser, precedence: prec.OperatorPrecedence, left_operand: ast.NodeId, pos: i64) ast.NodeId {
-        _ = precedence
-        _ = left_operand
-        _ = pos
-        @panic("not ported: parseBinaryExpressionRest")
+    fn parse_binary_expression_rest(inout p: Parser, precedence: prec.OperatorPrecedence, left: ast.NodeId, pos: i64) ast.NodeId {
+        var left_operand = left
+        var last_operand = left_operand
+        while (true) {
+            // We either have a binary operator here, or we're finished.  We call
+            // reScanGreaterToken so that we merge token sequences like > and = into >=
+            const operator = p.re_scan_greater_than_token()
+            const new_precedence = prec.get_binary_operator_precedence(operator)
+            // Check the precedence to see if we should "take" this operator
+            // - For left associative operator (all operator but **), consume the operator,
+            //   recursively call the function below, and parse binaryExpression as a rightOperand
+            //   of the caller if the new precedence of the operator is greater then or equal to the current precedence.
+            //   For example:
+            //      a - b - c;
+            //            ^token; leftOperand = b. Return b to the caller as a rightOperand
+            //      a * b - c
+            //            ^token; leftOperand = b. Return b to the caller as a rightOperand
+            //      a - b * c;
+            //            ^token; leftOperand = b. Return b * c to the caller as a rightOperand
+            // - For right associative operator (**), consume the operator, recursively call the function
+            //   and parse binaryExpression as a rightOperand of the caller if the new precedence of
+            //   the operator is strictly grater than the current precedence
+            //   For example:
+            //      a ** b ** c;
+            //             ^^token; leftOperand = b. Return b ** c to the caller as a rightOperand
+            //      a - b ** c;
+            //            ^^token; leftOperand = b. Return b ** c to the caller as a rightOperand
+            //      a ** b - c
+            //             ^token; leftOperand = b. Return b to the caller as a rightOperand
+            if (!should_consume_binary_operator(operator, new_precedence, precedence)) {
+                break
+            }
+            if (operator == k.KIND_IN_KEYWORD and p.in_disallow_in_context()) {
+                break
+            }
+            if (operator == k.KIND_AS_KEYWORD or operator == k.KIND_SATISFIES_KEYWORD) {
+                // Make sure we *do* perform ASI for constructs like this:
+                //    var x = foo
+                //    as (Bar)
+                // This should be parsed as an initialized variable, followed
+                // by a function call to 'as' with the argument 'Bar'
+                if (p.has_preceding_line_break()) {
+                    break
+                } else {
+                    _ = p.next_token()
+                    // When we have 'a ## b as SomeType $$ c' or 'a ## b satisfies SomeType $$ c', where ## and $$
+                    // are binary operators, we want to stop parsing when $$ would bind before ## after erasing the
+                    // assertion. See https://github.com/microsoft/TypeScript/issues/63527.
+                    var last_precedence = prec.OPERATOR_PRECEDENCE_HIGHEST
+                    if (p.factory.is_binary_expression(last_operand)) {
+                        last_precedence = prec.get_binary_operator_precedence(p.factory.kind(p.factory.binary_expression(last_operand).operator_token))
+                    }
+                    const type_node = p.parse_type()
+                    if (operator == k.KIND_SATISFIES_KEYWORD) {
+                        left_operand = p.make_satisfies_expression(left_operand, type_node)
+                    } else {
+                        left_operand = p.make_as_expression(left_operand, type_node)
+                    }
+                    // Stop if the next operator would bind before the last operator when the assertion is erased.
+                    const next_operator = p.re_scan_greater_than_token()
+                    const next_precedence = prec.get_binary_operator_precedence(next_operator)
+                    if (should_consume_binary_operator(next_operator, next_precedence, last_precedence)) {
+                        break
+                    }
+                }
+            } else {
+                const operator_token = p.parse_token_node()
+                const right = p.parse_binary_expression_or_higher(new_precedence)
+                left_operand = p.make_binary_expression(left_operand, operator_token, right, pos)
+                last_operand = left_operand
+            }
+        }
+        return left_operand
     }
 
     fn make_satisfies_expression(inout p: Parser, expression: ast.NodeId, type_node: ast.NodeId) ast.NodeId {
-        _ = expression
-        _ = type_node
-        @panic("not ported: makeSatisfiesExpression")
+        const node = p.finish_node(p.factory.new_satisfies_expression(p.a, expression, type_node), p.factory.pos(expression))
+        return p.check_js_syntax(node)
     }
 
     fn make_as_expression(inout p: Parser, left: ast.NodeId, right: ast.NodeId) ast.NodeId {
-        _ = left
-        _ = right
-        @panic("not ported: makeAsExpression")
+        const node = p.finish_node(p.factory.new_as_expression(p.a, left, right), p.factory.pos(left))
+        return p.check_js_syntax(node)
     }
 
     fn make_binary_expression(inout p: Parser, left: ast.NodeId, operator_token: ast.NodeId, right: ast.NodeId, pos: i64) ast.NodeId {
-        _ = left
-        _ = operator_token
-        _ = right
-        _ = pos
-        @panic("not ported: makeBinaryExpression")
+        return p.finish_node(p.factory.new_binary_expression(p.a, ast.NODE_LIST_ID_NONE, left, ast.NODE_ID_NONE, operator_token, right), pos)
     }
 
     fn parse_unary_expression_or_higher(inout p: Parser) ast.NodeId {
-        @panic("not ported: parseUnaryExpressionOrHigher")
+        // ES7 UpdateExpression:
+        //      1) LeftHandSideExpression[?Yield]
+        //      2) LeftHandSideExpression[?Yield][no LineTerminator here]++
+        //      3) LeftHandSideExpression[?Yield][no LineTerminator here]--
+        //      4) ++UnaryExpression[?Yield]
+        //      5) --UnaryExpression[?Yield]
+        if (p.is_update_expression()) {
+            const pos = p.node_pos()
+            const update_expression = p.parse_update_expression()
+            if (p.token == k.KIND_ASTERISK_ASTERISK_TOKEN) {
+                return p.parse_binary_expression_rest(prec.get_binary_operator_precedence(p.token), update_expression, pos)
+            }
+            return update_expression
+        }
+        // ES7 UnaryExpression:
+        //      1) UpdateExpression[?yield]
+        //      2) delete UpdateExpression[?yield]
+        //      3) void UpdateExpression[?yield]
+        //      4) typeof UpdateExpression[?yield]
+        //      5) + UpdateExpression[?yield]
+        //      6) - UpdateExpression[?yield]
+        //      7) ~ UpdateExpression[?yield]
+        //      8) ! UpdateExpression[?yield]
+        const unary_operator = p.token
+        const simple_unary_expression = p.parse_simple_unary_expression()
+        if (p.token == k.KIND_ASTERISK_ASTERISK_TOKEN) {
+            const pos = tokens.skip_trivia(p.source_text, p.factory.pos(simple_unary_expression))
+            const end = p.factory.end(simple_unary_expression)
+            if (p.factory.kind(simple_unary_expression) == k.KIND_TYPE_ASSERTION_EXPRESSION) {
+                _ = p.parse_error_at(pos, end, m.A_TYPE_ASSERTION_EXPRESSION_IS_NOT_ALLOWED_IN_THE_LEFT_HAND_SIDE_OF_AN_EXPONENTIATION_EXPRESSION_CONSIDER_ENCLOSING_THE_EXPRESSION_IN_PARENTHESES, NO_ARGS[0..])
+            } else {
+                if (!utilities.is_keyword_or_punctuation(unary_operator)) {
+                    @panic("False expression.")
+                }
+                _ = p.parse_error_at(pos, end, m.AN_UNARY_EXPRESSION_WITH_THE_0_OPERATOR_IS_NOT_ALLOWED_IN_THE_LEFT_HAND_SIDE_OF_AN_EXPONENTIATION_EXPRESSION_CONSIDER_ENCLOSING_THE_EXPRESSION_IN_PARENTHESES, [_]str{ tokens.token_to_string(unary_operator) }[0..])
+            }
+        }
+        return simple_unary_expression
     }
 
     fn is_update_expression(inout p: Parser) bool {
-        @panic("not ported: isUpdateExpression")
+        switch (p.token) {
+            k.KIND_PLUS_TOKEN, k.KIND_MINUS_TOKEN, k.KIND_TILDE_TOKEN, k.KIND_EXCLAMATION_TOKEN, k.KIND_DELETE_KEYWORD, k.KIND_TYPE_OF_KEYWORD, k.KIND_VOID_KEYWORD, k.KIND_AWAIT_KEYWORD => {
+                return false
+            }
+            k.KIND_LESS_THAN_TOKEN => {
+                return p.language_variant == languagevariant.LANGUAGE_VARIANT_JSX
+            }
+            else => {}
+        }
+        return true
     }
 
     fn parse_update_expression(inout p: Parser) ast.NodeId {
-        @panic("not ported: parseUpdateExpression")
+        const pos = p.node_pos()
+        if (p.token == k.KIND_PLUS_PLUS_TOKEN or p.token == k.KIND_MINUS_MINUS_TOKEN) {
+            const operator = p.token
+            _ = p.next_token()
+            const operand = p.parse_left_hand_side_expression_or_higher()
+            return p.finish_node(p.factory.new_prefix_unary_expression(p.a, operator, operand), pos)
+        } else if (p.language_variant == languagevariant.LANGUAGE_VARIANT_JSX and p.token == k.KIND_LESS_THAN_TOKEN and p.look_ahead(Parser.next_token_is_identifier_or_keyword_or_greater_than)) {
+            // JSXElement is part of primaryExpression
+            return p.parse_jsx_element_or_self_closing_element_or_fragment(true, -1, ast.NODE_ID_NONE, false)
+        }
+        const expression = p.parse_left_hand_side_expression_or_higher()
+        if ((p.token == k.KIND_PLUS_PLUS_TOKEN or p.token == k.KIND_MINUS_MINUS_TOKEN) and !p.has_preceding_line_break()) {
+            const operator = p.token
+            _ = p.next_token()
+            return p.finish_node(p.factory.new_postfix_unary_expression(p.a, expression, operator), pos)
+        }
+        return expression
     }
 
     fn parse_jsx_element_or_self_closing_element_or_fragment(inout p: Parser, in_expression_context: bool, top_invalid_node_position: i64, opening_tag: ast.NodeId, must_be_unary: bool) ast.NodeId {
@@ -3241,35 +3381,100 @@ const Parser = struct {
     }
 
     fn parse_simple_unary_expression(inout p: Parser) ast.NodeId {
-        @panic("not ported: parseSimpleUnaryExpression")
+        switch (p.token) {
+            k.KIND_PLUS_TOKEN, k.KIND_MINUS_TOKEN, k.KIND_TILDE_TOKEN, k.KIND_EXCLAMATION_TOKEN => {
+                return p.parse_prefix_unary_expression()
+            }
+            k.KIND_DELETE_KEYWORD => {
+                return p.parse_delete_expression()
+            }
+            k.KIND_TYPE_OF_KEYWORD => {
+                return p.parse_type_of_expression()
+            }
+            k.KIND_VOID_KEYWORD => {
+                return p.parse_void_expression()
+            }
+            k.KIND_LESS_THAN_TOKEN => {
+                // Just like in parseUpdateExpression, we need to avoid parsing type assertions when
+                // in JSX and we see an expression like "+ <foo> bar".
+                if (p.language_variant == languagevariant.LANGUAGE_VARIANT_JSX) {
+                    return p.parse_jsx_element_or_self_closing_element_or_fragment(true, -1, ast.NODE_ID_NONE, true)
+                }
+                // // This is modified UnaryExpression grammar in TypeScript
+                // //  UnaryExpression (modified):
+                // //      < type > UnaryExpression
+                return p.parse_type_assertion()
+            }
+            k.KIND_AWAIT_KEYWORD => {
+                if (p.is_await_expression()) {
+                    return p.parse_await_expression()
+                }
+                // fallthrough
+                return p.parse_update_expression()
+            }
+            else => {
+                return p.parse_update_expression()
+            }
+        }
     }
 
     fn parse_prefix_unary_expression(inout p: Parser) ast.NodeId {
-        @panic("not ported: parsePrefixUnaryExpression")
+        const pos = p.node_pos()
+        const operator = p.token
+        _ = p.next_token()
+        const operand = p.parse_simple_unary_expression()
+        return p.finish_node(p.factory.new_prefix_unary_expression(p.a, operator, operand), pos)
     }
 
     fn parse_delete_expression(inout p: Parser) ast.NodeId {
-        @panic("not ported: parseDeleteExpression")
+        const pos = p.node_pos()
+        _ = p.next_token()
+        const expression = p.parse_simple_unary_expression()
+        return p.finish_node(p.factory.new_delete_expression(p.a, expression), pos)
     }
 
     fn parse_type_of_expression(inout p: Parser) ast.NodeId {
-        @panic("not ported: parseTypeOfExpression")
+        const pos = p.node_pos()
+        _ = p.next_token()
+        const expression = p.parse_simple_unary_expression()
+        return p.finish_node(p.factory.new_type_of_expression(p.a, expression), pos)
     }
 
     fn parse_void_expression(inout p: Parser) ast.NodeId {
-        @panic("not ported: parseVoidExpression")
+        const pos = p.node_pos()
+        _ = p.next_token()
+        const expression = p.parse_simple_unary_expression()
+        return p.finish_node(p.factory.new_void_expression(p.a, expression), pos)
     }
 
     fn is_await_expression(inout p: Parser) bool {
-        @panic("not ported: isAwaitExpression")
+        if (p.token == k.KIND_AWAIT_KEYWORD) {
+            if (p.in_await_context()) {
+                return true
+            }
+            // here we are using similar heuristics as 'isYieldExpression'
+            return p.look_ahead(Parser.next_token_is_identifier_or_keyword_or_literal_on_same_line)
+        }
+        return false
     }
 
     fn parse_await_expression(inout p: Parser) ast.NodeId {
-        @panic("not ported: parseAwaitExpression")
+        const pos = p.node_pos()
+        _ = p.next_token()
+        const expression = p.parse_simple_unary_expression()
+        return p.finish_node(p.factory.new_await_expression(p.a, expression), pos)
     }
 
     fn parse_type_assertion(inout p: Parser) ast.NodeId {
-        @panic("not ported: parseTypeAssertion")
+        if (p.language_variant == languagevariant.LANGUAGE_VARIANT_JSX) {
+            @panic("False expression: Type assertions should never be parsed in JSX; they should be parsed as comparisons or JSX elements/fragments.")
+        }
+        const pos = p.node_pos()
+        _ = p.parse_expected(k.KIND_LESS_THAN_TOKEN)
+        const type_node = p.parse_type()
+        _ = p.parse_expected(k.KIND_GREATER_THAN_TOKEN)
+        const expression = p.parse_simple_unary_expression()
+        return p.finish_node(p.factory.new_type_assertion(p.a, type_node, expression), pos)
     }
 
     fn parse_left_hand_side_expression_or_higher(inout p: Parser) ast.NodeId {
@@ -3832,11 +4037,13 @@ fn type_has_arrow_function_blocking_parse_error(p: Parser, node: ast.NodeId) boo
     return false
 }
 
+// shouldConsumeBinaryOperator reports whether an operator binds before the operator represented by currentPrecedence.
+// At equal precedence, only the right-associative exponentiation operator binds first.
 fn should_consume_binary_operator(operator: k.Kind, operator_precedence: prec.OperatorPrecedence, current_precedence: prec.OperatorPrecedence) bool {
-    _ = operator
-    _ = operator_precedence
-    _ = current_precedence
-    @panic("not ported: shouldConsumeBinaryOperator")
+    if (operator_precedence > current_precedence) {
+        return true
+    }
+    return operator_precedence == current_precedence and operator == k.KIND_ASTERISK_ASTERISK_TOKEN
 }
 
 fn is_reserved_word(token: k.Kind) bool {

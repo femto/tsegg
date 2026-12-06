@@ -2199,17 +2199,70 @@ const Parser = struct {
     }
 
     fn parse_entity_name(inout p: Parser, allow_reserved_words: bool, allow_private_name: bool, diagnostic_message: msgs.Message) ast.NodeId {
-        _ = allow_reserved_words
-        _ = allow_private_name
-        _ = diagnostic_message
-        @panic("not ported: parseEntityName")
+        const pos = p.node_pos()
+        var entity = ast.NODE_ID_NONE
+        if (allow_reserved_words) {
+            entity = p.parse_identifier_name_with_diagnostic(diagnostic_message)
+        } else {
+            entity = p.parse_identifier_with_diagnostic(diagnostic_message, 0)
+        }
+        while (p.parse_optional(k.KIND_DOT_TOKEN)) {
+            if (p.token == k.KIND_LESS_THAN_TOKEN) {
+                // The entity is part of a JSDoc-style generic. We will use the gap between `typeName` and
+                // `typeArguments` to report it as a grammar error in the checker.
+                break
+            }
+            const right = p.parse_right_side_of_dot(allow_reserved_words, allow_private_name, true)
+            entity = p.finish_node(p.factory.new_qualified_name(p.a, entity, right), pos)
+        }
+        return entity
     }
 
     fn parse_right_side_of_dot(inout p: Parser, allow_identifier_names: bool, allow_private_identifiers: bool, allow_unicode_escape_sequence_in_identifier_name: bool) ast.NodeId {
-        _ = allow_identifier_names
-        _ = allow_private_identifiers
-        _ = allow_unicode_escape_sequence_in_identifier_name
-        @panic("not ported: parseRightSideOfDot")
+        // Technically a keyword is valid here as all identifiers and keywords are identifier names.
+        // However, often we'll encounter this in error situations when the identifier or keyword
+        // is actually starting another valid construct.
+        //
+        // So, we check for the following specific case:
+        //
+        //      name.
+        //      identifierOrKeyword identifierNameOrKeyword
+        //
+        // Note: the newlines are important here.  For example, if that above code
+        // were rewritten into:
+        //
+        //      name.identifierOrKeyword
+        //      identifierNameOrKeyword
+        //
+        // Then we would consider it valid.  That's because ASI would take effect and
+        // the code would be implicitly: "name.identifierOrKeyword; identifierNameOrKeyword".
+        // In the first case though, ASI will not take effect because there is not a
+        // line terminator after the identifier or keyword.
+        if (p.has_preceding_line_break() and utilities.token_is_identifier_or_keyword(p.token) and p.look_ahead(Parser.next_token_is_identifier_or_keyword_on_same_line)) {
+            // Report that we need an identifier.  However, report it right after the dot,
+            // and not on the next token.  This is because the next token might actually
+            // be an identifier and the error would be quite confusing.
+            _ = p.parse_error_at(p.node_pos(), p.node_pos(), m.IDENTIFIER_EXPECTED, NO_ARGS[0..])
+            return p.create_missing_identifier()
+        }
+        if (p.token == k.KIND_PRIVATE_IDENTIFIER) {
+            const node = p.parse_private_identifier()
+            if (allow_private_identifiers) {
+                return node
+            }
+            _ = p.parse_error_at(p.node_pos(), p.node_pos(), m.IDENTIFIER_EXPECTED, NO_ARGS[0..])
+            return p.create_missing_identifier()
+        }
+        if (allow_identifier_names) {
+            if (allow_unicode_escape_sequence_in_identifier_name) {
+                return p.parse_identifier_name()
+            }
+            return p.parse_identifier_name_error_on_unicode_escape_sequence()
+        }
+        const save_has_await_identifier = p.statement_has_await_identifier
+        const id = p.parse_identifier()
+        p.statement_has_await_identifier = save_has_await_identifier
+        return id
     }
 
     fn new_identifier(inout p: Parser, text: str) ast.NodeId {
@@ -2380,16 +2433,37 @@ const Parser = struct {
     }
 
     fn parse_property_name(inout p: Parser) ast.NodeId {
-        @panic("not ported: parsePropertyName")
+        const save_has_await_identifier = p.statement_has_await_identifier
+        const prop = p.parse_property_name_worker(true)
+        p.statement_has_await_identifier = save_has_await_identifier
+        return prop
     }
 
     fn parse_property_name_worker(inout p: Parser, allow_computed_property_names: bool) ast.NodeId {
-        _ = allow_computed_property_names
-        @panic("not ported: parsePropertyNameWorker")
+        if (p.token == k.KIND_STRING_LITERAL or p.token == k.KIND_NUMERIC_LITERAL or p.token == k.KIND_BIG_INT_LITERAL) {
+            return p.parse_literal_expression()
+        }
+        if (allow_computed_property_names and p.token == k.KIND_OPEN_BRACKET_TOKEN) {
+            return p.parse_computed_property_name()
+        }
+        if (p.token == k.KIND_PRIVATE_IDENTIFIER) {
+            return p.parse_private_identifier()
+        }
+        return p.parse_identifier_name()
     }
 
     fn parse_computed_property_name(inout p: Parser) ast.NodeId {
-        @panic("not ported: parseComputedPropertyName")
+        // PropertyName [Yield]:
+        //      LiteralPropertyName
+        //      ComputedPropertyName[?Yield]
+        const pos = p.node_pos()
+        _ = p.parse_expected(k.KIND_OPEN_BRACKET_TOKEN)
+        // We parse any expression (including a comma expression). But the grammar
+        // says that only an assignment expression is allowed, so the grammar checker
+        // will error if it sees a comma expression.
+        const expression = p.parse_expression_allow_in()
+        _ = p.parse_expected(k.KIND_CLOSE_BRACKET_TOKEN)
+        return p.finish_node(p.factory.new_computed_property_name(p.a, expression), pos)
     }
 
     fn parse_function_block_or_semicolon(inout p: Parser, flags: ParseFlags, diagnostic_message: msgs.Message) ast.NodeId {
@@ -2524,94 +2598,211 @@ const Parser = struct {
     }
 
     fn parse_modifiers(inout p: Parser) ast.NodeListId {
-        @panic("not ported: parseModifiers")
+        return p.parse_modifiers_ex(false, false, false)
     }
 
     fn parse_modifiers_ex(inout p: Parser, allow_decorators: bool, permit_const_as_modifier: bool, stop_on_start_of_class_static_block: bool) ast.NodeListId {
-        _ = allow_decorators
-        _ = permit_const_as_modifier
-        _ = stop_on_start_of_class_static_block
-        @panic("not ported: parseModifiersEx")
+        var has_leading_modifier = false
+        var has_trailing_decorator = false
+        var has_trailing_modifier = false
+        var has_static_modifier = false
+        // Decorators should be contiguous in a list of modifiers but can potentially appear in two places (i.e., `[...leadingDecorators, ...leadingModifiers, ...trailingDecorators, ...trailingModifiers]`).
+        // The leading modifiers *should* only contain `export` and `default` when trailingDecorators are present, but we'll handle errors for any other leading modifiers in the checker.
+        // It is illegal to have both leadingDecorators and trailingDecorators, but we will report that as a grammar check in the checker.
+        // parse leading decorators
+        const pos = p.node_pos()
+        var list: Buf(ast.NodeId) = .empty
+        defer p.a.free(list)
+        while (true) {
+            if (allow_decorators and p.token == k.KIND_AT_TOKEN and !has_trailing_modifier) {
+                const decorator = p.parse_decorator()
+                p.a.push(&list, decorator)
+                if (has_leading_modifier) {
+                    has_trailing_decorator = true
+                }
+            } else {
+                const modifier = p.try_parse_modifier(has_static_modifier, permit_const_as_modifier, stop_on_start_of_class_static_block)
+                if (modifier == ast.NODE_ID_NONE) {
+                    break
+                }
+                if (p.factory.kind(modifier) == k.KIND_STATIC_KEYWORD) {
+                    has_static_modifier = true
+                }
+                p.a.push(&list, modifier)
+                if (has_trailing_decorator) {
+                    has_trailing_modifier = true
+                } else {
+                    has_leading_modifier = true
+                }
+            }
+        }
+        if (@len(list) != 0) {
+            return p.new_modifier_list(core_text.new_text_range(pos, p.node_pos()), list[0..])
+        }
+        return ast.NODE_LIST_ID_NONE
     }
 
     fn parse_decorator(inout p: Parser) ast.NodeId {
-        @panic("not ported: parseDecorator")
+        const pos = p.node_pos()
+        _ = p.parse_expected(k.KIND_AT_TOKEN)
+        const expression = p.do_in_context(nf.NODE_FLAGS_DECORATOR_CONTEXT, true, Parser.parse_decorator_expression)
+        return p.finish_node(p.factory.new_decorator(p.a, expression), pos)
     }
 
     fn parse_decorator_expression(inout p: Parser) ast.NodeId {
-        @panic("not ported: parseDecoratorExpression")
+        if (p.in_await_context() and p.token == k.KIND_AWAIT_KEYWORD) {
+            // `@await` is disallowed in an [Await] context, but can cause parsing to go off the rails
+            // This simply parses the missing identifier and moves on.
+            const pos = p.node_pos()
+            const await_expression = p.parse_identifier_with_diagnostic(m.EXPRESSION_EXPECTED, 0)
+            _ = p.next_token()
+            const member_expression = p.parse_member_expression_rest(pos, await_expression, true)
+            return p.parse_call_expression_rest(pos, member_expression)
+        }
+        return p.parse_left_hand_side_expression_or_higher()
     }
 
     fn try_parse_modifier(inout p: Parser, has_seen_static_modifier: bool, permit_const_as_modifier: bool, stop_on_start_of_class_static_block: bool) ast.NodeId {
-        _ = has_seen_static_modifier
-        _ = permit_const_as_modifier
-        _ = stop_on_start_of_class_static_block
-        @panic("not ported: tryParseModifier")
+        const pos = p.node_pos()
+        const kind = p.token
+        if (p.token == k.KIND_CONST_KEYWORD and permit_const_as_modifier) {
+            // We need to ensure that any subsequent modifiers appear on the same line
+            // so that when 'const' is a standalone declaration, we don't issue an error.
+            if (!p.look_ahead(Parser.next_token_is_on_same_line_and_can_follow_modifier)) {
+                return ast.NODE_ID_NONE
+            } else {
+                _ = p.next_token()
+            }
+        } else if (stop_on_start_of_class_static_block and p.token == k.KIND_STATIC_KEYWORD and p.look_ahead(Parser.next_token_is_open_brace)) {
+            return ast.NODE_ID_NONE
+        } else if (has_seen_static_modifier and p.token == k.KIND_STATIC_KEYWORD) {
+            return ast.NODE_ID_NONE
+        } else {
+            if (!p.parse_any_contextual_modifier()) {
+                return ast.NODE_ID_NONE
+            }
+        }
+        return p.finish_node(hand.new_modifier(&p.factory, p.a, kind), pos)
     }
 
     fn parse_contextual_modifier(inout p: Parser, t: k.Kind) bool {
-        _ = t
-        @panic("not ported: parseContextualModifier")
+        const state = p.mark()
+        if (p.token == t and p.next_token_can_follow_modifier()) {
+            return true
+        }
+        p.rewind(state)
+        return false
     }
 
     fn parse_any_contextual_modifier(inout p: Parser) bool {
-        @panic("not ported: parseAnyContextualModifier")
+        const state = p.mark()
+        if (ast.is_modifier_kind(p.token) and p.next_token_can_follow_modifier()) {
+            return true
+        }
+        p.rewind(state)
+        return false
     }
 
     fn next_token_can_follow_modifier(inout p: Parser) bool {
-        @panic("not ported: nextTokenCanFollowModifier")
+        switch (p.token) {
+            k.KIND_CONST_KEYWORD => {
+                // 'const' is only a modifier if followed by 'enum'.
+                return p.next_token() == k.KIND_ENUM_KEYWORD
+            }
+            k.KIND_EXPORT_KEYWORD => {
+                _ = p.next_token()
+                if (p.token == k.KIND_DEFAULT_KEYWORD) {
+                    return p.look_ahead(Parser.next_token_can_follow_default_keyword)
+                }
+                if (p.token == k.KIND_TYPE_KEYWORD) {
+                    return p.look_ahead(Parser.next_token_can_follow_export_modifier)
+                }
+                return p.can_follow_export_modifier()
+            }
+            k.KIND_DEFAULT_KEYWORD => {
+                return p.next_token_can_follow_default_keyword()
+            }
+            k.KIND_STATIC_KEYWORD => {
+                _ = p.next_token()
+                return p.can_follow_modifier()
+            }
+            k.KIND_GET_KEYWORD, k.KIND_SET_KEYWORD => {
+                _ = p.next_token()
+                return p.can_follow_get_or_set_keyword()
+            }
+            else => {
+                return p.next_token_is_on_same_line_and_can_follow_modifier()
+            }
+        }
     }
 
     fn next_token_can_follow_default_keyword(inout p: Parser) bool {
-        @panic("not ported: nextTokenCanFollowDefaultKeyword")
+        switch (p.next_token()) {
+            k.KIND_CLASS_KEYWORD, k.KIND_FUNCTION_KEYWORD, k.KIND_INTERFACE_KEYWORD, k.KIND_AT_TOKEN => {
+                return true
+            }
+            k.KIND_ABSTRACT_KEYWORD => {
+                return p.look_ahead(Parser.next_token_is_class_keyword_on_same_line)
+            }
+            k.KIND_ASYNC_KEYWORD => {
+                return p.look_ahead(Parser.next_token_is_function_keyword_on_same_line)
+            }
+            else => {}
+        }
+        return false
     }
 
     fn next_token_is_identifier_or_keyword(inout p: Parser) bool {
-        @panic("not ported: nextTokenIsIdentifierOrKeyword")
+        return utilities.token_is_identifier_or_keyword(p.next_token())
     }
 
     fn next_token_is_identifier_or_keyword_or_greater_than(inout p: Parser) bool {
-        @panic("not ported: nextTokenIsIdentifierOrKeywordOrGreaterThan")
+        return utilities.token_is_identifier_or_keyword_or_greater_than(p.next_token())
     }
 
     fn next_token_is_identifier_or_keyword_on_same_line(inout p: Parser) bool {
-        @panic("not ported: nextTokenIsIdentifierOrKeywordOnSameLine")
+        return p.next_token_is_identifier_or_keyword() and !p.has_preceding_line_break()
     }
 
     fn next_token_is_identifier_or_keyword_or_literal_on_same_line(inout p: Parser) bool {
-        @panic("not ported: nextTokenIsIdentifierOrKeywordOrLiteralOnSameLine")
+        return (p.next_token_is_identifier_or_keyword() or p.token == k.KIND_NUMERIC_LITERAL or p.token == k.KIND_BIG_INT_LITERAL or p.token == k.KIND_STRING_LITERAL) and !p.has_preceding_line_break()
     }
 
     fn next_token_is_class_keyword_on_same_line(inout p: Parser) bool {
-        @panic("not ported: nextTokenIsClassKeywordOnSameLine")
+        return p.next_token() == k.KIND_CLASS_KEYWORD and !p.has_preceding_line_break()
     }
 
     fn next_token_is_function_keyword_on_same_line(inout p: Parser) bool {
-        @panic("not ported: nextTokenIsFunctionKeywordOnSameLine")
+        return p.next_token() == k.KIND_FUNCTION_KEYWORD and !p.has_preceding_line_break()
     }
 
     fn next_token_can_follow_export_modifier(inout p: Parser) bool {
-        @panic("not ported: nextTokenCanFollowExportModifier")
+        _ = p.next_token()
+        return p.can_follow_export_modifier()
     }
 
     fn can_follow_export_modifier(inout p: Parser) bool {
-        @panic("not ported: canFollowExportModifier")
+        return p.token == k.KIND_AT_TOKEN or p.token != k.KIND_ASTERISK_TOKEN and p.token != k.KIND_AS_KEYWORD and p.token != k.KIND_OPEN_BRACE_TOKEN and p.can_follow_modifier()
     }
 
     fn can_follow_modifier(inout p: Parser) bool {
-        @panic("not ported: canFollowModifier")
+        return p.token == k.KIND_OPEN_BRACKET_TOKEN or p.token == k.KIND_OPEN_BRACE_TOKEN or p.token == k.KIND_ASTERISK_TOKEN or p.token == k.KIND_DOT_DOT_DOT_TOKEN or p.is_literal_property_name()
     }
 
     fn can_follow_get_or_set_keyword(inout p: Parser) bool {
-        @panic("not ported: canFollowGetOrSetKeyword")
+        return p.token == k.KIND_OPEN_BRACKET_TOKEN or p.is_literal_property_name()
     }
 
     fn next_token_is_on_same_line_and_can_follow_modifier(inout p: Parser) bool {
-        @panic("not ported: nextTokenIsOnSameLineAndCanFollowModifier")
+        _ = p.next_token()
+        if (p.has_preceding_line_break()) {
+            return false
+        }
+        return p.can_follow_modifier()
     }
 
     fn next_token_is_open_brace(inout p: Parser) bool {
-        @panic("not ported: nextTokenIsOpenBrace")
+        return p.next_token() == k.KIND_OPEN_BRACE_TOKEN
     }
 
     fn parse_expression(inout p: Parser) ast.NodeId {

@@ -123,3 +123,258 @@ fn for_each_child_jsdoc_parameter_or_property_tag(f: g.AstStore, node: g.NodeId,
             (g.visit(v, d.type_expression) or g.visit(v, d.name))) or
         f.visit_node_list(v, d.comment)
 }
+
+// n.Expression() (ast.go).
+fn expression(f: g.AstStore, a: Allocator, n: g.NodeId) g.NodeId {
+    switch (f.kind(n)) {
+        k.KIND_PROPERTY_ACCESS_EXPRESSION => {
+            return f.property_access_expression(n).expression
+        }
+        k.KIND_ELEMENT_ACCESS_EXPRESSION => {
+            return f.element_access_expression(n).expression
+        }
+        k.KIND_PARENTHESIZED_EXPRESSION => {
+            return f.parenthesized_expression(n).expression
+        }
+        k.KIND_CALL_EXPRESSION => {
+            return f.call_expression(n).expression
+        }
+        k.KIND_NEW_EXPRESSION => {
+            return f.new_expression(n).expression
+        }
+        k.KIND_EXPRESSION_WITH_TYPE_ARGUMENTS => {
+            return f.expression_with_type_arguments(n).expression
+        }
+        k.KIND_COMPUTED_PROPERTY_NAME => {
+            return f.computed_property_name(n).expression
+        }
+        k.KIND_NON_NULL_EXPRESSION => {
+            return f.non_null_expression(n).expression
+        }
+        k.KIND_TYPE_ASSERTION_EXPRESSION => {
+            return f.type_assertion(n).expression
+        }
+        k.KIND_AS_EXPRESSION => {
+            return f.as_expression(n).expression
+        }
+        k.KIND_SATISFIES_EXPRESSION => {
+            return f.satisfies_expression(n).expression
+        }
+        k.KIND_TYPE_OF_EXPRESSION => {
+            return f.type_of_expression(n).expression
+        }
+        k.KIND_SPREAD_ASSIGNMENT => {
+            return f.spread_assignment(n).expression
+        }
+        k.KIND_SPREAD_ELEMENT => {
+            return f.spread_element(n).expression
+        }
+        k.KIND_TEMPLATE_SPAN => {
+            return f.template_span(n).expression
+        }
+        k.KIND_DELETE_EXPRESSION => {
+            return f.delete_expression(n).expression
+        }
+        k.KIND_VOID_EXPRESSION => {
+            return f.void_expression(n).expression
+        }
+        k.KIND_AWAIT_EXPRESSION => {
+            return f.await_expression(n).expression
+        }
+        k.KIND_YIELD_EXPRESSION => {
+            return f.yield_expression(n).expression
+        }
+        k.KIND_PARTIALLY_EMITTED_EXPRESSION => {
+            return f.partially_emitted_expression(n).expression
+        }
+        k.KIND_IF_STATEMENT => {
+            return f.if_statement(n).expression
+        }
+        k.KIND_DO_STATEMENT => {
+            return f.do_statement(n).expression
+        }
+        k.KIND_WHILE_STATEMENT => {
+            return f.while_statement(n).expression
+        }
+        k.KIND_WITH_STATEMENT => {
+            return f.with_statement(n).expression
+        }
+        k.KIND_FOR_IN_STATEMENT, k.KIND_FOR_OF_STATEMENT => {
+            return f.for_in_or_of_statement(n).expression
+        }
+        k.KIND_SWITCH_STATEMENT => {
+            return f.switch_statement(n).expression
+        }
+        k.KIND_CASE_CLAUSE => {
+            return f.case_or_default_clause(n).expression
+        }
+        k.KIND_EXPRESSION_STATEMENT => {
+            return f.expression_statement(n).expression
+        }
+        k.KIND_RETURN_STATEMENT => {
+            return f.return_statement(n).expression
+        }
+        k.KIND_THROW_STATEMENT => {
+            return f.throw_statement(n).expression
+        }
+        k.KIND_EXTERNAL_MODULE_REFERENCE => {
+            return f.external_module_reference(n).expression
+        }
+        k.KIND_EXPORT_ASSIGNMENT => {
+            return f.export_assignment(n).expression
+        }
+        k.KIND_DECORATOR => {
+            return f.decorator(n).expression
+        }
+        k.KIND_JSX_EXPRESSION => {
+            return f.jsx_expression(n).expression
+        }
+        k.KIND_JSX_SPREAD_ATTRIBUTE => {
+            return f.jsx_spread_attribute(n).expression
+        }
+        else => {}
+    }
+    var b: Buf(u8) = .empty
+    a.append_str(&b, "Unhandled case in Node.Expression: ")
+    a.append_str(&b, f.kind(n).string(a))
+    @panic(b)
+}
+
+// n.Type() (ast.go).
+fn type_(f: g.AstStore, n: g.NodeId) g.NodeId {
+    switch (f.kind(n)) {
+        k.KIND_VARIABLE_DECLARATION => {
+            return f.variable_declaration(n).type_
+        }
+        k.KIND_PARAMETER => {
+            return f.parameter_declaration(n).type_
+        }
+        k.KIND_PROPERTY_SIGNATURE => {
+            return f.property_signature_declaration(n).type_
+        }
+        k.KIND_PROPERTY_DECLARATION => {
+            return f.property_declaration(n).type_
+        }
+        k.KIND_PROPERTY_ASSIGNMENT => {
+            return f.property_assignment(n).type_
+        }
+        k.KIND_SHORTHAND_PROPERTY_ASSIGNMENT => {
+            return f.shorthand_property_assignment(n).type_
+        }
+        k.KIND_TYPE_PREDICATE => {
+            return f.type_predicate_node(n).type_
+        }
+        k.KIND_PARENTHESIZED_TYPE => {
+            return f.parenthesized_type_node(n).type_
+        }
+        k.KIND_TYPE_OPERATOR => {
+            return f.type_operator_node(n).type_
+        }
+        k.KIND_MAPPED_TYPE => {
+            return f.mapped_type_node(n).type_
+        }
+        k.KIND_TYPE_ASSERTION_EXPRESSION => {
+            return f.type_assertion(n).type_
+        }
+        k.KIND_AS_EXPRESSION => {
+            return f.as_expression(n).type_
+        }
+        k.KIND_SATISFIES_EXPRESSION => {
+            return f.satisfies_expression(n).type_
+        }
+        k.KIND_TYPE_ALIAS_DECLARATION, k.KIND_JS_TYPE_ALIAS_DECLARATION => {
+            return f.type_alias_declaration(n).type_
+        }
+        k.KIND_NAMED_TUPLE_MEMBER => {
+            return f.named_tuple_member(n).type_
+        }
+        k.KIND_OPTIONAL_TYPE => {
+            return f.optional_type_node(n).type_
+        }
+        k.KIND_REST_TYPE => {
+            return f.rest_type_node(n).type_
+        }
+        k.KIND_TEMPLATE_LITERAL_TYPE_SPAN => {
+            return f.template_literal_type_span(n).type_
+        }
+        k.KIND_JSDOC_TYPE_EXPRESSION => {
+            return f.jsdoc_type_expression(n).type_
+        }
+        k.KIND_JSDOC_PARAMETER_TAG, k.KIND_JSDOC_PROPERTY_TAG => {
+            return f.jsdoc_parameter_or_property_tag(n).type_expression
+        }
+        k.KIND_JSDOC_NULLABLE_TYPE => {
+            return f.jsdoc_nullable_type(n).type_
+        }
+        k.KIND_JSDOC_NON_NULLABLE_TYPE => {
+            return f.jsdoc_non_nullable_type(n).type_
+        }
+        k.KIND_JSDOC_OPTIONAL_TYPE => {
+            return f.jsdoc_optional_type(n).type_
+        }
+        k.KIND_EXPORT_ASSIGNMENT => {
+            return f.export_assignment(n).type_
+        }
+        k.KIND_BINARY_EXPRESSION => {
+            return f.binary_expression(n).type_
+        }
+        k.KIND_FUNCTION_DECLARATION => {
+            // FunctionLikeData().Type
+            return f.function_declaration(n).type_
+        }
+        k.KIND_CALL_SIGNATURE => {
+            // FunctionLikeData().Type
+            return f.call_signature_declaration(n).type_
+        }
+        k.KIND_CONSTRUCT_SIGNATURE => {
+            // FunctionLikeData().Type
+            return f.construct_signature_declaration(n).type_
+        }
+        k.KIND_CONSTRUCTOR => {
+            // FunctionLikeData().Type
+            return f.constructor_declaration(n).type_
+        }
+        k.KIND_GET_ACCESSOR => {
+            // FunctionLikeData().Type
+            return f.get_accessor_declaration(n).type_
+        }
+        k.KIND_SET_ACCESSOR => {
+            // FunctionLikeData().Type
+            return f.set_accessor_declaration(n).type_
+        }
+        k.KIND_INDEX_SIGNATURE => {
+            // FunctionLikeData().Type
+            return f.index_signature_declaration(n).type_
+        }
+        k.KIND_METHOD_SIGNATURE => {
+            // FunctionLikeData().Type
+            return f.method_signature_declaration(n).type_
+        }
+        k.KIND_METHOD_DECLARATION => {
+            // FunctionLikeData().Type
+            return f.method_declaration(n).type_
+        }
+        k.KIND_ARROW_FUNCTION => {
+            // FunctionLikeData().Type
+            return f.arrow_function(n).type_
+        }
+        k.KIND_FUNCTION_EXPRESSION => {
+            // FunctionLikeData().Type
+            return f.function_expression(n).type_
+        }
+        k.KIND_FUNCTION_TYPE => {
+            // FunctionLikeData().Type
+            return f.function_type_node(n).type_
+        }
+        k.KIND_CONSTRUCTOR_TYPE => {
+            // FunctionLikeData().Type
+            return f.constructor_type_node(n).type_
+        }
+        k.KIND_JSDOC_SIGNATURE => {
+            // FunctionLikeData().Type
+            return f.jsdoc_signature(n).type_
+        }
+        else => {}
+    }
+    return g.NODE_ID_NONE
+}

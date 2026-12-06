@@ -23,6 +23,7 @@ const msgs = @import("../diagnostics/diagnostics.egg")
 const m = @import("../diagnostics/diagnostics_generated.egg")
 const scanner = @import("../scanner/scanner.egg")
 const tokens = @import("../scanner/tokens.egg")
+const scanner_util = @import("../scanner/utilities.egg")
 const statics = @import("../statics.egg")
 const parser_types = @import("types.egg")
 const utilities = @import("utilities.egg")
@@ -2212,33 +2213,48 @@ const Parser = struct {
     }
 
     fn new_identifier(inout p: Parser, text: str) ast.NodeId {
-        _ = text
-        @panic("not ported: newIdentifier")
+        p.identifier_count = p.identifier_count + 1
+        const id = p.factory.new_identifier(p.a, text)
+        if (text == "await") {
+            p.statement_has_await_identifier = true
+        }
+        return id
     }
 
     fn create_missing_identifier(inout p: Parser) ast.NodeId {
-        @panic("not ported: createMissingIdentifier")
+        const id = p.new_identifier("")
+        return p.finish_node(id, p.node_pos())
     }
 
     fn parse_private_identifier(inout p: Parser) ast.NodeId {
-        @panic("not ported: parsePrivateIdentifier")
+        const pos = p.node_pos()
+        const text = p.scanner.token_value()
+        _ = p.next_token()
+        return p.finish_node(p.factory.new_private_identifier(p.a, text), pos)
     }
 
     fn re_scan_less_than_token(inout p: Parser) k.Kind {
-        @panic("not ported: reScanLessThanToken")
+        p.token = p.scanner.re_scan_less_than_token()
+        p.report_scan_errors()
+        return p.token
     }
 
     fn re_scan_greater_than_token(inout p: Parser) k.Kind {
-        @panic("not ported: reScanGreaterThanToken")
+        p.token = p.scanner.re_scan_greater_than_token()
+        p.report_scan_errors()
+        return p.token
     }
 
     fn re_scan_slash_token(inout p: Parser) k.Kind {
-        @panic("not ported: reScanSlashToken")
+        p.token = p.scanner.re_scan_slash_token(p.a, false)
+        p.report_scan_errors()
+        return p.token
     }
 
     fn re_scan_template_token(inout p: Parser, is_tagged_template: bool) k.Kind {
-        _ = is_tagged_template
-        @panic("not ported: reScanTemplateToken")
+        p.token = p.scanner.re_scan_template_token(p.a, is_tagged_template)
+        p.report_scan_errors()
+        return p.token
     }
 
     fn parse_type_arguments_of_type_reference(inout p: Parser) ast.NodeListId {
@@ -3920,35 +3936,202 @@ const Parser = struct {
     }
 
     fn parse_primary_expression(inout p: Parser) ast.NodeId {
-        @panic("not ported: parsePrimaryExpression")
+        switch (p.token) {
+            k.KIND_NO_SUBSTITUTION_TEMPLATE_LITERAL => {
+                if (p.scanner.token_flags() & tf.TOKEN_FLAGS_IS_INVALID != 0) {
+                    _ = p.re_scan_template_token(false)
+                }
+                // fallthrough
+                return p.parse_literal_expression()
+            }
+            k.KIND_NUMERIC_LITERAL, k.KIND_BIG_INT_LITERAL, k.KIND_STRING_LITERAL => {
+                return p.parse_literal_expression()
+            }
+            k.KIND_THIS_KEYWORD, k.KIND_SUPER_KEYWORD, k.KIND_NULL_KEYWORD, k.KIND_TRUE_KEYWORD, k.KIND_FALSE_KEYWORD => {
+                return p.parse_keyword_expression()
+            }
+            k.KIND_OPEN_PAREN_TOKEN => {
+                return p.parse_parenthesized_expression()
+            }
+            k.KIND_OPEN_BRACKET_TOKEN => {
+                return p.parse_array_literal_expression()
+            }
+            k.KIND_OPEN_BRACE_TOKEN => {
+                return p.parse_object_literal_expression()
+            }
+            k.KIND_ASYNC_KEYWORD => {
+                // Async arrow functions are parsed earlier in parseAssignmentExpressionOrHigher.
+                // If we encounter `async [no LineTerminator here] function` then this is an async
+                // function; otherwise, its an identifier.
+                if (p.look_ahead(Parser.next_token_is_function_keyword_on_same_line)) {
+                    return p.parse_function_expression()
+                }
+            }
+            k.KIND_AT_TOKEN => {
+                return p.parse_decorated_expression()
+            }
+            k.KIND_CLASS_KEYWORD => {
+                return p.parse_class_expression()
+            }
+            k.KIND_FUNCTION_KEYWORD => {
+                return p.parse_function_expression()
+            }
+            k.KIND_NEW_KEYWORD => {
+                return p.parse_new_expression_or_new_dot_target()
+            }
+            k.KIND_SLASH_TOKEN, k.KIND_SLASH_EQUALS_TOKEN => {
+                if (p.re_scan_slash_token() == k.KIND_REGULAR_EXPRESSION_LITERAL) {
+                    return p.parse_literal_expression()
+                }
+            }
+            k.KIND_TEMPLATE_HEAD => {
+                return p.parse_template_expression(false)
+            }
+            k.KIND_PRIVATE_IDENTIFIER => {
+                return p.parse_private_identifier()
+            }
+            else => {}
+        }
+        return p.parse_identifier_with_diagnostic(m.EXPRESSION_EXPECTED, 0)
     }
 
     fn parse_parenthesized_expression(inout p: Parser) ast.NodeId {
-        @panic("not ported: parseParenthesizedExpression")
+        const pos = p.node_pos()
+        const jsdoc = p.jsdoc_scanner_info()
+        _ = p.parse_expected(k.KIND_OPEN_PAREN_TOKEN)
+        const expression = p.parse_expression_allow_in()
+        _ = p.parse_expected(k.KIND_CLOSE_PAREN_TOKEN)
+        const result = p.finish_node(p.factory.new_parenthesized_expression(p.a, expression), pos)
+        jsdoc_file.with_jsdoc(&p, result, jsdoc)
+        return result
     }
 
     fn parse_array_literal_expression(inout p: Parser) ast.NodeId {
-        @panic("not ported: parseArrayLiteralExpression")
+        const pos = p.node_pos()
+        const open_bracket_position = p.scanner.token_start()
+        const open_bracket_parsed = p.parse_expected(k.KIND_OPEN_BRACKET_TOKEN)
+        const multi_line = p.has_preceding_line_break()
+        const elements = p.parse_delimited_list(PC_ARRAY_LITERAL_MEMBERS, Parser.parse_argument_or_array_literal_element)
+        p.parse_expected_matching_brackets(k.KIND_OPEN_BRACKET_TOKEN, k.KIND_CLOSE_BRACKET_TOKEN, open_bracket_parsed, open_bracket_position)
+        return p.finish_node(p.factory.new_array_literal_expression(p.a, elements, multi_line), pos)
     }
 
     fn parse_object_literal_expression(inout p: Parser) ast.NodeId {
-        @panic("not ported: parseObjectLiteralExpression")
+        const pos = p.node_pos()
+        const open_brace_position = p.scanner.token_start()
+        const open_brace_parsed = p.parse_expected(k.KIND_OPEN_BRACE_TOKEN)
+        const multi_line = p.has_preceding_line_break()
+        const properties = p.parse_delimited_list(PC_OBJECT_LITERAL_MEMBERS, Parser.parse_object_literal_element)
+        p.parse_expected_matching_brackets(k.KIND_OPEN_BRACE_TOKEN, k.KIND_CLOSE_BRACE_TOKEN, open_brace_parsed, open_brace_position)
+        return p.finish_node(p.factory.new_object_literal_expression(p.a, properties, multi_line), pos)
     }
 
     fn parse_object_literal_element(inout p: Parser) ast.NodeId {
-        @panic("not ported: parseObjectLiteralElement")
+        const pos = p.node_pos()
+        const jsdoc = p.jsdoc_scanner_info()
+        if (p.parse_optional(k.KIND_DOT_DOT_DOT_TOKEN)) {
+            const expression = p.parse_assignment_expression_or_higher()
+            const result = p.finish_node(p.factory.new_spread_assignment(p.a, expression), pos)
+            jsdoc_file.with_jsdoc(&p, result, jsdoc)
+            return result
+        }
+        const modifiers = p.parse_modifiers_ex(true, false, false)
+        if (p.parse_contextual_modifier(k.KIND_GET_KEYWORD)) {
+            return p.parse_accessor_declaration(pos, jsdoc, modifiers, k.KIND_GET_ACCESSOR, parser_types.PARSE_FLAGS_NONE)
+        }
+        if (p.parse_contextual_modifier(k.KIND_SET_KEYWORD)) {
+            return p.parse_accessor_declaration(pos, jsdoc, modifiers, k.KIND_SET_ACCESSOR, parser_types.PARSE_FLAGS_NONE)
+        }
+        const asterisk_token = p.parse_optional_token(k.KIND_ASTERISK_TOKEN)
+        const token_is_identifier = p.is_identifier()
+        const name = p.parse_property_name()
+        // Disallowing of optional property assignments and definite assignment assertion happens in the grammar checker.
+        var postfix_token = p.parse_optional_token(k.KIND_QUESTION_TOKEN)
+        // Decorators, Modifiers, questionToken, and exclamationToken are not supported by property assignments and are reported in the grammar checker
+        if (postfix_token == ast.NODE_ID_NONE) {
+            postfix_token = p.parse_optional_token(k.KIND_EXCLAMATION_TOKEN)
+        }
+        if (asterisk_token != ast.NODE_ID_NONE or p.token == k.KIND_OPEN_PAREN_TOKEN or p.token == k.KIND_LESS_THAN_TOKEN) {
+            return p.parse_method_declaration(pos, jsdoc, modifiers, asterisk_token, name, postfix_token, 0)
+        }
+        // check if it is short-hand property assignment or normal property assignment
+        // NOTE: if token is EqualsToken it is interpreted as CoverInitializedName production
+        // CoverInitializedName[Yield] :
+        //     IdentifierReference[?Yield] Initializer[In, ?Yield]
+        // this is necessary because ObjectLiteral productions are also used to cover grammar for ObjectAssignmentPattern
+        var node = ast.NODE_ID_NONE
+        const is_shorthand_property_assignment = token_is_identifier and p.token != k.KIND_COLON_TOKEN
+        if (is_shorthand_property_assignment) {
+            const equals_token = p.parse_optional_token(k.KIND_EQUALS_TOKEN)
+            var initializer = ast.NODE_ID_NONE
+            if (equals_token != ast.NODE_ID_NONE) {
+                initializer = p.do_in_context(nf.NODE_FLAGS_DISALLOW_IN_CONTEXT, false, Parser.parse_assignment_expression_or_higher)
+            }
+            node = p.factory.new_shorthand_property_assignment(p.a, modifiers, name, postfix_token, ast.NODE_ID_NONE, equals_token, initializer)
+        } else {
+            _ = p.parse_expected(k.KIND_COLON_TOKEN)
+            const initializer = p.do_in_context(nf.NODE_FLAGS_DISALLOW_IN_CONTEXT, false, Parser.parse_assignment_expression_or_higher)
+            node = p.factory.new_property_assignment(p.a, modifiers, name, postfix_token, ast.NODE_ID_NONE, initializer)
+        }
+        _ = p.finish_node(node, pos)
+        jsdoc_file.with_jsdoc(&p, node, jsdoc)
+        return node
     }
 
     fn parse_function_expression(inout p: Parser) ast.NodeId {
-        @panic("not ported: parseFunctionExpression")
+        // GeneratorExpression:
+        //      function* BindingIdentifier [Yield][opt](FormalParameters[Yield]){ GeneratorBody }
+        //
+        // FunctionExpression:
+        //      function BindingIdentifier[opt](FormalParameters){ FunctionBody }
+        const save_contex_flags = p.context_flags
+        p.set_context_flags(nf.NODE_FLAGS_DECORATOR_CONTEXT, false)
+        const pos = p.node_pos()
+        const jsdoc = p.jsdoc_scanner_info()
+        const modifiers = p.parse_modifiers()
+        _ = p.parse_expected(k.KIND_FUNCTION_KEYWORD)
+        const asterisk_token = p.parse_optional_token(k.KIND_ASTERISK_TOKEN)
+        const is_generator = asterisk_token != ast.NODE_ID_NONE
+        const is_async = modifier_list_has_async(p.factory, modifiers)
+        const signature_flags = (if (is_generator) parser_types.PARSE_FLAGS_YIELD else parser_types.PARSE_FLAGS_NONE) | (if (is_async) parser_types.PARSE_FLAGS_AWAIT else parser_types.PARSE_FLAGS_NONE)
+        var name = ast.NODE_ID_NONE
+        if (is_generator and is_async) {
+            name = p.do_in_context(nf.NODE_FLAGS_YIELD_CONTEXT | nf.NODE_FLAGS_AWAIT_CONTEXT, true, Parser.parse_optional_binding_identifier)
+        } else if (is_generator) {
+            name = p.do_in_context(nf.NODE_FLAGS_YIELD_CONTEXT, true, Parser.parse_optional_binding_identifier)
+        } else if (is_async) {
+            name = p.do_in_context(nf.NODE_FLAGS_AWAIT_CONTEXT, true, Parser.parse_optional_binding_identifier)
+        } else {
+            name = p.parse_optional_binding_identifier()
+        }
+        const type_parameters = p.parse_type_parameters()
+        const parameters = p.parse_parameters(signature_flags)
+        const return_type = p.parse_return_type(k.KIND_COLON_TOKEN, false)
+        const body = p.parse_function_block(signature_flags, 0)
+        p.context_flags = save_contex_flags
+        const result = p.factory.new_function_expression(p.a, modifiers, asterisk_token, name, type_parameters, parameters, return_type, ast.NODE_ID_NONE, body)
+        _ = p.finish_node(result, pos)
+        jsdoc_file.with_jsdoc(&p, result, jsdoc)
+        _ = p.check_js_syntax(result)
+        return result
     }
 
     fn parse_optional_binding_identifier(inout p: Parser) ast.NodeId {
-        @panic("not ported: parseOptionalBindingIdentifier")
+        if (p.is_binding_identifier()) {
+            return p.parse_binding_identifier()
+        }
+        return ast.NODE_ID_NONE
     }
 
     fn parse_decorated_expression(inout p: Parser) ast.NodeId {
-        @panic("not ported: parseDecoratedExpression")
+        const pos = p.node_pos()
+        const jsdoc = p.jsdoc_scanner_info()
+        const modifiers = p.parse_modifiers_ex(true, false, false)
+        if (p.token == k.KIND_CLASS_KEYWORD) {
+            return p.parse_class_declaration_or_expression(pos, jsdoc, modifiers, k.KIND_CLASS_EXPRESSION)
+        }
+        _ = p.parse_error_at(p.node_pos(), p.node_pos(), m.EXPRESSION_EXPECTED, NO_ARGS[0..])
+        return p.finish_node(p.factory.new_missing_declaration(p.a, modifiers), pos)
     }
 
     fn unparse_expression_with_type_arguments(inout p: Parser, expression: ast.NodeId, type_arguments: ast.NodeListId, result: ast.NodeId) void {
@@ -3967,89 +4150,199 @@ const Parser = struct {
     }
 
     fn parse_new_expression_or_new_dot_target(inout p: Parser) ast.NodeId {
-        @panic("not ported: parseNewExpressionOrNewDotTarget")
+        const pos = p.node_pos()
+        _ = p.parse_expected(k.KIND_NEW_KEYWORD)
+        if (p.parse_optional(k.KIND_DOT_TOKEN)) {
+            const name = p.parse_identifier_name()
+            return p.finish_node(p.factory.new_meta_property(p.a, k.KIND_NEW_KEYWORD, name), pos)
+        }
+        const expression_pos = p.node_pos()
+        const primary = p.parse_primary_expression()
+        var expression = p.parse_member_expression_rest(expression_pos, primary, false)
+        var type_arguments = ast.NODE_LIST_ID_NONE
+        // Absorb type arguments into NewExpression when preceding expression is ExpressionWithTypeArguments
+        if (p.factory.kind(expression) == k.KIND_EXPRESSION_WITH_TYPE_ARGUMENTS) {
+            type_arguments = hand.type_argument_list(p.factory, expression)
+            expression = p.factory.expression_with_type_arguments(expression).expression
+        }
+        if (p.token == k.KIND_QUESTION_DOT_TOKEN) {
+            const text = scanner_util.get_text_of_node_from_source_text(p.factory, p.a, p.source_text, expression, false)
+            defer p.a.free(text)
+            _ = p.parse_error_at_current_token(m.INVALID_OPTIONAL_CHAIN_FROM_NEW_EXPRESSION_DID_YOU_MEAN_TO_CALL_0, [_]str{ p.a.leak(text) }[0..])
+        }
+        var argument_list = ast.NODE_LIST_ID_NONE
+        if (p.token == k.KIND_OPEN_PAREN_TOKEN) {
+            argument_list = p.parse_argument_list()
+        }
+        const node = p.finish_node(p.factory.new_new_expression(p.a, expression, type_arguments, argument_list), pos)
+        const result = p.check_js_syntax(node)
+        p.unparse_expression_with_type_arguments(expression, type_arguments, result)
+        return result
     }
 
     fn parse_keyword_expression(inout p: Parser) ast.NodeId {
-        @panic("not ported: parseKeywordExpression")
+        const pos = p.node_pos()
+        const result = p.factory.new_keyword_expression(p.a, p.token)
+        _ = p.next_token()
+        return p.finish_node(result, pos)
     }
 
     fn parse_literal_expression(inout p: Parser) ast.NodeId {
-        @panic("not ported: parseLiteralExpression")
+        const pos = p.node_pos()
+        const text = p.scanner.token_value()
+        const token_flags = p.scanner.token_flags()
+        var result = ast.NODE_ID_NONE
+        switch (p.token) {
+            k.KIND_STRING_LITERAL => {
+                result = p.factory.new_string_literal(p.a, text, token_flags)
+            }
+            k.KIND_NUMERIC_LITERAL => {
+                result = p.factory.new_numeric_literal(p.a, text, token_flags)
+            }
+            k.KIND_BIG_INT_LITERAL => {
+                result = p.factory.new_big_int_literal(p.a, text, token_flags)
+            }
+            k.KIND_REGULAR_EXPRESSION_LITERAL => {
+                result = p.factory.new_regular_expression_literal(p.a, text, token_flags)
+            }
+            k.KIND_NO_SUBSTITUTION_TEMPLATE_LITERAL => {
+                result = p.factory.new_no_substitution_template_literal(p.a, text, token_flags)
+            }
+            else => {
+                @panic("Unhandled case in parseLiteralExpression")
+            }
+        }
+        _ = p.next_token()
+        return p.finish_node(result, pos)
     }
 
     fn parse_identifier_name_error_on_unicode_escape_sequence(inout p: Parser) ast.NodeId {
-        @panic("not ported: parseIdentifierNameErrorOnUnicodeEscapeSequence")
+        if (p.scanner.has_unicode_escape() or p.scanner.has_extended_unicode_escape()) {
+            _ = p.parse_error_at_current_token(m.UNICODE_ESCAPE_SEQUENCE_CANNOT_APPEAR_HERE, NO_ARGS[0..])
+        }
+        return p.create_identifier(utilities.token_is_identifier_or_keyword(p.token))
     }
 
     fn parse_binding_identifier(inout p: Parser) ast.NodeId {
-        @panic("not ported: parseBindingIdentifier")
+        return p.parse_binding_identifier_with_diagnostic(0)
     }
 
     fn parse_binding_identifier_with_diagnostic(inout p: Parser, private_identifier_diagnostic_message: msgs.Message) ast.NodeId {
-        _ = private_identifier_diagnostic_message
-        @panic("not ported: parseBindingIdentifierWithDiagnostic")
+        const save_has_await_identifier = p.statement_has_await_identifier
+        const id = p.create_identifier_with_diagnostic(p.is_binding_identifier(), 0, private_identifier_diagnostic_message)
+        p.statement_has_await_identifier = save_has_await_identifier
+        return id
     }
 
     fn parse_identifier_name(inout p: Parser) ast.NodeId {
-        @panic("not ported: parseIdentifierName")
+        return p.parse_identifier_name_with_diagnostic(0)
     }
 
     fn parse_identifier_name_with_diagnostic(inout p: Parser, diagnostic_message: msgs.Message) ast.NodeId {
-        _ = diagnostic_message
-        @panic("not ported: parseIdentifierNameWithDiagnostic")
+        return p.create_identifier_with_diagnostic(utilities.token_is_identifier_or_keyword(p.token), diagnostic_message, 0)
     }
 
     fn parse_identifier(inout p: Parser) ast.NodeId {
-        @panic("not ported: parseIdentifier")
+        return p.parse_identifier_with_diagnostic(0, 0)
     }
 
     fn parse_identifier_with_diagnostic(inout p: Parser, diagnostic_message: msgs.Message, private_identifier_diagnostic_message: msgs.Message) ast.NodeId {
-        _ = diagnostic_message
-        _ = private_identifier_diagnostic_message
-        @panic("not ported: parseIdentifierWithDiagnostic")
+        return p.create_identifier_with_diagnostic(p.is_identifier(), diagnostic_message, private_identifier_diagnostic_message)
     }
 
     fn create_identifier(inout p: Parser, is_identifier: bool) ast.NodeId {
-        _ = is_identifier
-        @panic("not ported: createIdentifier")
+        return p.create_identifier_with_diagnostic(is_identifier, 0, 0)
     }
 
     fn create_identifier_with_diagnostic(inout p: Parser, is_identifier: bool, diagnostic_message: msgs.Message, private_identifier_diagnostic_message: msgs.Message) ast.NodeId {
-        _ = is_identifier
-        _ = diagnostic_message
-        _ = private_identifier_diagnostic_message
-        @panic("not ported: createIdentifierWithDiagnostic")
+        if (is_identifier) {
+            var pos: i64 = 0
+            if (p.scanner.has_preceding_jsdoc_leading_asterisks()) {
+                pos = p.scanner.token_start()
+            } else {
+                pos = p.node_pos()
+            }
+            const text = p.scanner.token_value()
+            _ = p.next_token_without_check()
+            const id = p.new_identifier(text)
+            return p.finish_node(id, pos)
+        }
+        if (p.token == k.KIND_PRIVATE_IDENTIFIER) {
+            if (private_identifier_diagnostic_message != 0) {
+                _ = p.parse_error_at_current_token(private_identifier_diagnostic_message, NO_ARGS[0..])
+            } else {
+                _ = p.parse_error_at_current_token(m.PRIVATE_IDENTIFIERS_ARE_NOT_ALLOWED_OUTSIDE_CLASS_BODIES, NO_ARGS[0..])
+            }
+            return p.create_identifier(true)
+        }
+        // Only for end of file because the error gets reported incorrectly on embedded script tags.
+        const report_at_current_position = p.token == k.KIND_END_OF_FILE
+        if (diagnostic_message != 0) {
+            if (report_at_current_position) {
+                const pos = p.scanner.token_full_start()
+                _ = p.parse_error_at(pos, pos, diagnostic_message, NO_ARGS[0..])
+            } else {
+                _ = p.parse_error_at_current_token(diagnostic_message, NO_ARGS[0..])
+            }
+        } else if (is_reserved_word(p.token)) {
+            const token_text = p.scanner.token_text()
+            if (report_at_current_position) {
+                const pos = p.scanner.token_full_start()
+                _ = p.parse_error_at(pos, pos, m.IDENTIFIER_EXPECTED_0_IS_A_RESERVED_WORD_THAT_CANNOT_BE_USED_HERE, [_]str{ token_text }[0..])
+            } else {
+                _ = p.parse_error_at_current_token(m.IDENTIFIER_EXPECTED_0_IS_A_RESERVED_WORD_THAT_CANNOT_BE_USED_HERE, [_]str{ token_text }[0..])
+            }
+        } else {
+            if (report_at_current_position) {
+                const pos = p.scanner.token_full_start()
+                _ = p.parse_error_at(pos, pos, m.IDENTIFIER_EXPECTED, NO_ARGS[0..])
+            } else {
+                _ = p.parse_error_at_current_token(m.IDENTIFIER_EXPECTED, NO_ARGS[0..])
+            }
+        }
+        return p.create_missing_identifier()
     }
 
     fn new_node_list(inout p: Parser, loc: core_text.TextRange, nodes: []ast.NodeId) ast.NodeListId {
-        _ = loc
-        _ = nodes
-        @panic("not ported: newNodeList")
+        const list = p.factory.new_node_list(p.a, nodes)
+        p.factory.set_node_list_loc(list, loc)
+        return list
     }
 
     fn new_modifier_list(inout p: Parser, loc: core_text.TextRange, nodes: []ast.NodeId) ast.NodeListId {
-        _ = loc
-        _ = nodes
-        @panic("not ported: newModifierList")
+        const list = hand.new_modifier_list(&p.factory, p.a, nodes)
+        p.factory.set_node_list_loc(list, loc)
+        return list
     }
 
     fn finish_node(inout p: Parser, node: ast.NodeId, pos: i64) ast.NodeId {
-        _ = node
-        _ = pos
-        @panic("not ported: finishNode")
+        return p.finish_node_with_end(node, pos, p.node_pos())
     }
 
     fn finish_node_with_end(inout p: Parser, node: ast.NodeId, pos: i64, end: i64) ast.NodeId {
-        _ = node
-        _ = pos
-        _ = end
-        @panic("not ported: finishNodeWithEnd")
+        p.factory.set_loc(node, pos, end)
+        p.factory.set_flags(node, p.factory.flags(node) | p.context_flags)
+        if (p.has_parse_error) {
+            p.factory.set_flags(node, p.factory.flags(node) | nf.NODE_FLAGS_THIS_NODE_HAS_ERROR)
+            p.has_parse_error = false
+        }
+        p.override_parent_in_immediate_children(node)
+        return node
     }
 
+    // Go's setParentFromContext closure is written out where it is used.
     fn override_parent_in_immediate_children(inout p: Parser, node: ast.NodeId) void {
-        _ = node
-        @panic("not ported: overrideParentInImmediateChildren")
+        p.current_parent = node
+        var children: Buf(ast.NodeId) = .empty
+        defer p.a.free(children)
+        _ = p.factory.for_each_child(node, fn(n: ast.NodeId) bool {
+            p.a.push(&children, n)
+            return false
+        })
+        for (children) |n| {
+            p.factory.set_parent(n, p.current_parent)
+        }
+        p.current_parent = ast.NODE_ID_NONE
     }
 
     fn next_token_is_slash(inout p: Parser) bool {

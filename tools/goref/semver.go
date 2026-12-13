@@ -21,6 +21,8 @@ func main() {
 		"1.2.3+build.123",
 		"1.2.3-beta.11+exp.sha.5114f85",
 		"1.2.3-x-y-z.--",
+		"1.2.3-\u212A",
+		"1.2.3+\u017F",
 		"",
 		"01.2.3",
 		"1.02.3",
@@ -37,9 +39,9 @@ func main() {
 	for _, s := range parseInputs {
 		v, err := semver.TryParseVersion(s)
 		if err != nil {
-			fmt.Printf("  %q -> err\n", s)
+			fmt.Printf("  \"%s\" -> err\n", s)
 		} else {
-			fmt.Printf("  %q -> %s\n", s, v.String())
+			fmt.Printf("  \"%s\" -> %s\n", s, v.String())
 		}
 	}
 
@@ -103,6 +105,10 @@ func main() {
 		"1.2.3 -",
 		"foo",
 		"1.2.3 - 2.3.4 - 3.4.5",
+		"\u00A01.2.3",
+		"1.2.3\v<2.0.0",
+		"1.2.3-\u212A",
+		"^4294967295.0.0",
 	}
 	testVers := []semver.Version{
 		semver.MustParse("0.0.3"),
@@ -116,7 +122,7 @@ func main() {
 	for _, s := range rangeInputs {
 		vr, ok := semver.TryParseVersionRange(s)
 		if !ok {
-			fmt.Printf("  %q -> invalid\n", s)
+			fmt.Printf("  \"%s\" -> invalid\n", s)
 			continue
 		}
 		mask := make([]byte, len(testVers))
@@ -127,6 +133,6 @@ func main() {
 				mask[i] = '0'
 			}
 		}
-		fmt.Printf("  %q -> %q mask=%s\n", s, vr.String(), string(mask))
+		fmt.Printf("  \"%s\" -> \"%s\" mask=%s\n", s, vr.String(), string(mask))
 	}
 }

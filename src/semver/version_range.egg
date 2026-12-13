@@ -2,6 +2,8 @@
 uses alloc
 
 const ver = @import("version.egg")
+const unicode = @import("../go/unicode.egg")
+const su = @import("../stringutil/util.egg")
 
 const ComparatorOperator = enum {
     less_than
@@ -120,7 +122,7 @@ const ParseVersionRangeResult = struct {
 
 fn try_parse_version_range(a: Allocator, text: str) ParseVersionRangeResult {
     var alternatives: Buf(Buf(VersionComparator)) = .empty
-    const trimmed = trim_ascii_space(text)
+    const trimmed = trim_unicode_space(text)
     const n = @len(trimmed)
 
     var start: i64 = 0
@@ -133,7 +135,7 @@ fn try_parse_version_range(a: Allocator, text: str) ParseVersionRangeResult {
         if (!hit_or) {
             end = n
         }
-        const r = trim_ascii_space(trimmed[start..end])
+        const r = trim_unicode_space(trimmed[start..end])
         if (@len(r) > 0) {
             var comparators: Buf(VersionComparator) = .empty
             const hm = match_hyphen(r)
@@ -148,10 +150,10 @@ fn try_parse_version_range(a: Allocator, text: str) ParseVersionRangeResult {
                 var pos: i64 = 0
                 while (pos < rn) {
                     var seg_end = pos
-                    while (seg_end < rn and !is_ascii_space(r[seg_end])) {
+                    while (seg_end < rn and !is_re2_space(r[seg_end])) {
                         seg_end = seg_end + 1
                     }
-                    const simple = r[pos..seg_end]
+                    const simple = trim_unicode_space(r[pos..seg_end])
                     const rm = match_range_simple(simple)
                     if (!rm.ok) {
                         a.free(comparators)
@@ -164,7 +166,7 @@ fn try_parse_version_range(a: Allocator, text: str) ParseVersionRangeResult {
                         return ParseVersionRangeResult{ .range = VersionRange{ .alternatives = .empty }, .ok = false }
                     }
                     pos = seg_end
-                    while (pos < rn and is_ascii_space(r[pos])) {
+                    while (pos < rn and is_re2_space(r[pos])) {
                         pos = pos + 1
                     }
                 }
@@ -179,24 +181,34 @@ fn try_parse_version_range(a: Allocator, text: str) ParseVersionRangeResult {
     return ParseVersionRangeResult{ .range = VersionRange{ .alternatives = alternatives }, .ok = true }
 }
 
-fn is_ascii_space(c: u8) bool {
-    return c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == 0x0c or c == 0x0b
+// Go RE2 \s character class: [\t\n\f\r ] (does NOT include vertical tab 0x0b).
+fn is_re2_space(c: u8) bool {
+    return c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == 0x0c
 }
 
-fn trim_ascii_space(s: str) str {
+// Go strings.TrimSpace: trims all leading/trailing Unicode whitespace (unicode.IsSpace).
+fn trim_unicode_space(s: str) str {
     var lo: i64 = 0
     var hi: i64 = @len(s)
-    while (lo < hi and is_ascii_space(s[lo])) {
-        lo = lo + 1
+    while (lo < hi) {
+        const d = su.decode_rune(s[lo..hi])
+        if (d.size == 0 or !unicode.is_space(d.r)) {
+            break
+        }
+        lo = lo + d.size
     }
-    while (hi > lo and is_ascii_space(s[hi - 1])) {
-        hi = hi - 1
+    while (hi > lo) {
+        const d = su.decode_last_rune(s[lo..hi])
+        if (d.size == 0 or !unicode.is_space(d.r)) {
+            break
+        }
+        hi = hi - d.size
     }
     return s[lo..hi]
 }
 
-fn is_range_version_char(c: u8) bool {
-    return ver.is_ident_or_dot_char(c) or c == '+' or c == '*'
+fn is_range_version_rune(r: i32) bool {
+    return ver.is_ident_or_dot_rune(r) or r == '+' or r == '*'
 }
 
 const HyphenMatch = struct {
@@ -210,19 +222,23 @@ fn match_hyphen(s: str) HyphenMatch {
     const empty = HyphenMatch{ .left = "", .right = "", .ok = false }
     const n = @len(s)
     var pos: i64 = 0
-    while (pos < n and is_ascii_space(s[pos])) {
+    while (pos < n and is_re2_space(s[pos])) {
         pos = pos + 1
     }
     const left_start = pos
-    while (pos < n and is_range_version_char(s[pos])) {
-        pos = pos + 1
+    while (pos < n) {
+        const d = su.decode_rune(s[pos..])
+        if (d.size == 0 or !is_range_version_rune(d.r)) {
+            break
+        }
+        pos = pos + d.size
     }
     if (pos == left_start) {
         return empty
     }
     const left = s[left_start..pos]
     const ws1_start = pos
-    while (pos < n and is_ascii_space(s[pos])) {
+    while (pos < n and is_re2_space(s[pos])) {
         pos = pos + 1
     }
     if (pos == ws1_start or pos >= n or s[pos] != '-') {
@@ -230,21 +246,25 @@ fn match_hyphen(s: str) HyphenMatch {
     }
     pos = pos + 1
     const ws2_start = pos
-    while (pos < n and is_ascii_space(s[pos])) {
+    while (pos < n and is_re2_space(s[pos])) {
         pos = pos + 1
     }
     if (pos == ws2_start) {
         return empty
     }
     const right_start = pos
-    while (pos < n and is_range_version_char(s[pos])) {
-        pos = pos + 1
+    while (pos < n) {
+        const d = su.decode_rune(s[pos..])
+        if (d.size == 0 or !is_range_version_rune(d.r)) {
+            break
+        }
+        pos = pos + d.size
     }
     if (pos == right_start) {
         return empty
     }
     const right = s[right_start..pos]
-    while (pos < n and is_ascii_space(s[pos])) {
+    while (pos < n and is_re2_space(s[pos])) {
         pos = pos + 1
     }
     if (pos != n) {
@@ -272,12 +292,16 @@ fn match_range_simple(s: str) SimpleRangeMatch {
         op = s[0..1]
         pos = 1
     }
-    while (pos < n and is_ascii_space(s[pos])) {
+    while (pos < n and is_re2_space(s[pos])) {
         pos = pos + 1
     }
     const text_start = pos
-    while (pos < n and is_range_version_char(s[pos])) {
-        pos = pos + 1
+    while (pos < n) {
+        const d = su.decode_rune(s[pos..])
+        if (d.size == 0 or !is_range_version_rune(d.r)) {
+            break
+        }
+        pos = pos + d.size
     }
     if (pos == text_start or pos != n) {
         return empty
@@ -391,8 +415,12 @@ fn parse_partial(text: str) PartialVersion {
             if (pos < n and text[pos] == '-') {
                 pos = pos + 1
                 const pre_start = pos
-                while (pos < n and ver.is_ident_or_dot_char(text[pos])) {
-                    pos = pos + 1
+                while (pos < n) {
+                    const d = su.decode_rune(text[pos..])
+                    if (d.size == 0 or !ver.is_ident_or_dot_rune(d.r)) {
+                        break
+                    }
+                    pos = pos + d.size
                 }
                 if (pos == pre_start) {
                     return empty
@@ -402,8 +430,12 @@ fn parse_partial(text: str) PartialVersion {
             if (pos < n and text[pos] == '+') {
                 pos = pos + 1
                 const bld_start = pos
-                while (pos < n and ver.is_ident_or_dot_char(text[pos])) {
-                    pos = pos + 1
+                while (pos < n) {
+                    const d = su.decode_rune(text[pos..])
+                    if (d.size == 0 or !ver.is_ident_or_dot_rune(d.r)) {
+                        break
+                    }
+                    pos = pos + d.size
                 }
                 if (pos == bld_start) {
                     return empty

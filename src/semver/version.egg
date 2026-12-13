@@ -2,6 +2,7 @@
 uses alloc
 
 const strings = @import("../go/strings.egg")
+const su = @import("../stringutil/util.egg")
 
 const COMPARISON_LESS_THAN: i64 = -1
 const COMPARISON_EQUAL_TO: i64 = 0
@@ -17,7 +18,7 @@ const Version = struct {
 
     fn increment_major(self: Version) Version {
         return Version{
-            .major = self.major + 1,
+            .major = self.major +% 1,
             .minor = 0,
             .patch = 0,
             .prerelease = "",
@@ -28,7 +29,7 @@ const Version = struct {
     fn increment_minor(self: Version) Version {
         return Version{
             .major = self.major,
-            .minor = self.minor + 1,
+            .minor = self.minor +% 1,
             .patch = 0,
             .prerelease = "",
             .build = "",
@@ -39,7 +40,7 @@ const Version = struct {
         return Version{
             .major = self.major,
             .minor = self.minor,
-            .patch = self.patch + 1,
+            .patch = self.patch +% 1,
             .prerelease = "",
             .build = "",
         }
@@ -223,20 +224,21 @@ fn is_numeric_identifier(s: str) bool {
     return true
 }
 
-fn is_ascii_alpha(c: u8) bool {
-    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z')
+// Go RE2 (?i)[a-z] matches ASCII letters plus Unicode simple case-foldings U+017F (ſ) and U+212A (K).
+fn is_case_folded_ascii_alpha(r: i32) bool {
+    return (r >= 'a' and r <= 'z') or (r >= 'A' and r <= 'Z') or r == 0x017F or r == 0x212A
 }
 
 fn is_ascii_digit(c: u8) bool {
     return c >= '0' and c <= '9'
 }
 
-fn is_ident_char(c: u8) bool {
-    return is_ascii_alpha(c) or is_ascii_digit(c) or c == '-'
+fn is_ident_rune(r: i32) bool {
+    return is_case_folded_ascii_alpha(r) or (r >= '0' and r <= '9') or r == '-'
 }
 
-fn is_ident_or_dot_char(c: u8) bool {
-    return is_ident_char(c) or c == '.'
+fn is_ident_or_dot_rune(r: i32) bool {
+    return is_ident_rune(r) or r == '.'
 }
 
 // (?i)^(?:0|[1-9]\d*|[a-z-][a-z0-9-]*)$
@@ -248,15 +250,17 @@ fn is_valid_prerelease_part(s: str) bool {
     if (is_numeric_identifier(s)) {
         return true
     }
-    if (!is_ascii_alpha(s[0]) and s[0] != '-') {
+    const first = su.decode_rune(s)
+    if (first.size == 0 or (!is_case_folded_ascii_alpha(first.r) and first.r != '-')) {
         return false
     }
-    var i: i64 = 1
+    var i = first.size
     while (i < n) {
-        if (!is_ident_char(s[i])) {
+        const d = su.decode_rune(s[i..])
+        if (d.size == 0 or !is_ident_rune(d.r)) {
             return false
         }
-        i = i + 1
+        i = i + d.size
     }
     return true
 }
@@ -294,10 +298,11 @@ fn is_valid_build(s: str) bool {
     while (true) {
         var e = i
         while (e < n and s[e] != '.') {
-            if (!is_ident_char(s[e])) {
+            const d = su.decode_rune(s[e..])
+            if (d.size == 0 or !is_ident_rune(d.r)) {
                 return false
             }
-            e = e + 1
+            e = e + d.size
         }
         if (e == i) {
             return false
@@ -375,8 +380,12 @@ fn try_parse_version(text: str) ParseVersionResult {
             if (pos < n and text[pos] == '-') {
                 pos = pos + 1
                 const pre_start = pos
-                while (pos < n and is_ident_or_dot_char(text[pos])) {
-                    pos = pos + 1
+                while (pos < n) {
+                    const d = su.decode_rune(text[pos..])
+                    if (d.size == 0 or !is_ident_or_dot_rune(d.r)) {
+                        break
+                    }
+                    pos = pos + d.size
                 }
                 if (pos == pre_start) {
                     return empty
@@ -386,8 +395,12 @@ fn try_parse_version(text: str) ParseVersionResult {
             if (pos < n and text[pos] == '+') {
                 pos = pos + 1
                 const bld_start = pos
-                while (pos < n and is_ident_or_dot_char(text[pos])) {
-                    pos = pos + 1
+                while (pos < n) {
+                    const d = su.decode_rune(text[pos..])
+                    if (d.size == 0 or !is_ident_or_dot_rune(d.r)) {
+                        break
+                    }
+                    pos = pos + d.size
                 }
                 if (pos == bld_start) {
                     return empty

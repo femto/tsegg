@@ -139,6 +139,18 @@ fn compute_line_of_position(line_starts: []i64, pos: i64) i64 {
     return low - 1
 }
 
+fn get_ecma_end_line_position(text: str, line_starts: []i64, line: i64) i64 {
+    var pos = line_starts[line]
+    while (pos < @len(text)) {
+        const d = su.decode_rune(text[pos..])
+        if (d.size == 0 or su.is_line_break(d.r)) {
+            return pos - 1
+        }
+        pos = pos + d.size
+    }
+    return pos - 1
+}
+
 fn get_error_range_for_arrow_function(f: g.AstStore, a: Allocator, source_file: g.NodeId, node: g.NodeId) core_text.TextRange {
     const text = f.source_file(source_file).text
     const pos = tokens.skip_trivia(text, f.pos(node))
@@ -149,11 +161,55 @@ fn get_error_range_for_arrow_function(f: g.AstStore, a: Allocator, source_file: 
         const start_line = compute_line_of_position(line_starts[0..], f.pos(body))
         const end_line = compute_line_of_position(line_starts[0..], f.end(body))
         if (start_line < end_line) {
-            const line_end = if (start_line + 1 < @len(line_starts)) line_starts[start_line + 1] - 1 else @len(text)
-            return core_text.new_text_range(pos, line_end + 1)
+            return core_text.new_text_range(pos, get_ecma_end_line_position(text, line_starts[0..], start_line) + 1)
         }
     }
     return core_text.new_text_range(pos, f.end(node))
+}
+
+fn find_originating_jsdoc_satisfies_tag(f: g.AstStore, node: g.NodeId) g.NodeId {
+    const target_type = f.satisfies_expression(node).type_
+    if (target_type == g.NODE_ID_NONE or f.flags(target_type) & nf.NODE_FLAGS_REPARSED == 0) {
+        return g.NODE_ID_NONE
+    }
+    const target_pos = f.pos(target_type)
+    const target_end = f.end(target_type)
+    var current = f.parent(node)
+    while (current != g.NODE_ID_NONE) {
+        if (f.flags(current) & nf.NODE_FLAGS_HAS_JSDOC == 0) {
+            current = f.parent(current)
+            continue
+        }
+        var first_satisfies_tag: g.NodeId = g.NODE_ID_NONE
+        const jsdocs = hand.eager_jsdoc(f, current)
+        var ji: i64 = 0
+        while (ji < @len(jsdocs)) {
+            const tags = f.jsdoc(jsdocs[ji]).tags
+            if (tags != g.NODE_LIST_ID_NONE) {
+                const tn = f.node_list_len(tags)
+                var ti: i64 = 0
+                while (ti < tn) {
+                    const tag = f.node_list_nodes(tags)[ti]
+                    if (f.is_jsdoc_satisfies_tag(tag)) {
+                        if (first_satisfies_tag == g.NODE_ID_NONE) {
+                            first_satisfies_tag = tag
+                        }
+                        const type_expr = f.jsdoc_satisfies_tag(tag).type_expression
+                        if (type_expr != g.NODE_ID_NONE) {
+                            const t = f.jsdoc_type_expression(type_expr).type_
+                            if (t != g.NODE_ID_NONE and f.pos(t) == target_pos and f.end(t) == target_end) {
+                                return tag
+                            }
+                        }
+                    }
+                    ti = ti + 1
+                }
+            }
+            ji = ji + 1
+        }
+        return first_satisfies_tag
+    }
+    return g.NODE_ID_NONE
 }
 
 fn get_error_range_for_node(f: g.AstStore, a: Allocator, source_file: g.NodeId, node: g.NodeId) core_text.TextRange {
@@ -197,6 +253,11 @@ fn get_error_range_for_node(f: g.AstStore, a: Allocator, source_file: g.NodeId, 
             return get_range_of_token_at_position(f, a, source_file, pos)
         }
         k.KIND_SATISFIES_EXPRESSION => {
+            const jsdoc_satisfies_tag = find_originating_jsdoc_satisfies_tag(f, node)
+            if (jsdoc_satisfies_tag != g.NODE_ID_NONE) {
+                const pos = tokens.skip_trivia(text, f.pos(f.jsdoc_satisfies_tag(jsdoc_satisfies_tag).tag_name))
+                return get_range_of_token_at_position(f, a, source_file, pos)
+            }
             const pos = tokens.skip_trivia(text, f.end(f.satisfies_expression(node).expression))
             return get_range_of_token_at_position(f, a, source_file, pos)
         }

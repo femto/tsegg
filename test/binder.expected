@@ -119,3 +119,21 @@ container KindSourceFile [0,98]
   file_exports:
     |foo| flags=2097152 decls=KindBinaryExpression[30,47]
 symbolCount=12
+=== namespace re-export ancestor chain
+container KindSourceFile [0,144]
+  locals:
+    |Outer| flags=512 decls=KindModuleDeclaration[16,143]
+    |T| flags=524288 decls=KindTypeAliasDeclaration[0,16]
+  container KindModuleDeclaration [16,143]
+    locals:
+      |A| flags=1024 decls=KindModuleDeclaration[34,66]
+        exports:
+          |T| flags=2097152 decls=KindExportSpecifier[59,61]
+      |Scope| flags=512 decls=KindModuleDeclaration[66,141]
+      container KindModuleDeclaration [66,141]
+        locals:
+          |N| flags=1024 decls=KindModuleDeclaration[103,137]
+            exports:
+              |A| flags=2097152 decls=KindExportSpecifier[130,132]
+          |T| flags=2 decls=KindVariableDeclaration[96,102]
+symbolCount=8

@@ -96,6 +96,12 @@ func main() {
 			scriptKind: core.ScriptKindJS,
 			text:       "function fn() {}\nfn.extra = 1;\nexports.foo = fn;\nclass J { constructor() { this.a = 1; } m() {} }\n",
 		},
+		{
+			name:       "namespace re-export ancestor chain",
+			fileName:   "/ns_reexport.ts",
+			scriptKind: core.ScriptKindTS,
+			text:       "type T = number;\nnamespace Outer {\n  namespace A { export { T }; }\n  namespace Scope {\n    const T = 1;\n    namespace N { export { A }; }\n  }\n}\n",
+		},
 	}
 
 	for _, tc := range cases {

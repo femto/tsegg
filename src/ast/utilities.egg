@@ -1318,16 +1318,21 @@ fn get_module_instance_state_for_alias_target(f: g.AstStore, a: Allocator, node:
         cur = p
         if (f.is_block(p) or f.is_module_block(p) or f.is_source_file(p)) {
             var found = MODULE_INSTANCE_STATE_UNKNOWN
+            var stmt_ancestors: Buf(g.NodeId) = .empty
+            defer a.free(stmt_ancestors)
+            var copy_i: i64 = 0
+            while (copy_i <= ai) {
+                a.push(&stmt_ancestors, ancestors[copy_i])
+                copy_i = copy_i + 1
+            }
+            a.push(&stmt_ancestors, p)
             const stmts = hand.statement_list(f, a, p)
             const sn = f.node_list_len(stmts)
             var si: i64 = 0
             while (si < sn) {
                 const stmt = f.node_list_nodes(stmts)[si]
                 if (node_has_name(f, stmt, name)) {
-                    const saved_len = @len(ancestors)
-                    a.push(&ancestors, p)
-                    const state = get_module_instance_state_cached(f, a, stmt, &ancestors, &visited)
-                    a.resize(&ancestors, saved_len, g.NODE_ID_NONE)
+                    const state = get_module_instance_state_cached(f, a, stmt, &stmt_ancestors, &visited)
                     if (found == MODULE_INSTANCE_STATE_UNKNOWN or @as(i32, state) > @as(i32, found)) {
                         found = state
                     }

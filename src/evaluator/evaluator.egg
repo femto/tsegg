@@ -12,9 +12,14 @@ const pbi = @import("../jsnum/pseudobigint.egg")
 const Value = union(enum) {
     none
     string: str
+    owned_string: Buf(u8)
     number: jsnum.Number
     boolean: bool
     big_int: pbi.PseudoBigInt
+
+    fn free(sink self: Value, a: Allocator) void {
+        a.free(self)
+    }
 }
 
 const Result = struct {
@@ -22,9 +27,13 @@ const Result = struct {
     is_syntactically_string: bool
     resolved_other_files: bool
     has_external_references: bool
+
+    fn free(sink self: Result, a: Allocator) void {
+        self.value.free(a)
+    }
 }
 
-fn new_result(value: Value, is_syntactically_string: bool, resolved_other_files: bool, has_external_references: bool) Result {
+fn new_result(sink value: Value, is_syntactically_string: bool, resolved_other_files: bool, has_external_references: bool) Result {
     return Result{
         .value = value,
         .is_syntactically_string = is_syntactically_string,
@@ -54,6 +63,7 @@ fn evaluate(
         k.KIND_PREFIX_UNARY_EXPRESSION => {
             const p = f.prefix_unary_expression(expr)
             const result = evaluate(a, f, p.operand, location, outer_expressions_to_skip, evaluate_entity)
+            defer result.free(a)
             resolved_other_files = result.resolved_other_files
             has_external_references = result.has_external_references
             switch (result.value) {
@@ -77,7 +87,9 @@ fn evaluate(
         k.KIND_BINARY_EXPRESSION => {
             const bin = f.binary_expression(expr)
             const left = evaluate(a, f, bin.left, location, outer_expressions_to_skip, evaluate_entity)
+            defer left.free(a)
             const right = evaluate(a, f, bin.right, location, outer_expressions_to_skip, evaluate_entity)
+            defer right.free(a)
             const operator = f.kind(bin.operator_token)
             is_syntactically_string = (left.is_syntactically_string or right.is_syntactically_string) and operator == k.KIND_PLUS_TOKEN
             resolved_other_files = left.resolved_other_files or right.resolved_other_files
@@ -86,15 +98,13 @@ fn evaluate(
             var left_is_num = false
             var left_num: jsnum.Number = @as(jsnum.Number, 0.0)
             var left_is_str = false
-            var left_str: str = ""
             switch (left.value) {
                 .number => |n| {
                     left_is_num = true
                     left_num = n
                 }
-                .string => |s| {
+                .string, .owned_string => {
                     left_is_str = true
-                    left_str = s
                 }
                 else => {}
             }
@@ -102,15 +112,13 @@ fn evaluate(
             var right_is_num = false
             var right_num: jsnum.Number = @as(jsnum.Number, 0.0)
             var right_is_str = false
-            var right_str: str = ""
             switch (right.value) {
                 .number => |n| {
                     right_is_num = true
                     right_num = n
                 }
-                .string => |s| {
+                .string, .owned_string => {
                     right_is_str = true
-                    right_str = s
                 }
                 else => {}
             }
@@ -158,23 +166,9 @@ fn evaluate(
             }
             if ((left_is_str or left_is_num) and (right_is_str or right_is_num) and operator == k.KIND_PLUS_TOKEN) {
                 var sb: Buf(u8) = .empty
-                defer a.free(sb)
-                if (left_is_num) {
-                    const ls = jsnum_str.to_string(a, left_num)
-                    defer a.free(ls)
-                    a.append_str(&sb, ls)
-                } else {
-                    a.append_str(&sb, left_str)
-                }
-                if (right_is_num) {
-                    const rs = jsnum_str.to_string(a, right_num)
-                    defer a.free(rs)
-                    a.append_str(&sb, rs)
-                } else {
-                    a.append_str(&sb, right_str)
-                }
-                const out = a.leak(sb)
-                return new_result(Value{ .string = out }, is_syntactically_string, resolved_other_files, has_external_references)
+                append_string_or_number(a, &sb, left.value)
+                append_string_or_number(a, &sb, right.value)
+                return new_result(Value{ .owned_string = sb }, is_syntactically_string, resolved_other_files, has_external_references)
             }
         }
         k.KIND_STRING_LITERAL, k.KIND_NO_SUBSTITUTION_TEMPLATE_LITERAL => {
@@ -199,6 +193,23 @@ fn evaluate(
     return new_result(.none, is_syntactically_string, resolved_other_files, has_external_references)
 }
 
+fn append_string_or_number(a: Allocator, inout sb: Buf(u8), v: Value) void {
+    switch (v) {
+        .string => |s| {
+            a.append_str(&sb, s)
+        }
+        .owned_string => |s| {
+            a.append_str(&sb, s)
+        }
+        .number => |n| {
+            const ns = jsnum_str.to_string(a, n)
+            defer a.free(ns)
+            a.append_str(&sb, ns)
+        }
+        else => {}
+    }
+}
+
 fn evaluate_template_expression(
     a: Allocator,
     f: ast.AstStore,
@@ -209,7 +220,6 @@ fn evaluate_template_expression(
 ) Result {
     const te = f.template_expression(expr)
     var sb: Buf(u8) = .empty
-    defer a.free(sb)
     a.append_str(&sb, hand.text(f, a, te.head))
     var resolved_other_files = false
     var has_external_references = false
@@ -217,8 +227,10 @@ fn evaluate_template_expression(
     for (spans) |span| {
         const ts = f.template_span(span)
         const span_result = evaluate(a, f, ts.expression, location, outer_expressions_to_skip, evaluate_entity)
+        defer span_result.free(a)
         switch (span_result.value) {
             .none => {
+                a.free(sb)
                 return new_result(.none, true, false, false)
             }
             else => {}
@@ -230,13 +242,15 @@ fn evaluate_template_expression(
         resolved_other_files = resolved_other_files or span_result.resolved_other_files
         has_external_references = has_external_references or span_result.has_external_references
     }
-    const out = a.leak(sb)
-    return new_result(Value{ .string = out }, true, resolved_other_files, has_external_references)
+    return new_result(Value{ .owned_string = sb }, true, resolved_other_files, has_external_references)
 }
 
 fn any_to_string(a: Allocator, v: Value) Buf(u8) {
     switch (v) {
         .string => |s| {
+            return a.concat(s, "")
+        }
+        .owned_string => |s| {
             return a.concat(s, "")
         }
         .number => |n| {
@@ -257,6 +271,9 @@ fn any_to_string(a: Allocator, v: Value) Buf(u8) {
 fn is_truthy(v: Value) bool {
     switch (v) {
         .string => |s| {
+            return @len(s) != 0
+        }
+        .owned_string => |s| {
             return @len(s) != 0
         }
         .number => |n| {

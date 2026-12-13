@@ -7,22 +7,27 @@
   [5] 2 ** 10 => val=num(1024) str=false other=false ext=false
   [6] (-2) ** 3 => val=num(-8) str=false other=false ext=false
   [7] 9 ** 0.5 => val=num(3) str=false other=false ext=false
-  [8] (1 | 2) & 3 ^ 5 => val=num(6) str=false other=false ext=false
-  [9] 1 << 4 => val=num(16) str=false other=false ext=false
-  [10] -16 >> 2 => val=num(-4) str=false other=false ext=false
-  [11] -1 >>> 0 => val=num(4294967295) str=false other=false ext=false
-  [12] "a" + "b" => val=str("ab") str=true other=false ext=false
-  [13] "n=" + 42 => val=str("n=42") str=true other=false ext=false
-  [14] 1 + 2 + "x" => val=str("3x") str=true other=false ext=false
-  [15] `hello ${A} and ${B} and ${flag} and ${big}` => val=str("hello 10 and world and true and 12345678901234567890") str=true other=true ext=true
-  [16] `bad ${unknown}` => val=nil str=true other=false ext=false
-  [17] (1 + 2) => val=num(3) str=false other=false ext=false
-  [18] "one" as any => val=nil str=false other=false ext=false
-  [19] A + E.X => val=num(15) str=false other=true ext=true
-  [20] E["Y"] + "!" => val=str("elem!") str=true other=false ext=true
-  [21] 1 / 0 => val=num(Infinity) str=false other=false ext=false
-  [22] (-1) ** (1 / 0) => val=num(NaN) str=false other=false ext=false
-  [23] 0 ** 0 => val=num(1) str=false other=false ext=false
+  [8] 2 ** 0.5 => val=num(1.4142135623730951) str=false other=false ext=false
+  [9] 5 ** 33 => val=num(1.164153218269348e+23) str=false other=false ext=false
+  [10] 2 ** -1023 => val=num(1.1125369292536007e-308) str=false other=false ext=false
+  [11] 2 ** -1024 => val=num(5.562684646268003e-309) str=false other=false ext=false
+  [12] 2 ** -1074.75 => val=num(5e-324) str=false other=false ext=false
+  [13] (1 | 2) & 3 ^ 5 => val=num(6) str=false other=false ext=false
+  [14] 1 << 4 => val=num(16) str=false other=false ext=false
+  [15] -16 >> 2 => val=num(-4) str=false other=false ext=false
+  [16] -1 >>> 0 => val=num(4294967295) str=false other=false ext=false
+  [17] ("a" + "b") + "c" => val=str("abc") str=true other=false ext=false
+  [18] "n=" + 42 => val=str("n=42") str=true other=false ext=false
+  [19] 1 + 2 + "x" => val=str("3x") str=true other=false ext=false
+  [20] `hello ${A} and ${B} and ${flag} and ${big}` => val=str("hello 10 and world and true and 12345678901234567890") str=true other=true ext=true
+  [21] `bad ${unknown}` => val=nil str=true other=false ext=false
+  [22] (1 + 2) => val=num(3) str=false other=false ext=false
+  [23] "one" as any => val=nil str=false other=false ext=false
+  [24] A + E.X => val=num(15) str=false other=true ext=true
+  [25] E["Y"] + "!" => val=str("elem!") str=true other=false ext=true
+  [26] 1 / 0 => val=num(Infinity) str=false other=false ext=false
+  [27] (-1) ** (1 / 0) => val=num(NaN) str=false other=false ext=false
+  [28] 0 ** 0 => val=num(1) str=false other=false ext=false
 === evaluate (skip=OEKTypeAssertions)
   "one" as any => val=str("one") str=true
 === AnyToString & IsTruthy

@@ -42,11 +42,16 @@ func main() {
 		`2 ** 10`,
 		`(-2) ** 3`,
 		`9 ** 0.5`,
+		`2 ** 0.5`,
+		`5 ** 33`,
+		`2 ** -1023`,
+		`2 ** -1024`,
+		`2 ** -1074.75`,
 		`(1 | 2) & 3 ^ 5`,
 		`1 << 4`,
 		`-16 >> 2`,
 		`-1 >>> 0`,
-		`"a" + "b"`,
+		`("a" + "b") + "c"`,
 		`"n=" + 42`,
 		`1 + 2 + "x"`,
 		"`hello ${A} and ${B} and ${flag} and ${big}`",
@@ -101,9 +106,14 @@ func main() {
 	}
 
 	fmt.Println("=== evaluate (skip=OEKTypeAssertions)")
-	eAssert := file.Statements.Nodes[18].AsExpressionStatement().Expression
-	rAssert := evalSkipAssert(eAssert, eAssert)
-	fmt.Printf("  %s => val=%s str=%v\n", exprs[18], fmtVal(rAssert.Value), rAssert.IsSyntacticallyString)
+	for i, text := range exprs {
+		if text == `"one" as any` {
+			eAssert := file.Statements.Nodes[i].AsExpressionStatement().Expression
+			rAssert := evalSkipAssert(eAssert, eAssert)
+			fmt.Printf("  %s => val=%s str=%v\n", text, fmtVal(rAssert.Value), rAssert.IsSyntacticallyString)
+			break
+		}
+	}
 
 	fmt.Println("=== AnyToString & IsTruthy")
 	vals := []any{

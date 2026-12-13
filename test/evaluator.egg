@@ -26,6 +26,11 @@ fn append_val(a: Allocator, inout buf: Buf(u8), v: ev.Value) void {
             a.append_str(&buf, s)
             a.append_str(&buf, "\")")
         }
+        .owned_string => |s| {
+            a.append_str(&buf, "str(\"")
+            a.append_str(&buf, s)
+            a.append_str(&buf, "\")")
+        }
         .number => |n| {
             const ns = jsnum_str.to_string(a, n)
             defer a.free(ns)
@@ -63,11 +68,16 @@ fn main(io: Io, a: Allocator) void {
         "2 ** 10",
         "(-2) ** 3",
         "9 ** 0.5",
+        "2 ** 0.5",
+        "5 ** 33",
+        "2 ** -1023",
+        "2 ** -1024",
+        "2 ** -1074.75",
         "(1 | 2) & 3 ^ 5",
         "1 << 4",
         "-16 >> 2",
         "-1 >>> 0",
-        "\"a\" + \"b\"",
+        "(\"a\" + \"b\") + \"c\"",
         "\"n=\" + 42",
         "1 + 2 + \"x\"",
         "`hello ${A} and ${B} and ${flag} and ${big}`",
@@ -142,6 +152,7 @@ fn main(io: Io, a: Allocator) void {
     while (i < @len(stmts)) {
         const e = factory.expression_statement(stmts[i]).expression
         const r = ev.evaluate(a, factory, e, e, 0, entity_eval)
+        defer r.free(a)
         var line: Buf(u8) = .empty
         defer a.free(line)
         a.append_str(&line, "  [")
@@ -161,17 +172,25 @@ fn main(io: Io, a: Allocator) void {
     }
 
     io.print("=== evaluate (skip=OEKTypeAssertions)")
-    const e_assert = factory.expression_statement(stmts[18]).expression
-    const r_assert = ev.evaluate(a, factory, e_assert, e_assert, ast_util.OEK_TYPE_ASSERTIONS, entity_eval)
-    var aline: Buf(u8) = .empty
-    defer a.free(aline)
-    a.append_str(&aline, "  ")
-    a.append_str(&aline, exprs[18])
-    a.append_str(&aline, " => val=")
-    append_val(a, &aline, r_assert.value)
-    a.append_str(&aline, " str=")
-    append_bool(a, &aline, r_assert.is_syntactically_string)
-    io.print(aline)
+    i = 0
+    while (i < @len(exprs)) {
+        if (exprs[i] == "\"one\" as any") {
+            const e_assert = factory.expression_statement(stmts[i]).expression
+            const r_assert = ev.evaluate(a, factory, e_assert, e_assert, ast_util.OEK_TYPE_ASSERTIONS, entity_eval)
+            defer r_assert.free(a)
+            var aline: Buf(u8) = .empty
+            defer a.free(aline)
+            a.append_str(&aline, "  ")
+            a.append_str(&aline, exprs[i])
+            a.append_str(&aline, " => val=")
+            append_val(a, &aline, r_assert.value)
+            a.append_str(&aline, " str=")
+            append_bool(a, &aline, r_assert.is_syntactically_string)
+            io.print(aline)
+            break
+        }
+        i = i + 1
+    }
 
     io.print("=== AnyToString & IsTruthy")
     const vals = [_]ev.Value{
@@ -185,6 +204,7 @@ fn main(io: Io, a: Allocator) void {
         ev.Value{ .big_int = pbi.PseudoBigInt{ .negative = false, .base10_value = "" } },
         ev.Value{ .big_int = pbi.new_pseudo_big_int("42", true) },
     }
+    defer a.free(vals)
     for (vals) |v| {
         const s = ev.any_to_string(a, v)
         defer a.free(s)

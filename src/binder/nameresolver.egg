@@ -472,11 +472,11 @@ const NameResolver = struct {
         return sym.SYMBOL_ID_NONE
     }
 
-    fn get_arguments_symbol(inout r: NameResolver, a: Allocator, inout symbols: sym.SymbolStore) ast.SymbolId {
-        if (r.arguments_symbol == sym.SYMBOL_ID_NONE) {
-            r.arguments_symbol = symbols.new_symbol(a, sf.SYMBOL_FLAGS_PROPERTY | sf.SYMBOL_FLAGS_TRANSIENT, "arguments")
+    fn get_arguments_symbol(r: NameResolver, a: Allocator, inout symbols: sym.SymbolStore) ast.SymbolId {
+        if (r.arguments_symbol != sym.SYMBOL_ID_NONE) {
+            return r.arguments_symbol
         }
-        return r.arguments_symbol
+        return symbols.get_or_create_arguments_symbol(a)
     }
 }
 

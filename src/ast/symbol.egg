@@ -44,6 +44,7 @@ const SymbolStore = struct {
     data: Buf(SymbolData)
     tables: Buf(map.HashMap(Buf(u8), g.SymbolId))
     next_symbol_id: u64
+    arguments_symbol: g.SymbolId
 
     fn free(sink self: SymbolStore, a: Allocator) void {
         a.free(self.symbols)
@@ -254,6 +255,12 @@ const SymbolStore = struct {
         return (f & (sf.SYMBOL_FLAGS_ALIAS | excludes) == sf.SYMBOL_FLAGS_ALIAS) or
             (f & sf.SYMBOL_FLAGS_ALIAS != 0 and f & sf.SYMBOL_FLAGS_ASSIGNMENT != 0)
     }
+    fn get_or_create_arguments_symbol(inout self: SymbolStore, a: Allocator) g.SymbolId {
+        if (self.arguments_symbol == SYMBOL_ID_NONE) {
+            self.arguments_symbol = self.new_symbol(a, sf.SYMBOL_FLAGS_PROPERTY | sf.SYMBOL_FLAGS_TRANSIENT, "arguments")
+        }
+        return self.arguments_symbol
+    }
 }
 
 fn new_symbol_store(a: Allocator) SymbolStore {
@@ -262,6 +269,7 @@ fn new_symbol_store(a: Allocator) SymbolStore {
         .data = .empty,
         .tables = .empty,
         .next_symbol_id = 0,
+        .arguments_symbol = SYMBOL_ID_NONE,
     }
     // Index 0 of symbols, data, and tables is nil.
     a.push(&ss.symbols, Symbol{

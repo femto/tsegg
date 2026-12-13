@@ -1378,6 +1378,12 @@ fn initializer(f: g.AstStore, n: g.NodeId) g.NodeId {
         k.KIND_ENUM_MEMBER => {
             return f.enum_member(n).initializer
         }
+        k.KIND_FOR_STATEMENT => {
+            return f.for_statement(n).initializer
+        }
+        k.KIND_FOR_IN_STATEMENT, k.KIND_FOR_OF_STATEMENT => {
+            return f.for_in_or_of_statement(n).initializer
+        }
         else => {}
     }
     return g.NODE_ID_NONE

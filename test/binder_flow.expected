@@ -31,72 +31,79 @@
   F12: flags=6208 node=KindIdentifier[90,92] ant=F8
   F13: flags=16 node=KindVariableDeclaration[81,107] ant=F7
 === loops labels break continue unreachable
-  KindFunctionDeclaration[0,277] endFlow=F1 IMPLICIT_RETURN
-  KindIdentifier[8,14] flow=F13
-  KindIdentifier[15,16] flow=F13
-  KindIdentifier[22,24] flow=F13
-  KindLabeledStatement[32,121] flow=F13
-  KindIdentifier[32,40] flow=F13
-  KindWhileStatement[41,121] flow=F13
-  KindIdentifier[49,50] flow=F12
-  KindIfStatement[53,77] flow=F11
-  KindIdentifier[62,63] flow=F11
-  KindBreakStatement[64,77] flow=F10
-  KindIdentifier[70,76] flow=F10
-  KindContinueStatement[77,97] flow=F14
-  KindIdentifier[90,96] flow=F14
+  KindFunctionDeclaration[0,305] endFlow=F1 IMPLICIT_RETURN
+  KindIdentifier[8,14] flow=F14
+  KindIdentifier[15,16] flow=F14
+  KindIdentifier[22,24] flow=F14
+  KindLabeledStatement[32,121] flow=F14
+  KindIdentifier[32,40] flow=F14
+  KindWhileStatement[41,121] flow=F14
+  KindIdentifier[49,50] flow=F13
+  KindIfStatement[53,77] flow=F12
+  KindIdentifier[62,63] flow=F12
+  KindBreakStatement[64,77] flow=F11
+  KindIdentifier[70,76] flow=F11
+  KindContinueStatement[77,97] flow=F15
+  KindIdentifier[90,96] flow=F15
   KindVariableStatement[97,117] UNREACHABLE
-  KindIdentifier[107,112] flow=F23
-  KindDoStatement[121,148] flow=F9
-  KindExpressionStatement[128,135] flow=F8
-  KindIdentifier[128,130] flow=F8
-  KindIdentifier[145,146] flow=F7
-  KindForStatement[148,190] flow=F6
-  KindIdentifier[159,161] flow=F6
-  KindIdentifier[166,168] flow=F4
-  KindIdentifier[174,176] flow=F18
-  KindExpressionStatement[181,188] flow=F4
-  KindIdentifier[181,183] flow=F4
-  KindIdentifier[185,187] flow=F4
-  KindForInStatement[190,222] flow=F4
-  KindIdentifier[203,205] flow=F3
-  KindIdentifier[208,210] flow=F4
-  KindExpressionStatement[213,220] flow=F20
-  KindIdentifier[213,215] flow=F20
-  KindIdentifier[217,219] flow=F20
-  KindForOfStatement[222,254] flow=F3
-  KindIdentifier[235,237] flow=F2
-  KindIdentifier[240,242] flow=F3
-  KindExpressionStatement[245,252] flow=F22
-  KindIdentifier[245,247] flow=F22
-  KindIdentifier[249,251] flow=F22
-  KindLabeledStatement[254,275] flow=F2
-  KindIdentifier[254,263] flow=F2 UNREACHABLE
-  KindExpressionStatement[266,273] flow=F2
-  KindIdentifier[266,268] flow=F2
-  F1: flags=2064 node=KindIdentifier[266,268] ant=F2
-  F2: flags=6152 ants=[F3,F21]
-  F3: flags=6152 ants=[F4,F19]
-  F4: flags=6152 ants=[F5,F17]
-  F5: flags=2064 node=KindVariableDeclaration[159,165] ant=F6
-  F6: flags=6208 node=KindIdentifier[145,146] ant=F7
-  F7: flags=6160 node=KindIdentifier[128,130] ant=F8
-  F8: flags=2056 ants=[F9,F16]
-  F9: flags=2052 ants=[F10,F15]
-  F10: flags=6176 node=KindIdentifier[62,63] ant=F11
-  F11: flags=6176 node=KindIdentifier[49,50] ant=F12
-  F12: flags=6152 ants=[F13,F14]
-  F13: flags=2050
-  F14: flags=6208 node=KindIdentifier[62,63] ant=F11
-  F15: flags=6208 node=KindIdentifier[49,50] ant=F12
-  F16: flags=2080 node=KindIdentifier[145,146] ant=F7
-  F17: flags=2064 node=KindIdentifier[174,176] ant=F18
-  F18: flags=6160 node=KindIdentifier[181,183] ant=F4
-  F19: flags=2064 node=KindIdentifier[213,215] ant=F20
-  F20: flags=2064 node=KindVariableDeclaration[203,205] ant=F3
-  F21: flags=2064 node=KindIdentifier[245,247] ant=F22
-  F22: flags=2064 node=KindVariableDeclaration[235,237] ant=F2
-  F23: flags=1
+  KindIdentifier[107,112] flow=F25
+  KindDoStatement[121,148] flow=F10
+  KindExpressionStatement[128,135] flow=F9
+  KindIdentifier[128,130] flow=F9
+  KindIdentifier[145,146] flow=F8
+  KindForStatement[148,190] flow=F7
+  KindIdentifier[159,161] flow=F7
+  KindIdentifier[166,168] flow=F5
+  KindIdentifier[174,176] flow=F19
+  KindExpressionStatement[181,188] flow=F5
+  KindIdentifier[181,183] flow=F5
+  KindIdentifier[185,187] flow=F5
+  KindForInStatement[190,222] flow=F5
+  KindIdentifier[203,205] flow=F4
+  KindIdentifier[208,210] flow=F5
+  KindExpressionStatement[213,220] flow=F21
+  KindIdentifier[213,215] flow=F21
+  KindIdentifier[217,219] flow=F21
+  KindForOfStatement[222,254] flow=F4
+  KindIdentifier[235,237] flow=F3
+  KindIdentifier[240,242] flow=F4
+  KindExpressionStatement[245,252] flow=F23
+  KindIdentifier[245,247] flow=F23
+  KindIdentifier[249,251] flow=F23
+  KindForOfStatement[254,282] flow=F3
+  KindIdentifier[263,264] flow=F2
+  KindIdentifier[272,274] flow=F3
+  KindExpressionStatement[277,280] flow=F24
+  KindIdentifier[277,279] flow=F24
+  KindLabeledStatement[282,303] flow=F2
+  KindIdentifier[282,291] flow=F2 UNREACHABLE
+  KindExpressionStatement[294,301] flow=F2
+  KindIdentifier[294,296] flow=F2
+  F1: flags=2064 node=KindIdentifier[294,296] ant=F2
+  F2: flags=6152 ants=[F3,F24]
+  F3: flags=6152 ants=[F4,F22]
+  F4: flags=6152 ants=[F5,F20]
+  F5: flags=6152 ants=[F6,F18]
+  F6: flags=2064 node=KindVariableDeclaration[159,165] ant=F7
+  F7: flags=6208 node=KindIdentifier[145,146] ant=F8
+  F8: flags=6160 node=KindIdentifier[128,130] ant=F9
+  F9: flags=2056 ants=[F10,F17]
+  F10: flags=2052 ants=[F11,F16]
+  F11: flags=6176 node=KindIdentifier[62,63] ant=F12
+  F12: flags=6176 node=KindIdentifier[49,50] ant=F13
+  F13: flags=6152 ants=[F14,F15]
+  F14: flags=2050
+  F15: flags=6208 node=KindIdentifier[62,63] ant=F12
+  F16: flags=6208 node=KindIdentifier[49,50] ant=F13
+  F17: flags=2080 node=KindIdentifier[145,146] ant=F8
+  F18: flags=2064 node=KindIdentifier[174,176] ant=F19
+  F19: flags=6160 node=KindIdentifier[181,183] ant=F5
+  F20: flags=2064 node=KindIdentifier[213,215] ant=F21
+  F21: flags=2064 node=KindVariableDeclaration[203,205] ant=F4
+  F22: flags=2064 node=KindIdentifier[245,247] ant=F23
+  F23: flags=2064 node=KindVariableDeclaration[235,237] ant=F3
+  F24: flags=2064 node=KindIdentifier[263,264] ant=F2
+  F25: flags=1
 === switch fallthrough and no default
   KindIdentifier[8,11] flow=F1
   KindIdentifier[12,13] flow=F1

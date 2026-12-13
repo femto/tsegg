@@ -144,7 +144,7 @@ func main() {
 		},
 		{
 			name: "loops labels break continue unreachable",
-			text: "function loops(a: any, b: any) {\n  outer: while (a) {\n    if (b) break outer;\n    continue outer;\n    const dead = 1;\n  }\n  do { a = 1; } while (b);\n  for (let i = 0; i < 10; i++) { a = i; }\n  for (const k in a) { b = k; }\n  for (const v of b) { a = v; }\n  unused: { a = 2; }\n}\n",
+			text: "function loops(a: any, b: any) {\n  outer: while (a) {\n    if (b) break outer;\n    continue outer;\n    const dead = 1;\n  }\n  do { a = 1; } while (b);\n  for (let i = 0; i < 10; i++) { a = i; }\n  for (const k in a) { b = k; }\n  for (const v of b) { a = v; }\n  for ([a = 1] of b) { a; }\n  unused: { a = 2; }\n}\n",
 		},
 		{
 			name: "switch fallthrough and no default",

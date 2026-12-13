@@ -1,0 +1,445 @@
+// Port of tsc/internal/semver/version.go.
+uses alloc
+
+const strings = @import("../go/strings.egg")
+
+const COMPARISON_LESS_THAN: i64 = -1
+const COMPARISON_EQUAL_TO: i64 = 0
+const COMPARISON_GREATER_THAN: i64 = 1
+
+const Version = struct {
+    major: u32
+    minor: u32
+    patch: u32
+    // Dot-separated prerelease / build strings ("" means none), equivalent to Go's []string.
+    prerelease: str
+    build: str
+
+    fn increment_major(self: Version) Version {
+        return Version{
+            .major = self.major + 1,
+            .minor = 0,
+            .patch = 0,
+            .prerelease = "",
+            .build = "",
+        }
+    }
+
+    fn increment_minor(self: Version) Version {
+        return Version{
+            .major = self.major,
+            .minor = self.minor + 1,
+            .patch = 0,
+            .prerelease = "",
+            .build = "",
+        }
+    }
+
+    fn increment_patch(self: Version) Version {
+        return Version{
+            .major = self.major,
+            .minor = self.minor,
+            .patch = self.patch + 1,
+            .prerelease = "",
+            .build = "",
+        }
+    }
+
+    fn compare(self: Version, b: Version) i64 {
+        if (self.major < b.major) {
+            return COMPARISON_LESS_THAN
+        }
+        if (self.major > b.major) {
+            return COMPARISON_GREATER_THAN
+        }
+        if (self.minor < b.minor) {
+            return COMPARISON_LESS_THAN
+        }
+        if (self.minor > b.minor) {
+            return COMPARISON_GREATER_THAN
+        }
+        if (self.patch < b.patch) {
+            return COMPARISON_LESS_THAN
+        }
+        if (self.patch > b.patch) {
+            return COMPARISON_GREATER_THAN
+        }
+        return compare_pre_release_identifiers(self.prerelease, b.prerelease)
+    }
+
+    fn string(self: Version, a: Allocator) Buf(u8) {
+        var sb: Buf(u8) = .empty
+        a.append_int(&sb, @as(i64, self.major))
+        a.append_str(&sb, ".")
+        a.append_int(&sb, @as(i64, self.minor))
+        a.append_str(&sb, ".")
+        a.append_int(&sb, @as(i64, self.patch))
+        if (@len(self.prerelease) > 0) {
+            a.append_str(&sb, "-")
+            a.append_str(&sb, self.prerelease)
+        }
+        if (@len(self.build) > 0) {
+            a.append_str(&sb, "+")
+            a.append_str(&sb, self.build)
+        }
+        return sb
+    }
+}
+
+fn version_zero() Version {
+    return Version{
+        .major = 0,
+        .minor = 0,
+        .patch = 0,
+        .prerelease = "0",
+        .build = "",
+    }
+}
+
+fn compare_pre_release_identifiers(left: str, right: str) i64 {
+    if (@len(left) == 0) {
+        if (@len(right) == 0) {
+            return COMPARISON_EQUAL_TO
+        }
+        return COMPARISON_GREATER_THAN
+    } else if (@len(right) == 0) {
+        return COMPARISON_LESS_THAN
+    }
+
+    var li: i64 = 0
+    var ri: i64 = 0
+    const llen = @len(left)
+    const rlen = @len(right)
+    while (true) {
+        var le = li
+        while (le < llen and left[le] != '.') {
+            le = le + 1
+        }
+        var re = ri
+        while (re < rlen and right[re] != '.') {
+            re = re + 1
+        }
+        const cmp = compare_pre_release_identifier(left[li..le], right[ri..re])
+        if (cmp != 0) {
+            return cmp
+        }
+        const left_done = le >= llen
+        const right_done = re >= rlen
+        if (left_done and right_done) {
+            return COMPARISON_EQUAL_TO
+        }
+        if (left_done) {
+            return COMPARISON_LESS_THAN
+        }
+        if (right_done) {
+            return COMPARISON_GREATER_THAN
+        }
+        li = le + 1
+        ri = re + 1
+    }
+    return COMPARISON_EQUAL_TO
+}
+
+fn compare_pre_release_identifier(left: str, right: str) i64 {
+    const compare_result = strings.compare(left, right)
+    if (compare_result == 0) {
+        return 0
+    }
+    const left_is_numeric = is_numeric_identifier(left)
+    const right_is_numeric = is_numeric_identifier(right)
+
+    if (left_is_numeric or right_is_numeric) {
+        if (!right_is_numeric) {
+            return COMPARISON_LESS_THAN
+        }
+        if (!left_is_numeric) {
+            return COMPARISON_GREATER_THAN
+        }
+        const lr = get_uint_component(left)
+        const rr = get_uint_component(right)
+        if (!lr.ok or !rr.ok) {
+            if (@len(left) < @len(right)) {
+                return COMPARISON_LESS_THAN
+            }
+            if (@len(left) > @len(right)) {
+                return COMPARISON_GREATER_THAN
+            }
+            return compare_result
+        }
+        if (lr.val < rr.val) {
+            return COMPARISON_LESS_THAN
+        }
+        if (lr.val > rr.val) {
+            return COMPARISON_GREATER_THAN
+        }
+        return COMPARISON_EQUAL_TO
+    }
+    return compare_result
+}
+
+const UintResult = struct {
+    val: u32
+    ok: bool
+}
+
+fn get_uint_component(text: str) UintResult {
+    if (@len(text) == 0) {
+        return UintResult{ .val = 0, .ok = false }
+    }
+    var acc: u64 = 0
+    var i: i64 = 0
+    while (i < @len(text)) {
+        const c = text[i]
+        if (c < '0' or c > '9') {
+            return UintResult{ .val = 0, .ok = false }
+        }
+        acc = acc * 10 + @as(u64, c - '0')
+        if (acc > 4294967295) {
+            return UintResult{ .val = 0, .ok = false }
+        }
+        i = i + 1
+    }
+    return UintResult{ .val = @as(u32, acc), .ok = true }
+}
+
+fn is_numeric_identifier(s: str) bool {
+    const n = @len(s)
+    if (n == 0) {
+        return false
+    }
+    if (s[0] == '0') {
+        return n == 1
+    }
+    if (s[0] < '1' or s[0] > '9') {
+        return false
+    }
+    var i: i64 = 1
+    while (i < n) {
+        if (s[i] < '0' or s[i] > '9') {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn is_ascii_alpha(c: u8) bool {
+    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z')
+}
+
+fn is_ascii_digit(c: u8) bool {
+    return c >= '0' and c <= '9'
+}
+
+fn is_ident_char(c: u8) bool {
+    return is_ascii_alpha(c) or is_ascii_digit(c) or c == '-'
+}
+
+fn is_ident_or_dot_char(c: u8) bool {
+    return is_ident_char(c) or c == '.'
+}
+
+// (?i)^(?:0|[1-9]\d*|[a-z-][a-z0-9-]*)$
+fn is_valid_prerelease_part(s: str) bool {
+    const n = @len(s)
+    if (n == 0) {
+        return false
+    }
+    if (is_numeric_identifier(s)) {
+        return true
+    }
+    if (!is_ascii_alpha(s[0]) and s[0] != '-') {
+        return false
+    }
+    var i: i64 = 1
+    while (i < n) {
+        if (!is_ident_char(s[i])) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// (?i)^(?:0|[1-9]\d*|[a-z-][a-z0-9-]*)(?:\.(?:0|[1-9]\d*|[a-zA-Z-][a-zA-Z0-9-]*))*$
+fn is_valid_prerelease(s: str) bool {
+    const n = @len(s)
+    if (n == 0) {
+        return false
+    }
+    var i: i64 = 0
+    while (true) {
+        var e = i
+        while (e < n and s[e] != '.') {
+            e = e + 1
+        }
+        if (!is_valid_prerelease_part(s[i..e])) {
+            return false
+        }
+        if (e >= n) {
+            return true
+        }
+        i = e + 1
+    }
+    return true
+}
+
+// (?i)^[a-z0-9-]+(?:\.[a-z0-9-]+)*$
+fn is_valid_build(s: str) bool {
+    const n = @len(s)
+    if (n == 0) {
+        return false
+    }
+    var i: i64 = 0
+    while (true) {
+        var e = i
+        while (e < n and s[e] != '.') {
+            if (!is_ident_char(s[e])) {
+                return false
+            }
+            e = e + 1
+        }
+        if (e == i) {
+            return false
+        }
+        if (e >= n) {
+            return true
+        }
+        i = e + 1
+    }
+    return true
+}
+
+const ParseVersionResult = struct {
+    version: Version
+    ok: bool
+}
+
+fn scan_numeric_part(text: str, start: i64) i64 {
+    const n = @len(text)
+    if (start >= n) {
+        return -1
+    }
+    if (text[start] == '0') {
+        return start + 1
+    }
+    if (text[start] >= '1' and text[start] <= '9') {
+        var i = start + 1
+        while (i < n and is_ascii_digit(text[i])) {
+            i = i + 1
+        }
+        return i
+    }
+    return -1
+}
+
+fn try_parse_version(text: str) ParseVersionResult {
+    const empty = ParseVersionResult{
+        .version = Version{ .major = 0, .minor = 0, .patch = 0, .prerelease = "", .build = "" },
+        .ok = false,
+    }
+    const n = @len(text)
+    const major_end = scan_numeric_part(text, 0)
+    if (major_end < 0) {
+        return empty
+    }
+    const major_str = text[0..major_end]
+    var minor_str: str = ""
+    var patch_str: str = ""
+    var prerelease_str: str = ""
+    var build_str: str = ""
+
+    var pos = major_end
+    if (pos < n) {
+        if (text[pos] != '.') {
+            return empty
+        }
+        pos = pos + 1
+        const minor_end = scan_numeric_part(text, pos)
+        if (minor_end < 0) {
+            return empty
+        }
+        minor_str = text[pos..minor_end]
+        pos = minor_end
+        if (pos < n) {
+            if (text[pos] != '.') {
+                return empty
+            }
+            pos = pos + 1
+            const patch_end = scan_numeric_part(text, pos)
+            if (patch_end < 0) {
+                return empty
+            }
+            patch_str = text[pos..patch_end]
+            pos = patch_end
+            if (pos < n and text[pos] == '-') {
+                pos = pos + 1
+                const pre_start = pos
+                while (pos < n and is_ident_or_dot_char(text[pos])) {
+                    pos = pos + 1
+                }
+                if (pos == pre_start) {
+                    return empty
+                }
+                prerelease_str = text[pre_start..pos]
+            }
+            if (pos < n and text[pos] == '+') {
+                pos = pos + 1
+                const bld_start = pos
+                while (pos < n and is_ident_or_dot_char(text[pos])) {
+                    pos = pos + 1
+                }
+                if (pos == bld_start) {
+                    return empty
+                }
+                build_str = text[bld_start..pos]
+            }
+            if (pos != n) {
+                return empty
+            }
+        }
+    }
+
+    var result = Version{ .major = 0, .minor = 0, .patch = 0, .prerelease = "", .build = "" }
+    const maj = get_uint_component(major_str)
+    if (!maj.ok) {
+        return empty
+    }
+    result.major = maj.val
+
+    if (@len(minor_str) > 0) {
+        const min = get_uint_component(minor_str)
+        if (!min.ok) {
+            return empty
+        }
+        result.minor = min.val
+    }
+    if (@len(patch_str) > 0) {
+        const pat = get_uint_component(patch_str)
+        if (!pat.ok) {
+            return empty
+        }
+        result.patch = pat.val
+    }
+    if (@len(prerelease_str) > 0) {
+        if (!is_valid_prerelease(prerelease_str)) {
+            return empty
+        }
+        result.prerelease = prerelease_str
+    }
+    if (@len(build_str) > 0) {
+        if (!is_valid_build(build_str)) {
+            return empty
+        }
+        result.build = build_str
+    }
+    return ParseVersionResult{ .version = result, .ok = true }
+}
+
+fn must_parse(text: str) Version {
+    const r = try_parse_version(text)
+    if (!r.ok) {
+        @panic("Could not parse version string")
+    }
+    return r.version
+}

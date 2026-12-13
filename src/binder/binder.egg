@@ -45,6 +45,14 @@ const ExpandoAssignmentInfo = struct {
     block_scope_container: ast.NodeId
 }
 
+const ActiveLabel = struct {
+    next: i64
+    name: str
+    break_target: ast.FlowNodeId
+    continue_target: ast.FlowNodeId
+    referenced: bool
+}
+
 const BindResult = struct {
     factory: ast.AstStore
     symbols: sym.SymbolStore
@@ -73,6 +81,8 @@ const Binder = struct {
     current_false_target: ast.FlowNodeId
     current_exception_target: ast.FlowNodeId
     pre_switch_case_flow: ast.FlowNodeId
+    active_labels: Buf(ActiveLabel)
+    active_label_head: i64
     emit_flags: nf.NodeFlags
     seen_this_keyword: bool
     has_explicit_return: bool
@@ -90,6 +100,7 @@ const Binder = struct {
         b.a.free(b.expando_assignments)
         b.a.free(b.bind_diagnostics)
         b.a.free(b.pattern_ambient_modules)
+        b.a.free(b.active_labels)
         return BindResult{
             .factory = b.factory,
             .symbols = b.symbols,
@@ -438,6 +449,72 @@ const Binder = struct {
 
     fn new_flow_node(inout b: Binder, flags: fl.FlowFlags) ast.FlowNodeId {
         return b.flows.new_flow_node(b.a, flags)
+    }
+
+    fn create_loop_label(inout b: Binder) ast.FlowNodeId {
+        return b.new_flow_node(fl.FLOW_FLAGS_LOOP_LABEL)
+    }
+
+    fn create_branch_label(inout b: Binder) ast.FlowNodeId {
+        return b.new_flow_node(fl.FLOW_FLAGS_BRANCH_LABEL)
+    }
+
+    fn create_reduce_label(inout b: Binder, target: ast.FlowNodeId, antecedents: fl.FlowListId, antecedent: ast.FlowNodeId) ast.FlowNodeId {
+        return b.flows.new_flow_reduce_label(b.a, target, antecedents, antecedent)
+    }
+
+    fn create_flow_condition(inout b: Binder, flags: fl.FlowFlags, antecedent: ast.FlowNodeId, expression: ast.NodeId) ast.FlowNodeId {
+        if (b.flows.flags(antecedent) & fl.FLOW_FLAGS_UNREACHABLE != 0) {
+            return antecedent
+        }
+        if (expression == ast.NODE_ID_NONE) {
+            if (flags & fl.FLOW_FLAGS_TRUE_CONDITION != 0) {
+                return antecedent
+            }
+            return b.unreachable_flow
+        }
+        const ek = b.factory.kind(expression)
+        if (((ek == k.KIND_TRUE_KEYWORD and flags & fl.FLOW_FLAGS_FALSE_CONDITION != 0) or
+            (ek == k.KIND_FALSE_KEYWORD and flags & fl.FLOW_FLAGS_TRUE_CONDITION != 0)) and
+            !ast_util.is_expression_of_optional_chain_root(b.factory, b.a, expression) and
+            !ast_util.is_nullish_coalesce(b.factory, b.factory.parent(expression))) {
+            return b.unreachable_flow
+        }
+        if (!is_narrowing_expression(b.factory, b.a, expression)) {
+            return antecedent
+        }
+        set_flow_node_referenced(&b.flows, antecedent)
+        return b.flows.new_flow_node_ex(b.a, flags, expression, antecedent)
+    }
+
+    fn create_flow_mutation(inout b: Binder, flags: fl.FlowFlags, antecedent: ast.FlowNodeId, node: ast.NodeId) ast.FlowNodeId {
+        set_flow_node_referenced(&b.flows, antecedent)
+        b.has_flow_effects = true
+        const result = b.flows.new_flow_node_ex(b.a, flags, node, antecedent)
+        if (b.current_exception_target != fl.FLOW_NODE_ID_NONE) {
+            b.add_antecedent(b.current_exception_target, result)
+        }
+        return result
+    }
+
+    fn create_flow_switch_clause(inout b: Binder, antecedent: ast.FlowNodeId, switch_statement: ast.NodeId, clause_start: i64, clause_end: i64) ast.FlowNodeId {
+        set_flow_node_referenced(&b.flows, antecedent)
+        return b.flows.new_flow_switch_clause(b.a, antecedent, switch_statement, clause_start, clause_end)
+    }
+
+    fn create_flow_call(inout b: Binder, antecedent: ast.FlowNodeId, node: ast.NodeId) ast.FlowNodeId {
+        set_flow_node_referenced(&b.flows, antecedent)
+        b.has_flow_effects = true
+        return b.flows.new_flow_node_ex(b.a, fl.FLOW_FLAGS_CALL, node, antecedent)
+    }
+
+    fn combine_flow_lists(inout b: Binder, head: fl.FlowListId, tail: fl.FlowListId) fl.FlowListId {
+        if (head == fl.FLOW_LIST_ID_NONE) {
+            return tail
+        }
+        const entry = b.flows.list(head)
+        const rest = b.combine_flow_lists(entry.next, tail)
+        return b.flows.new_flow_list(b.a, entry.flow, rest)
     }
 
     fn add_antecedent(inout b: Binder, label: ast.FlowNodeId, antecedent: ast.FlowNodeId) void {
@@ -1380,6 +1457,7 @@ const Binder = struct {
             const save_continue_target = b.current_continue_target
             const save_return_target = b.current_return_target
             const save_exception_target = b.current_exception_target
+            const save_active_label_head = b.active_label_head
             const save_has_explicit_return = b.has_explicit_return
             const save_seen_this_keyword = b.seen_this_keyword
             const is_immediately_invoked = (container_flags & CONTAINER_FLAGS_IS_FUNCTION_EXPRESSION != 0 and
@@ -1401,6 +1479,7 @@ const Binder = struct {
             b.current_exception_target = fl.FLOW_NODE_ID_NONE
             b.current_break_target = fl.FLOW_NODE_ID_NONE
             b.current_continue_target = fl.FLOW_NODE_ID_NONE
+            b.active_label_head = -1
             b.has_explicit_return = false
             b.seen_this_keyword = false
             b.bind_children(node)
@@ -1435,6 +1514,7 @@ const Binder = struct {
             b.current_continue_target = save_continue_target
             b.current_return_target = save_return_target
             b.current_exception_target = save_exception_target
+            b.active_label_head = save_active_label_head
             b.has_explicit_return = save_has_explicit_return
             if (container_flags & CONTAINER_FLAGS_PROPAGATES_THIS_KEYWORD != 0) {
                 b.seen_this_keyword = save_seen_this_keyword or b.seen_this_keyword
@@ -1517,6 +1597,83 @@ const Binder = struct {
         }
 
         switch (nk) {
+            k.KIND_WHILE_STATEMENT => {
+                b.bind_while_statement(node)
+            }
+            k.KIND_DO_STATEMENT => {
+                b.bind_do_statement(node)
+            }
+            k.KIND_FOR_STATEMENT => {
+                b.bind_for_statement(node)
+            }
+            k.KIND_FOR_IN_STATEMENT, k.KIND_FOR_OF_STATEMENT => {
+                b.bind_for_in_or_for_of_statement(node)
+            }
+            k.KIND_IF_STATEMENT => {
+                b.bind_if_statement(node)
+            }
+            k.KIND_RETURN_STATEMENT => {
+                b.bind_return_statement(node)
+            }
+            k.KIND_THROW_STATEMENT => {
+                b.bind_throw_statement(node)
+            }
+            k.KIND_BREAK_STATEMENT => {
+                b.bind_break_statement(node)
+            }
+            k.KIND_CONTINUE_STATEMENT => {
+                b.bind_continue_statement(node)
+            }
+            k.KIND_TRY_STATEMENT => {
+                b.bind_try_statement(node)
+            }
+            k.KIND_SWITCH_STATEMENT => {
+                b.bind_switch_statement(node)
+            }
+            k.KIND_CASE_BLOCK => {
+                b.bind_case_block(node)
+            }
+            k.KIND_CASE_CLAUSE, k.KIND_DEFAULT_CLAUSE => {
+                b.bind_case_or_default_clause(node)
+            }
+            k.KIND_EXPRESSION_STATEMENT => {
+                b.bind_expression_statement(node)
+            }
+            k.KIND_LABELED_STATEMENT => {
+                b.bind_labeled_statement(node)
+            }
+            k.KIND_PREFIX_UNARY_EXPRESSION => {
+                b.bind_prefix_unary_expression_flow(node)
+            }
+            k.KIND_POSTFIX_UNARY_EXPRESSION => {
+                b.bind_postfix_unary_expression_flow(node)
+            }
+            k.KIND_BINARY_EXPRESSION => {
+                if (ast_util.is_destructuring_assignment(b.factory, b.a, node)) {
+                    b.in_assignment_pattern = save_in_assignment_pattern
+                    b.bind_destructuring_assignment_flow(node)
+                    return
+                }
+                b.bind_binary_expression_flow(node)
+            }
+            k.KIND_DELETE_EXPRESSION => {
+                b.bind_delete_expression_flow(node)
+            }
+            k.KIND_CONDITIONAL_EXPRESSION => {
+                b.bind_conditional_expression_flow(node)
+            }
+            k.KIND_VARIABLE_DECLARATION => {
+                b.bind_variable_declaration_flow(node)
+            }
+            k.KIND_PROPERTY_ACCESS_EXPRESSION, k.KIND_ELEMENT_ACCESS_EXPRESSION => {
+                b.bind_access_expression_flow(node)
+            }
+            k.KIND_CALL_EXPRESSION => {
+                b.bind_call_expression_flow(node)
+            }
+            k.KIND_NON_NULL_EXPRESSION => {
+                b.bind_non_null_expression_flow(node)
+            }
             k.KIND_SOURCE_FILE => {
                 const sf_data = b.factory.source_file(node)
                 b.bind_each_statement_functions_first(sf_data.statements)
@@ -1525,17 +1682,794 @@ const Binder = struct {
             k.KIND_BLOCK, k.KIND_MODULE_BLOCK => {
                 b.bind_each_statement_functions_first(hand.statement_list(b.factory, b.a, node))
             }
+            k.KIND_BINDING_ELEMENT => {
+                b.bind_binding_element_flow(node)
+            }
+            k.KIND_PARAMETER => {
+                b.bind_parameter_flow(node)
+            }
             k.KIND_OBJECT_LITERAL_EXPRESSION, k.KIND_ARRAY_LITERAL_EXPRESSION, k.KIND_PROPERTY_ASSIGNMENT, k.KIND_SPREAD_ELEMENT => {
                 b.in_assignment_pattern = save_in_assignment_pattern
                 b.bind_each_child(node)
             }
             else => {
-                // Control-flow graph specialization (bindIfStatement, bindWhileStatement,
-                // bindSwitchStatement, bindBinaryExpressionFlow, etc.) comes in PR 3.
                 b.bind_each_child(node)
             }
         }
         b.in_assignment_pattern = save_in_assignment_pattern
+    }
+
+    fn bind_node_list(inout b: Binder, list: ast.NodeListId) void {
+        if (list == ast.NODE_LIST_ID_NONE) {
+            return
+        }
+        const n = b.factory.node_list_len(list)
+        var i: i64 = 0
+        while (i < n) {
+            const child = b.factory.node_list_nodes(list)[i]
+            _ = b.bind(child)
+            i = i + 1
+        }
+    }
+
+    fn set_continue_target(inout b: Binder, node: ast.NodeId, target: ast.FlowNodeId) ast.FlowNodeId {
+        var idx = b.active_label_head
+        var cur = node
+        while (idx >= 0) {
+            const p = b.factory.parent(cur)
+            if (p == ast.NODE_ID_NONE or b.factory.kind(p) != k.KIND_LABELED_STATEMENT) {
+                break
+            }
+            b.active_labels[idx].continue_target = target
+            idx = b.active_labels[idx].next
+            cur = p
+        }
+        return target
+    }
+
+    fn bind_condition(inout b: Binder, node: ast.NodeId, true_target: ast.FlowNodeId, false_target: ast.FlowNodeId) void {
+        const saved_true = b.current_true_target
+        const saved_false = b.current_false_target
+        b.current_true_target = true_target
+        b.current_false_target = false_target
+        _ = b.bind(node)
+        b.current_true_target = saved_true
+        b.current_false_target = saved_false
+        if (node == ast.NODE_ID_NONE or
+            (!is_logical_assignment_expression(b.factory, b.a, node) and
+                !ast_util.is_logical_expression(b.factory, node) and
+                !(ast_util.is_optional_chain(b.factory, node) and ast_util.is_outermost_optional_chain(b.factory, b.a, node)))) {
+            const t = b.create_flow_condition(fl.FLOW_FLAGS_TRUE_CONDITION, b.current_flow, node)
+            b.add_antecedent(true_target, t)
+            const f = b.create_flow_condition(fl.FLOW_FLAGS_FALSE_CONDITION, b.current_flow, node)
+            b.add_antecedent(false_target, f)
+        }
+    }
+
+    fn bind_iterative_statement(inout b: Binder, node: ast.NodeId, break_target: ast.FlowNodeId, continue_target: ast.FlowNodeId) void {
+        const save_break = b.current_break_target
+        const save_continue = b.current_continue_target
+        b.current_break_target = break_target
+        b.current_continue_target = continue_target
+        _ = b.bind(node)
+        b.current_break_target = save_break
+        b.current_continue_target = save_continue
+    }
+
+    fn bind_assignment_target_flow(inout b: Binder, node: ast.NodeId) void {
+        if (node == ast.NODE_ID_NONE) {
+            return
+        }
+        switch (b.factory.kind(node)) {
+            k.KIND_ARRAY_LITERAL_EXPRESSION => {
+                const elems = b.factory.array_literal_expression(node).elements
+                const n = b.factory.node_list_len(elems)
+                var i: i64 = 0
+                while (i < n) {
+                    const e = b.factory.node_list_nodes(elems)[i]
+                    if (b.factory.kind(e) == k.KIND_SPREAD_ELEMENT) {
+                        b.bind_assignment_target_flow(b.factory.spread_element(e).expression)
+                    } else {
+                        b.bind_destructuring_target_flow(e)
+                    }
+                    i = i + 1
+                }
+            }
+            k.KIND_OBJECT_LITERAL_EXPRESSION => {
+                const props = b.factory.object_literal_expression(node).properties
+                const n = b.factory.node_list_len(props)
+                var i: i64 = 0
+                while (i < n) {
+                    const p = b.factory.node_list_nodes(props)[i]
+                    switch (b.factory.kind(p)) {
+                        k.KIND_PROPERTY_ASSIGNMENT => {
+                            b.bind_destructuring_target_flow(b.factory.property_assignment(p).initializer)
+                        }
+                        k.KIND_SHORTHAND_PROPERTY_ASSIGNMENT => {
+                            b.bind_assignment_target_flow(b.factory.shorthand_property_assignment(p).name)
+                        }
+                        k.KIND_SPREAD_ASSIGNMENT => {
+                            b.bind_assignment_target_flow(b.factory.spread_assignment(p).expression)
+                        }
+                        else => {}
+                    }
+                    i = i + 1
+                }
+            }
+            else => {
+                if (is_narrowable_reference(b.factory, b.a, node)) {
+                    b.current_flow = b.create_flow_mutation(fl.FLOW_FLAGS_ASSIGNMENT, b.current_flow, node)
+                }
+            }
+        }
+    }
+
+    fn bind_destructuring_target_flow(inout b: Binder, node: ast.NodeId) void {
+        if (b.factory.is_binary_expression(node) and b.factory.kind(b.factory.binary_expression(node).operator_token) == k.KIND_EQUALS_TOKEN) {
+            b.bind_assignment_target_flow(b.factory.binary_expression(node).left)
+        } else {
+            b.bind_assignment_target_flow(node)
+        }
+    }
+
+    fn bind_while_statement(inout b: Binder, node: ast.NodeId) void {
+        const stmt = b.factory.while_statement(node)
+        const loop_label = b.create_loop_label()
+        const pre_while_label = b.set_continue_target(node, loop_label)
+        const pre_body_label = b.create_branch_label()
+        const post_while_label = b.create_branch_label()
+        b.add_antecedent(pre_while_label, b.current_flow)
+        b.current_flow = pre_while_label
+        b.bind_condition(stmt.expression, pre_body_label, post_while_label)
+        b.current_flow = b.finish_flow_label(pre_body_label)
+        b.bind_iterative_statement(stmt.statement, post_while_label, pre_while_label)
+        b.add_antecedent(pre_while_label, b.current_flow)
+        b.current_flow = b.finish_flow_label(post_while_label)
+    }
+
+    fn bind_do_statement(inout b: Binder, node: ast.NodeId) void {
+        const stmt = b.factory.do_statement(node)
+        const pre_do_label = b.create_loop_label()
+        const branch_label = b.create_branch_label()
+        const pre_condition_label = b.set_continue_target(node, branch_label)
+        const post_do_label = b.create_branch_label()
+        b.add_antecedent(pre_do_label, b.current_flow)
+        b.current_flow = pre_do_label
+        b.bind_iterative_statement(stmt.statement, post_do_label, pre_condition_label)
+        b.add_antecedent(pre_condition_label, b.current_flow)
+        b.current_flow = b.finish_flow_label(pre_condition_label)
+        b.bind_condition(stmt.expression, pre_do_label, post_do_label)
+        b.current_flow = b.finish_flow_label(post_do_label)
+    }
+
+    fn bind_for_statement(inout b: Binder, node: ast.NodeId) void {
+        const stmt = b.factory.for_statement(node)
+        _ = b.bind(stmt.initializer)
+        if (b.current_flow == b.unreachable_flow) {
+            _ = b.bind(stmt.condition)
+            _ = b.bind(stmt.statement)
+            _ = b.bind(stmt.incrementor)
+            return
+        }
+        const loop_label = b.create_loop_label()
+        const pre_loop_label = b.set_continue_target(node, loop_label)
+        const pre_body_label = b.create_branch_label()
+        const pre_incrementor_label = b.create_branch_label()
+        const post_loop_label = b.create_branch_label()
+        b.add_antecedent(pre_loop_label, b.current_flow)
+        b.current_flow = pre_loop_label
+        b.bind_condition(stmt.condition, pre_body_label, post_loop_label)
+        b.current_flow = b.finish_flow_label(pre_body_label)
+        b.bind_iterative_statement(stmt.statement, post_loop_label, pre_incrementor_label)
+        b.add_antecedent(pre_incrementor_label, b.current_flow)
+        b.current_flow = b.finish_flow_label(pre_incrementor_label)
+        _ = b.bind(stmt.incrementor)
+        b.add_antecedent(pre_loop_label, b.current_flow)
+        b.current_flow = b.finish_flow_label(post_loop_label)
+    }
+
+    fn bind_for_in_or_for_of_statement(inout b: Binder, node: ast.NodeId) void {
+        const stmt = b.factory.for_in_or_of_statement(node)
+        _ = b.bind(stmt.expression)
+        if (b.current_flow == b.unreachable_flow) {
+            _ = b.bind(stmt.initializer)
+            _ = b.bind(stmt.statement)
+            return
+        }
+        const loop_label = b.create_loop_label()
+        const pre_loop_label = b.set_continue_target(node, loop_label)
+        const post_loop_label = b.create_branch_label()
+        b.add_antecedent(pre_loop_label, b.current_flow)
+        b.current_flow = pre_loop_label
+        if (b.factory.kind(node) == k.KIND_FOR_OF_STATEMENT) {
+            _ = b.bind(stmt.await_modifier)
+        }
+        b.add_antecedent(post_loop_label, b.current_flow)
+        _ = b.bind(stmt.initializer)
+        if (stmt.initializer != ast.NODE_ID_NONE and b.factory.kind(stmt.initializer) != k.KIND_VARIABLE_DECLARATION_LIST) {
+            b.bind_assignment_target_flow(stmt.initializer)
+        }
+        b.bind_iterative_statement(stmt.statement, post_loop_label, pre_loop_label)
+        b.add_antecedent(pre_loop_label, b.current_flow)
+        b.current_flow = b.finish_flow_label(post_loop_label)
+    }
+
+    fn bind_if_statement(inout b: Binder, node: ast.NodeId) void {
+        const stmt = b.factory.if_statement(node)
+        const then_label = b.create_branch_label()
+        const else_label = b.create_branch_label()
+        const post_if_label = b.create_branch_label()
+        b.bind_condition(stmt.expression, then_label, else_label)
+        b.current_flow = b.finish_flow_label(then_label)
+        _ = b.bind(stmt.then_statement)
+        b.add_antecedent(post_if_label, b.current_flow)
+        b.current_flow = b.finish_flow_label(else_label)
+        _ = b.bind(stmt.else_statement)
+        b.add_antecedent(post_if_label, b.current_flow)
+        b.current_flow = b.finish_flow_label(post_if_label)
+    }
+
+    fn bind_return_statement(inout b: Binder, node: ast.NodeId) void {
+        _ = b.bind(b.factory.return_statement(node).expression)
+        if (b.current_return_target != fl.FLOW_NODE_ID_NONE) {
+            b.add_antecedent(b.current_return_target, b.current_flow)
+        }
+        b.current_flow = b.unreachable_flow
+        b.has_explicit_return = true
+        b.has_flow_effects = true
+    }
+
+    fn bind_throw_statement(inout b: Binder, node: ast.NodeId) void {
+        _ = b.bind(b.factory.throw_statement(node).expression)
+        b.current_flow = b.unreachable_flow
+        b.has_flow_effects = true
+    }
+
+    fn bind_break_statement(inout b: Binder, node: ast.NodeId) void {
+        b.bind_break_or_continue_statement(hand.label(b.factory, node), b.current_break_target, true)
+    }
+
+    fn bind_continue_statement(inout b: Binder, node: ast.NodeId) void {
+        b.bind_break_or_continue_statement(hand.label(b.factory, node), b.current_continue_target, false)
+    }
+
+    fn bind_break_or_continue_statement(inout b: Binder, label: ast.NodeId, current_target: ast.FlowNodeId, is_break: bool) void {
+        _ = b.bind(label)
+        if (label != ast.NODE_ID_NONE) {
+            const idx = b.find_active_label(hand.text(b.factory, b.a, label))
+            if (idx >= 0) {
+                b.active_labels[idx].referenced = true
+                const target = if (is_break) b.active_labels[idx].break_target else b.active_labels[idx].continue_target
+                b.bind_break_or_continue_flow(target)
+            }
+        } else {
+            b.bind_break_or_continue_flow(current_target)
+        }
+    }
+
+    fn find_active_label(b: Binder, name: str) i64 {
+        var idx = b.active_label_head
+        while (idx >= 0) {
+            if (b.active_labels[idx].name == name) {
+                return idx
+            }
+            idx = b.active_labels[idx].next
+        }
+        return -1
+    }
+
+    fn bind_break_or_continue_flow(inout b: Binder, flow_label: ast.FlowNodeId) void {
+        if (flow_label != fl.FLOW_NODE_ID_NONE) {
+            b.add_antecedent(flow_label, b.current_flow)
+            b.current_flow = b.unreachable_flow
+            b.has_flow_effects = true
+        }
+    }
+
+    fn bind_try_statement(inout b: Binder, node: ast.NodeId) void {
+        const stmt = b.factory.try_statement(node)
+        const save_return_target = b.current_return_target
+        const save_exception_target = b.current_exception_target
+        const normal_exit_label = b.create_branch_label()
+        const return_label = b.create_branch_label()
+        var exception_label = b.create_branch_label()
+        if (stmt.finally_block != ast.NODE_ID_NONE) {
+            b.current_return_target = return_label
+        }
+        b.add_antecedent(exception_label, b.current_flow)
+        b.current_exception_target = exception_label
+        _ = b.bind(stmt.try_block)
+        b.add_antecedent(normal_exit_label, b.current_flow)
+        if (stmt.catch_clause != ast.NODE_ID_NONE) {
+            b.current_flow = b.finish_flow_label(exception_label)
+            exception_label = b.create_branch_label()
+            b.add_antecedent(exception_label, b.current_flow)
+            b.current_exception_target = exception_label
+            _ = b.bind(stmt.catch_clause)
+            b.add_antecedent(normal_exit_label, b.current_flow)
+        }
+        b.current_return_target = save_return_target
+        b.current_exception_target = save_exception_target
+        if (stmt.finally_block != ast.NODE_ID_NONE) {
+            const finally_label = b.create_branch_label()
+            const exc_ret = b.combine_flow_lists(b.flows.antecedents(exception_label), b.flows.antecedents(return_label))
+            const all_ants = b.combine_flow_lists(b.flows.antecedents(normal_exit_label), exc_ret)
+            b.flows.set_antecedents(finally_label, all_ants)
+            b.current_flow = finally_label
+            _ = b.bind(stmt.finally_block)
+            if (b.flows.flags(b.current_flow) & fl.FLOW_FLAGS_UNREACHABLE != 0) {
+                b.current_flow = b.unreachable_flow
+            } else {
+                if (b.current_return_target != fl.FLOW_NODE_ID_NONE and b.flows.antecedents(return_label) != fl.FLOW_LIST_ID_NONE) {
+                    const red = b.create_reduce_label(finally_label, b.flows.antecedents(return_label), b.current_flow)
+                    b.add_antecedent(b.current_return_target, red)
+                }
+                if (b.current_exception_target != fl.FLOW_NODE_ID_NONE and b.flows.antecedents(exception_label) != fl.FLOW_LIST_ID_NONE) {
+                    const red = b.create_reduce_label(finally_label, b.flows.antecedents(exception_label), b.current_flow)
+                    b.add_antecedent(b.current_exception_target, red)
+                }
+                if (b.flows.antecedents(normal_exit_label) != fl.FLOW_LIST_ID_NONE) {
+                    b.current_flow = b.create_reduce_label(finally_label, b.flows.antecedents(normal_exit_label), b.current_flow)
+                } else {
+                    b.current_flow = b.unreachable_flow
+                }
+            }
+        } else {
+            b.current_flow = b.finish_flow_label(normal_exit_label)
+        }
+    }
+
+    fn bind_switch_statement(inout b: Binder, node: ast.NodeId) void {
+        const stmt = b.factory.switch_statement(node)
+        const post_switch_label = b.create_branch_label()
+        _ = b.bind(stmt.expression)
+        const save_break_target = b.current_break_target
+        const save_pre_switch_case_flow = b.pre_switch_case_flow
+        b.current_break_target = post_switch_label
+        b.pre_switch_case_flow = b.current_flow
+        _ = b.bind(stmt.case_block)
+        b.add_antecedent(post_switch_label, b.current_flow)
+        const clauses_list = b.factory.case_block(stmt.case_block).clauses
+        const cn = b.factory.node_list_len(clauses_list)
+        var has_default = false
+        var ci: i64 = 0
+        while (ci < cn) {
+            const c = b.factory.node_list_nodes(clauses_list)[ci]
+            if (b.factory.kind(c) == k.KIND_DEFAULT_CLAUSE) {
+                has_default = true
+                break
+            }
+            ci = ci + 1
+        }
+        if (!has_default) {
+            const sc = b.create_flow_switch_clause(b.pre_switch_case_flow, node, 0, 0)
+            b.add_antecedent(post_switch_label, sc)
+        }
+        b.current_break_target = save_break_target
+        b.pre_switch_case_flow = save_pre_switch_case_flow
+        b.current_flow = b.finish_flow_label(post_switch_label)
+    }
+
+    fn bind_case_block(inout b: Binder, node: ast.NodeId) void {
+        const switch_statement = b.factory.parent(node)
+        const clauses_list = b.factory.case_block(node).clauses
+        const cn = b.factory.node_list_len(clauses_list)
+        const switch_expr = b.factory.switch_statement(switch_statement).expression
+        const is_narrowing_switch = b.factory.kind(switch_expr) == k.KIND_TRUE_KEYWORD or is_narrowing_expression(b.factory, b.a, switch_expr)
+        var fallthrough_flow = b.unreachable_flow
+        var i: i64 = 0
+        while (i < cn) {
+            const clause_start = i
+            while (i + 1 < cn and b.factory.node_list_len(b.factory.case_or_default_clause(b.factory.node_list_nodes(clauses_list)[i]).statements) == 0) {
+                if (fallthrough_flow == b.unreachable_flow) {
+                    b.current_flow = b.pre_switch_case_flow
+                }
+                const c = b.factory.node_list_nodes(clauses_list)[i]
+                _ = b.bind(c)
+                i = i + 1
+            }
+            const pre_case_label = b.create_branch_label()
+            var pre_case_flow = b.pre_switch_case_flow
+            if (is_narrowing_switch) {
+                pre_case_flow = b.create_flow_switch_clause(b.pre_switch_case_flow, switch_statement, clause_start, i + 1)
+            }
+            b.add_antecedent(pre_case_label, pre_case_flow)
+            b.add_antecedent(pre_case_label, fallthrough_flow)
+            b.current_flow = b.finish_flow_label(pre_case_label)
+            const clause = b.factory.node_list_nodes(clauses_list)[i]
+            _ = b.bind(clause)
+            fallthrough_flow = b.current_flow
+            if (b.flows.flags(b.current_flow) & fl.FLOW_FLAGS_UNREACHABLE == 0 and i != cn - 1) {
+                b.factory.set_case_or_default_clause_fallthrough_flow_node(clause, b.current_flow)
+            }
+            i = i + 1
+        }
+    }
+
+    fn bind_case_or_default_clause(inout b: Binder, node: ast.NodeId) void {
+        const clause = b.factory.case_or_default_clause(node)
+        if (clause.expression != ast.NODE_ID_NONE) {
+            const save_current_flow = b.current_flow
+            b.current_flow = b.pre_switch_case_flow
+            _ = b.bind(clause.expression)
+            b.current_flow = save_current_flow
+        }
+        b.bind_node_list(clause.statements)
+    }
+
+    fn bind_expression_statement(inout b: Binder, node: ast.NodeId) void {
+        const expr = b.factory.expression_statement(node).expression
+        _ = b.bind(expr)
+        b.maybe_bind_expression_flow_if_call(expr)
+    }
+
+    fn maybe_bind_expression_flow_if_call(inout b: Binder, node: ast.NodeId) void {
+        if (b.factory.is_call_expression(node)) {
+            const callee = b.factory.call_expression(node).expression
+            if (b.factory.kind(callee) != k.KIND_SUPER_KEYWORD and ast_util.is_dotted_name(b.factory, b.a, callee)) {
+                b.current_flow = b.create_flow_call(b.current_flow, node)
+            }
+        }
+    }
+
+    fn bind_labeled_statement(inout b: Binder, node: ast.NodeId) void {
+        const stmt = b.factory.labeled_statement(node)
+        const post_statement_label = b.create_branch_label()
+        const idx = @len(b.active_labels)
+        b.a.push(&b.active_labels, ActiveLabel{
+            .next = b.active_label_head,
+            .name = hand.text(b.factory, b.a, stmt.label),
+            .break_target = post_statement_label,
+            .continue_target = fl.FLOW_NODE_ID_NONE,
+            .referenced = false,
+        })
+        b.active_label_head = idx
+        _ = b.bind(stmt.label)
+        _ = b.bind(stmt.statement)
+        if (!b.active_labels[idx].referenced) {
+            b.factory.set_flags(stmt.label, b.factory.flags(stmt.label) | nf.NODE_FLAGS_UNREACHABLE)
+        }
+        b.active_label_head = b.active_labels[idx].next
+        b.add_antecedent(post_statement_label, b.current_flow)
+        b.current_flow = b.finish_flow_label(post_statement_label)
+    }
+
+    fn bind_prefix_unary_expression_flow(inout b: Binder, node: ast.NodeId) void {
+        const expr = b.factory.prefix_unary_expression(node)
+        if (expr.operator == k.KIND_EXCLAMATION_TOKEN) {
+            const save_true_target = b.current_true_target
+            b.current_true_target = b.current_false_target
+            b.current_false_target = save_true_target
+            b.bind_each_child(node)
+            b.current_false_target = b.current_true_target
+            b.current_true_target = save_true_target
+        } else {
+            b.bind_each_child(node)
+            if (expr.operator == k.KIND_PLUS_PLUS_TOKEN or expr.operator == k.KIND_MINUS_MINUS_TOKEN) {
+                b.bind_assignment_target_flow(expr.operand)
+            }
+        }
+    }
+
+    fn bind_postfix_unary_expression_flow(inout b: Binder, node: ast.NodeId) void {
+        const expr = b.factory.postfix_unary_expression(node)
+        b.bind_each_child(node)
+        if (expr.operator == k.KIND_PLUS_PLUS_TOKEN or expr.operator == k.KIND_MINUS_MINUS_TOKEN) {
+            b.bind_assignment_target_flow(expr.operand)
+        }
+    }
+
+    fn bind_destructuring_assignment_flow(inout b: Binder, node: ast.NodeId) void {
+        const expr = b.factory.binary_expression(node)
+        if (b.in_assignment_pattern) {
+            b.in_assignment_pattern = false
+            _ = b.bind(expr.operator_token)
+            _ = b.bind(expr.right)
+            b.in_assignment_pattern = true
+            _ = b.bind(expr.left)
+            _ = b.bind(expr.type_)
+        } else {
+            b.in_assignment_pattern = true
+            _ = b.bind(expr.left)
+            _ = b.bind(expr.type_)
+            b.in_assignment_pattern = false
+            _ = b.bind(expr.operator_token)
+            _ = b.bind(expr.right)
+        }
+        b.bind_assignment_target_flow(expr.left)
+    }
+
+    fn bind_binary_expression_flow(inout b: Binder, node: ast.NodeId) void {
+        const expr = b.factory.binary_expression(node)
+        const operator = b.factory.kind(expr.operator_token)
+        if (ast_util.is_logical_or_coalescing_binary_operator(operator) or ast.is_logical_or_coalescing_assignment_operator(operator)) {
+            if (is_top_level_logical_expression(b.factory, b.a, node)) {
+                const post_expression_label = b.create_branch_label()
+                const save_current_flow = b.current_flow
+                const save_has_flow_effects = b.has_flow_effects
+                b.has_flow_effects = false
+                b.bind_logical_like_expression(node, post_expression_label, post_expression_label)
+                if (b.has_flow_effects) {
+                    b.current_flow = b.finish_flow_label(post_expression_label)
+                } else {
+                    b.current_flow = save_current_flow
+                }
+                b.has_flow_effects = b.has_flow_effects or save_has_flow_effects
+            } else {
+                b.bind_logical_like_expression(node, b.current_true_target, b.current_false_target)
+            }
+        } else {
+            _ = b.bind(expr.left)
+            _ = b.bind(expr.type_)
+            if (operator == k.KIND_COMMA_TOKEN) {
+                b.maybe_bind_expression_flow_if_call(expr.left)
+            }
+            _ = b.bind(expr.operator_token)
+            _ = b.bind(expr.right)
+            if (operator == k.KIND_COMMA_TOKEN) {
+                b.maybe_bind_expression_flow_if_call(expr.right)
+            }
+            if (ast.is_assignment_operator(operator) and !ast_util.is_assignment_target(b.factory, node)) {
+                b.bind_assignment_target_flow(expr.left)
+                if (operator == k.KIND_EQUALS_TOKEN and b.factory.kind(expr.left) == k.KIND_ELEMENT_ACCESS_EXPRESSION) {
+                    const elem_access = b.factory.element_access_expression(expr.left)
+                    if (is_narrowable_operand(b.factory, b.a, elem_access.expression)) {
+                        b.current_flow = b.create_flow_mutation(fl.FLOW_FLAGS_ARRAY_MUTATION, b.current_flow, node)
+                    }
+                }
+            }
+        }
+    }
+
+    fn bind_logical_like_expression(inout b: Binder, node: ast.NodeId, true_target: ast.FlowNodeId, false_target: ast.FlowNodeId) void {
+        const expr = b.factory.binary_expression(node)
+        const op = b.factory.kind(expr.operator_token)
+        const pre_right_label = b.create_branch_label()
+        if (op == k.KIND_AMPERSAND_AMPERSAND_TOKEN or op == k.KIND_AMPERSAND_AMPERSAND_EQUALS_TOKEN) {
+            b.bind_condition(expr.left, pre_right_label, false_target)
+        } else {
+            b.bind_condition(expr.left, true_target, pre_right_label)
+        }
+        b.current_flow = b.finish_flow_label(pre_right_label)
+        _ = b.bind(expr.operator_token)
+        if (ast.is_logical_or_coalescing_assignment_operator(op)) {
+            const saved_true = b.current_true_target
+            const saved_false = b.current_false_target
+            b.current_true_target = true_target
+            b.current_false_target = false_target
+            _ = b.bind(expr.right)
+            b.current_true_target = saved_true
+            b.current_false_target = saved_false
+            b.bind_assignment_target_flow(expr.left)
+            const t = b.create_flow_condition(fl.FLOW_FLAGS_TRUE_CONDITION, b.current_flow, node)
+            b.add_antecedent(true_target, t)
+            const f = b.create_flow_condition(fl.FLOW_FLAGS_FALSE_CONDITION, b.current_flow, node)
+            b.add_antecedent(false_target, f)
+        } else {
+            b.bind_condition(expr.right, true_target, false_target)
+        }
+    }
+
+    fn bind_delete_expression_flow(inout b: Binder, node: ast.NodeId) void {
+        const expr = b.factory.delete_expression(node).expression
+        b.bind_each_child(node)
+        if (expr != ast.NODE_ID_NONE and b.factory.kind(expr) == k.KIND_PROPERTY_ACCESS_EXPRESSION) {
+            b.bind_assignment_target_flow(expr)
+        }
+    }
+
+    fn bind_conditional_expression_flow(inout b: Binder, node: ast.NodeId) void {
+        const expr = b.factory.conditional_expression(node)
+        const true_label = b.create_branch_label()
+        const false_label = b.create_branch_label()
+        const post_expression_label = b.create_branch_label()
+        const save_current_flow = b.current_flow
+        const save_has_flow_effects = b.has_flow_effects
+        b.has_flow_effects = false
+        b.bind_condition(expr.condition, true_label, false_label)
+        b.current_flow = b.finish_flow_label(true_label)
+        _ = b.bind(expr.question_token)
+        _ = b.bind(expr.when_true)
+        b.add_antecedent(post_expression_label, b.current_flow)
+        b.current_flow = b.finish_flow_label(false_label)
+        _ = b.bind(expr.colon_token)
+        _ = b.bind(expr.when_false)
+        b.add_antecedent(post_expression_label, b.current_flow)
+        if (b.has_flow_effects) {
+            b.current_flow = b.finish_flow_label(post_expression_label)
+        } else {
+            b.current_flow = save_current_flow
+        }
+        b.has_flow_effects = b.has_flow_effects or save_has_flow_effects
+    }
+
+    fn bind_variable_declaration_flow(inout b: Binder, node: ast.NodeId) void {
+        b.bind_each_child(node)
+        const p = b.factory.parent(node)
+        const gp = if (p != ast.NODE_ID_NONE) b.factory.parent(p) else ast.NODE_ID_NONE
+        if (hand.initializer(b.factory, node) != ast.NODE_ID_NONE or ast_util.is_for_in_or_of_statement(b.factory, gp)) {
+            b.bind_initialized_variable_flow(node)
+        }
+    }
+
+    fn bind_initialized_variable_flow(inout b: Binder, node: ast.NodeId) void {
+        var name = ast.NODE_ID_NONE
+        switch (b.factory.kind(node)) {
+            k.KIND_VARIABLE_DECLARATION => {
+                name = b.factory.variable_declaration(node).name
+            }
+            k.KIND_BINDING_ELEMENT => {
+                name = b.factory.binding_element(node).name
+            }
+            else => {}
+        }
+        if (name != ast.NODE_ID_NONE and ast_util.is_binding_pattern(b.factory, name)) {
+            const elems = b.factory.binding_pattern(name).elements
+            const n = b.factory.node_list_len(elems)
+            var i: i64 = 0
+            while (i < n) {
+                const elem = b.factory.node_list_nodes(elems)[i]
+                b.bind_initialized_variable_flow(elem)
+                i = i + 1
+            }
+        } else {
+            b.current_flow = b.create_flow_mutation(fl.FLOW_FLAGS_ASSIGNMENT, b.current_flow, node)
+        }
+    }
+
+    fn bind_access_expression_flow(inout b: Binder, node: ast.NodeId) void {
+        if (ast_util.is_optional_chain(b.factory, node)) {
+            b.bind_optional_chain_flow(node)
+        } else {
+            b.bind_each_child(node)
+        }
+    }
+
+    fn bind_optional_chain_flow(inout b: Binder, node: ast.NodeId) void {
+        if (is_top_level_logical_expression(b.factory, b.a, node)) {
+            const post_expression_label = b.create_branch_label()
+            const save_current_flow = b.current_flow
+            const save_has_flow_effects = b.has_flow_effects
+            b.bind_optional_chain(node, post_expression_label, post_expression_label)
+            if (b.has_flow_effects) {
+                b.current_flow = b.finish_flow_label(post_expression_label)
+            } else {
+                b.current_flow = save_current_flow
+            }
+            b.has_flow_effects = b.has_flow_effects or save_has_flow_effects
+        } else {
+            b.bind_optional_chain(node, b.current_true_target, b.current_false_target)
+        }
+    }
+
+    fn bind_optional_chain(inout b: Binder, node: ast.NodeId, true_target: ast.FlowNodeId, false_target: ast.FlowNodeId) void {
+        var pre_chain_label = fl.FLOW_NODE_ID_NONE
+        if (ast_util.is_optional_chain_root(b.factory, node)) {
+            pre_chain_label = b.create_branch_label()
+        }
+        const target = if (pre_chain_label != fl.FLOW_NODE_ID_NONE) pre_chain_label else true_target
+        b.bind_optional_expression(hand.expression(b.factory, b.a, node), target, false_target)
+        if (pre_chain_label != fl.FLOW_NODE_ID_NONE) {
+            b.current_flow = b.finish_flow_label(pre_chain_label)
+        }
+        const saved_true = b.current_true_target
+        const saved_false = b.current_false_target
+        b.current_true_target = true_target
+        b.current_false_target = false_target
+        b.bind_optional_chain_rest(node)
+        b.current_true_target = saved_true
+        b.current_false_target = saved_false
+        if (ast_util.is_outermost_optional_chain(b.factory, b.a, node)) {
+            const t = b.create_flow_condition(fl.FLOW_FLAGS_TRUE_CONDITION, b.current_flow, node)
+            b.add_antecedent(true_target, t)
+            const f = b.create_flow_condition(fl.FLOW_FLAGS_FALSE_CONDITION, b.current_flow, node)
+            b.add_antecedent(false_target, f)
+        }
+    }
+
+    fn bind_optional_expression(inout b: Binder, node: ast.NodeId, true_target: ast.FlowNodeId, false_target: ast.FlowNodeId) void {
+        const saved_true = b.current_true_target
+        const saved_false = b.current_false_target
+        b.current_true_target = true_target
+        b.current_false_target = false_target
+        _ = b.bind(node)
+        b.current_true_target = saved_true
+        b.current_false_target = saved_false
+        if (!ast_util.is_optional_chain(b.factory, node) or ast_util.is_outermost_optional_chain(b.factory, b.a, node)) {
+            const t = b.create_flow_condition(fl.FLOW_FLAGS_TRUE_CONDITION, b.current_flow, node)
+            b.add_antecedent(true_target, t)
+            const f = b.create_flow_condition(fl.FLOW_FLAGS_FALSE_CONDITION, b.current_flow, node)
+            b.add_antecedent(false_target, f)
+        }
+    }
+
+    fn bind_optional_chain_rest(inout b: Binder, node: ast.NodeId) void {
+        switch (b.factory.kind(node)) {
+            k.KIND_PROPERTY_ACCESS_EXPRESSION => {
+                const d = b.factory.property_access_expression(node)
+                _ = b.bind(d.question_dot_token)
+                _ = b.bind(d.name)
+            }
+            k.KIND_ELEMENT_ACCESS_EXPRESSION => {
+                const d = b.factory.element_access_expression(node)
+                _ = b.bind(d.question_dot_token)
+                _ = b.bind(d.argument_expression)
+            }
+            k.KIND_CALL_EXPRESSION => {
+                const d = b.factory.call_expression(node)
+                _ = b.bind(d.question_dot_token)
+                b.bind_node_list(d.type_arguments)
+                b.bind_node_list(d.arguments)
+            }
+            else => {}
+        }
+    }
+
+    fn bind_call_expression_flow(inout b: Binder, node: ast.NodeId) void {
+        const call = b.factory.call_expression(node)
+        if (ast_util.is_optional_chain(b.factory, node)) {
+            b.bind_optional_chain_flow(node)
+        } else {
+            const expr = ast_util.skip_parentheses(b.factory, b.a, call.expression)
+            const ek = b.factory.kind(expr)
+            if (ek == k.KIND_FUNCTION_EXPRESSION or ek == k.KIND_ARROW_FUNCTION) {
+                b.bind_node_list(call.type_arguments)
+                b.bind_node_list(call.arguments)
+                _ = b.bind(call.expression)
+            } else {
+                b.bind_each_child(node)
+                if (b.factory.kind(call.expression) == k.KIND_SUPER_KEYWORD) {
+                    b.current_flow = b.create_flow_call(b.current_flow, node)
+                }
+            }
+        }
+        if (b.factory.is_property_access_expression(call.expression)) {
+            const access = b.factory.property_access_expression(call.expression)
+            if (b.factory.is_identifier(access.name) and is_narrowable_operand(b.factory, b.a, access.expression) and ast_util.is_push_or_unshift_identifier(b.factory, access.name)) {
+                b.current_flow = b.create_flow_mutation(fl.FLOW_FLAGS_ARRAY_MUTATION, b.current_flow, node)
+            }
+        }
+    }
+
+    fn bind_non_null_expression_flow(inout b: Binder, node: ast.NodeId) void {
+        if (ast_util.is_optional_chain(b.factory, node)) {
+            b.bind_optional_chain_flow(node)
+        } else {
+            b.bind_each_child(node)
+        }
+    }
+
+    fn bind_binding_element_flow(inout b: Binder, node: ast.NodeId) void {
+        const elem = b.factory.binding_element(node)
+        _ = b.bind(elem.dot_dot_dot_token)
+        _ = b.bind(elem.property_name)
+        b.bind_initializer(elem.initializer)
+        _ = b.bind(elem.name)
+    }
+
+    fn bind_parameter_flow(inout b: Binder, node: ast.NodeId) void {
+        const param = b.factory.parameter_declaration(node)
+        b.bind_node_list(param.modifiers)
+        _ = b.bind(param.dot_dot_dot_token)
+        _ = b.bind(param.question_token)
+        _ = b.bind(param.type_)
+        b.bind_initializer(param.initializer)
+        _ = b.bind(param.name)
+    }
+
+    fn bind_initializer(inout b: Binder, node: ast.NodeId) void {
+        if (node == ast.NODE_ID_NONE) {
+            return
+        }
+        const entry_flow = b.current_flow
+        _ = b.bind(node)
+        if (entry_flow == b.unreachable_flow or entry_flow == b.current_flow) {
+            return
+        }
+        const exit_flow = b.create_branch_label()
+        b.add_antecedent(exit_flow, entry_flow)
+        b.add_antecedent(exit_flow, b.current_flow)
+        b.current_flow = b.finish_flow_label(exit_flow)
     }
 
     fn bind_each_child(inout b: Binder, node: ast.NodeId) void {
@@ -1650,6 +2584,8 @@ fn bind_source_file(a: Allocator, sink factory: ast.AstStore, sink symbols: sym.
         .current_false_target = fl.FLOW_NODE_ID_NONE,
         .current_exception_target = fl.FLOW_NODE_ID_NONE,
         .pre_switch_case_flow = fl.FLOW_NODE_ID_NONE,
+        .active_labels = .empty,
+        .active_label_head = -1,
         .emit_flags = nf.NODE_FLAGS_NONE,
         .seen_this_keyword = false,
         .has_explicit_return = false,
@@ -1820,6 +2756,54 @@ fn get_container_flags(f: ast.AstStore, node: ast.NodeId) ContainerFlags {
     return CONTAINER_FLAGS_NONE
 }
 
+fn is_logical_assignment_expression(f: ast.AstStore, a: Allocator, node: ast.NodeId) bool {
+    return ast_util.is_logical_or_coalescing_assignment_expression(f, ast_util.skip_parentheses(f, a, node))
+}
+
+fn is_narrowing_expression(f: ast.AstStore, a: Allocator, expr: ast.NodeId) bool {
+    if (expr == ast.NODE_ID_NONE) {
+        return false
+    }
+    switch (f.kind(expr)) {
+        k.KIND_IDENTIFIER, k.KIND_THIS_KEYWORD => {
+            return true
+        }
+        k.KIND_PROPERTY_ACCESS_EXPRESSION, k.KIND_ELEMENT_ACCESS_EXPRESSION => {
+            return contains_narrowable_reference(f, a, expr)
+        }
+        k.KIND_CALL_EXPRESSION => {
+            return has_narrowable_argument(f, a, expr)
+        }
+        k.KIND_PARENTHESIZED_EXPRESSION, k.KIND_NON_NULL_EXPRESSION, k.KIND_TYPE_OF_EXPRESSION => {
+            return is_narrowing_expression(f, a, hand.expression(f, a, expr))
+        }
+        k.KIND_BINARY_EXPRESSION => {
+            return is_narrowing_binary_expression(f, a, expr)
+        }
+        k.KIND_PREFIX_UNARY_EXPRESSION => {
+            const p = f.prefix_unary_expression(expr)
+            return p.operator == k.KIND_EXCLAMATION_TOKEN and is_narrowing_expression(f, a, p.operand)
+        }
+        else => {}
+    }
+    return false
+}
+
+fn contains_narrowable_reference(f: ast.AstStore, a: Allocator, expr: ast.NodeId) bool {
+    if (is_narrowable_reference(f, a, expr)) {
+        return true
+    }
+    if (f.flags(expr) & nf.NODE_FLAGS_OPTIONAL_CHAIN != 0) {
+        switch (f.kind(expr)) {
+            k.KIND_PROPERTY_ACCESS_EXPRESSION, k.KIND_ELEMENT_ACCESS_EXPRESSION, k.KIND_CALL_EXPRESSION, k.KIND_NON_NULL_EXPRESSION => {
+                return contains_narrowable_reference(f, a, hand.expression(f, a, expr))
+            }
+            else => {}
+        }
+    }
+    return false
+}
+
 fn is_narrowable_reference(f: ast.AstStore, a: Allocator, node: ast.NodeId) bool {
     switch (f.kind(node)) {
         k.KIND_IDENTIFIER, k.KIND_THIS_KEYWORD, k.KIND_SUPER_KEYWORD, k.KIND_META_PROPERTY => {
@@ -1842,6 +2826,113 @@ fn is_narrowable_reference(f: ast.AstStore, a: Allocator, node: ast.NodeId) bool
         else => {}
     }
     return false
+}
+
+fn has_narrowable_argument(f: ast.AstStore, a: Allocator, expr: ast.NodeId) bool {
+    const call = f.call_expression(expr)
+    const args = f.node_list_nodes(call.arguments)
+    for (args) |arg| {
+        if (contains_narrowable_reference(f, a, arg)) {
+            return true
+        }
+    }
+    if (f.is_property_access_expression(call.expression)) {
+        if (contains_narrowable_reference(f, a, f.property_access_expression(call.expression).expression)) {
+            return true
+        }
+    }
+    return false
+}
+
+fn is_narrowing_binary_expression(f: ast.AstStore, a: Allocator, node: ast.NodeId) bool {
+    const expr = f.binary_expression(node)
+    switch (f.kind(expr.operator_token)) {
+        k.KIND_EQUALS_TOKEN, k.KIND_BAR_BAR_EQUALS_TOKEN, k.KIND_AMPERSAND_AMPERSAND_EQUALS_TOKEN, k.KIND_QUESTION_QUESTION_EQUALS_TOKEN => {
+            return contains_narrowable_reference(f, a, expr.left)
+        }
+        k.KIND_EQUALS_EQUALS_TOKEN, k.KIND_EXCLAMATION_EQUALS_TOKEN, k.KIND_EQUALS_EQUALS_EQUALS_TOKEN, k.KIND_EXCLAMATION_EQUALS_EQUALS_TOKEN => {
+            const left = ast_util.skip_parentheses(f, a, expr.left)
+            const right = ast_util.skip_parentheses(f, a, expr.right)
+            return is_narrowable_operand(f, a, left) or is_narrowable_operand(f, a, right) or
+                is_narrowing_type_of_operands(f, a, right, left) or is_narrowing_type_of_operands(f, a, left, right) or
+                (ast_util.is_boolean_literal(f, right) and is_narrowing_expression(f, a, left)) or
+                (ast_util.is_boolean_literal(f, left) and is_narrowing_expression(f, a, right))
+        }
+        k.KIND_INSTANCE_OF_KEYWORD => {
+            return is_narrowable_operand(f, a, expr.left)
+        }
+        k.KIND_IN_KEYWORD => {
+            return is_narrowing_expression(f, a, expr.right)
+        }
+        k.KIND_COMMA_TOKEN => {
+            return is_narrowing_expression(f, a, expr.right)
+        }
+        else => {}
+    }
+    return false
+}
+
+fn is_narrowable_operand(f: ast.AstStore, a: Allocator, expr: ast.NodeId) bool {
+    switch (f.kind(expr)) {
+        k.KIND_PARENTHESIZED_EXPRESSION => {
+            return is_narrowable_operand(f, a, f.parenthesized_expression(expr).expression)
+        }
+        k.KIND_BINARY_EXPRESSION => {
+            const binary = f.binary_expression(expr)
+            switch (f.kind(binary.operator_token)) {
+                k.KIND_EQUALS_TOKEN => {
+                    return is_narrowable_operand(f, a, binary.left)
+                }
+                k.KIND_COMMA_TOKEN => {
+                    return is_narrowable_operand(f, a, binary.right)
+                }
+                else => {}
+            }
+        }
+        else => {}
+    }
+    return contains_narrowable_reference(f, a, expr)
+}
+
+fn is_narrowing_type_of_operands(f: ast.AstStore, a: Allocator, expr1: ast.NodeId, expr2: ast.NodeId) bool {
+    return f.is_type_of_expression(expr1) and is_narrowable_operand(f, a, f.type_of_expression(expr1).expression) and ast_util.is_string_literal_like(f, expr2)
+}
+
+fn is_statement_condition(f: ast.AstStore, a: Allocator, node: ast.NodeId) bool {
+    const p = f.parent(node)
+    if (p == ast.NODE_ID_NONE) {
+        return false
+    }
+    switch (f.kind(p)) {
+        k.KIND_IF_STATEMENT, k.KIND_WHILE_STATEMENT, k.KIND_DO_STATEMENT => {
+            return hand.expression(f, a, p) == node
+        }
+        k.KIND_FOR_STATEMENT => {
+            return f.for_statement(p).condition == node
+        }
+        k.KIND_CONDITIONAL_EXPRESSION => {
+            return f.conditional_expression(p).condition == node
+        }
+        else => {}
+    }
+    return false
+}
+
+fn is_top_level_logical_expression(f: ast.AstStore, a: Allocator, node: ast.NodeId) bool {
+    var cur = node
+    while (true) {
+        const p = f.parent(cur)
+        if (p == ast.NODE_ID_NONE) {
+            break
+        }
+        if (f.is_parenthesized_expression(p) or (f.is_prefix_unary_expression(p) and f.prefix_unary_expression(p).operator == k.KIND_EXCLAMATION_TOKEN)) {
+            cur = p
+        } else {
+            break
+        }
+    }
+    const p = f.parent(cur)
+    return !is_statement_condition(f, a, cur) and !ast_util.is_logical_expression(f, p) and !(ast_util.is_optional_chain(f, p) and hand.expression(f, a, p) == cur)
 }
 
 fn get_optional_symbol_flag_for_node(f: ast.AstStore, node: ast.NodeId) sf.SymbolFlags {

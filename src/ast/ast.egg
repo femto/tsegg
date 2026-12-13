@@ -1489,3 +1489,37 @@ fn asterisk_token(f: g.AstStore, n: g.NodeId) g.NodeId {
     }
     return g.NODE_ID_NONE
 }
+
+// n.QuestionDotToken() (ast.go).
+fn question_dot_token(f: g.AstStore, n: g.NodeId) g.NodeId {
+    switch (f.kind(n)) {
+        k.KIND_PROPERTY_ACCESS_EXPRESSION => {
+            return f.property_access_expression(n).question_dot_token
+        }
+        k.KIND_ELEMENT_ACCESS_EXPRESSION => {
+            return f.element_access_expression(n).question_dot_token
+        }
+        k.KIND_CALL_EXPRESSION => {
+            return f.call_expression(n).question_dot_token
+        }
+        else => {}
+    }
+    return g.NODE_ID_NONE
+}
+
+// n.Label() (ast.go).
+fn label(f: g.AstStore, n: g.NodeId) g.NodeId {
+    switch (f.kind(n)) {
+        k.KIND_BREAK_STATEMENT => {
+            return f.break_statement(n).label
+        }
+        k.KIND_CONTINUE_STATEMENT => {
+            return f.continue_statement(n).label
+        }
+        k.KIND_LABELED_STATEMENT => {
+            return f.labeled_statement(n).label
+        }
+        else => {}
+    }
+    return g.NODE_ID_NONE
+}

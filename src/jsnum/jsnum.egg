@@ -279,28 +279,9 @@ const Number = distinct f64 {
                 }
             }
         }
-        if (e_is_int and e > 0.0 and e <= 1074.0) {
+        if (e_is_int and e != 0.0 and f64_abs(e) <= 1074.0) {
             const neg_res = b < 0.0 and is_odd_int
-            const r = f64_pow_int(ab, @as(i64, e))
-            return @as(Number, if (neg_res) -r else r)
-        }
-        if (e_is_int and e < 0.0 and e >= -1074.0) {
-            const neg_res = b < 0.0 and is_odd_int
-            // Scale via exact power-of-two when base is a power of 2 (e.g. 2 ** -1024),
-            // otherwise compute via f64_exp(e * f64_ln(ab)) so subnormals don't underflow prematurely.
-            const bits = @floatBits(ab)
-            if ((bits & 0x000FFFFFFFFFFFFF) == 0) {
-                const exp_b = @as(i64, (bits >> 52) & 0x7FF) - 1023
-                const r = f64_scale2(1.0, exp_b * @as(i64, e))
-                return @as(Number, if (neg_res) -r else r)
-            }
-            const pos = f64_pow_int(ab, -@as(i64, e))
-            var r = 0.0
-            if (!f64_is_non_finite(pos) and pos != 0.0) {
-                r = 1.0 / pos
-            } else {
-                r = f64_exp(e * f64_ln(ab))
-            }
+            const r = f64_pow_int_scaled(ab, @as(i64, f64_abs(e)), e < 0.0)
             return @as(Number, if (neg_res) -r else r)
         }
         const res = f64_exp(e * f64_ln(ab))
@@ -378,20 +359,49 @@ fn f64_sqrt(x: f64) f64 {
     return f64_scale2(@as(f64, q), k / 2 - 52)
 }
 
-fn f64_pow_int(base: f64, exp: i64) f64 {
-    var result: f64 = 1.0
-    var b = base
+// Normalized binary exponentiation: keeps mantissa in [1, 2) and binary exponent
+// separate so intermediate products never overflow or round into subnormals,
+// then applies reciprocation (for neg_exp) and a single final f64_scale2.
+fn f64_pow_int_scaled(base: f64, exp: i64, neg_exp: bool) f64 {
+    const bits = @floatBits(base)
+    var be = @as(i64, (bits >> 52) & 0x7FF) - 1023
+    var mant_bits: u64 = bits & 0x000FFFFFFFFFFFFF
+    if (be == -1023) {
+        be = -1022
+        while (mant_bits < 0x0010000000000000) {
+            mant_bits = mant_bits << 1
+            be = be - 1
+        }
+    } else {
+        mant_bits = mant_bits | 0x0010000000000000
+    }
+    var bm = @as(f64, mant_bits) * (1.0 / 4503599627370496.0)
+    var rm: f64 = 1.0
+    var re: i64 = 0
     var e = exp
     while (e > 0) {
         if ((e & 1) != 0) {
-            result = result * b
+            rm = rm * bm
+            re = re + be
+            if (rm >= 2.0) {
+                rm = rm * 0.5
+                re = re + 1
+            }
         }
         e = e >> 1
         if (e > 0) {
-            b = b * b
+            bm = bm * bm
+            be = be + be
+            if (bm >= 2.0) {
+                bm = bm * 0.5
+                be = be + 1
+            }
         }
     }
-    return result
+    if (neg_exp) {
+        return f64_scale2(1.0 / rm, -re)
+    }
+    return f64_scale2(rm, re)
 }
 
 // Exact unsigned big-integer exponentiation (base ** exp) rounded to nearest-even f64.

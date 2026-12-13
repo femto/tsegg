@@ -1,0 +1,292 @@
+// Port of tsc/internal/evaluator/evaluator.go.
+uses alloc
+
+const ast = @import("../ast/ast_generated.egg")
+const hand = @import("../ast/ast.egg")
+const ast_util = @import("../ast/utilities.egg")
+const k = @import("../ast/kind_generated.egg")
+const jsnum = @import("../jsnum/jsnum.egg")
+const jsnum_str = @import("../jsnum/string.egg")
+const pbi = @import("../jsnum/pseudobigint.egg")
+
+const Value = union(enum) {
+    none
+    string: str
+    owned_string: Buf(u8)
+    number: jsnum.Number
+    boolean: bool
+    big_int: pbi.PseudoBigInt
+
+    fn free(sink self: Value, a: Allocator) void {
+        a.free(self)
+    }
+}
+
+const Result = struct {
+    value: Value
+    is_syntactically_string: bool
+    resolved_other_files: bool
+    has_external_references: bool
+
+    fn free(sink self: Result, a: Allocator) void {
+        self.value.free(a)
+    }
+}
+
+fn new_result(sink value: Value, is_syntactically_string: bool, resolved_other_files: bool, has_external_references: bool) Result {
+    return Result{
+        .value = value,
+        .is_syntactically_string = is_syntactically_string,
+        .resolved_other_files = resolved_other_files,
+        .has_external_references = has_external_references,
+    }
+}
+
+fn evaluate(
+    a: Allocator,
+    f: ast.AstStore,
+    expr_in: ast.NodeId,
+    location: ast.NodeId,
+    outer_expressions_to_skip: ast_util.OuterExpressionKinds,
+    evaluate_entity: fn(ast.NodeId, ast.NodeId) Result,
+) Result {
+    var is_syntactically_string = false
+    var resolved_other_files = false
+    var has_external_references = false
+
+    const expr = ast_util.skip_outer_expressions(f, a, expr_in, outer_expressions_to_skip | ast_util.OEK_PARENTHESES)
+    if (expr == ast.NODE_ID_NONE) {
+        return new_result(.none, is_syntactically_string, resolved_other_files, has_external_references)
+    }
+
+    switch (f.kind(expr)) {
+        k.KIND_PREFIX_UNARY_EXPRESSION => {
+            const p = f.prefix_unary_expression(expr)
+            const result = evaluate(a, f, p.operand, location, outer_expressions_to_skip, evaluate_entity)
+            defer result.free(a)
+            resolved_other_files = result.resolved_other_files
+            has_external_references = result.has_external_references
+            switch (result.value) {
+                .number => |value| {
+                    switch (p.operator) {
+                        k.KIND_PLUS_TOKEN => {
+                            return new_result(Value{ .number = value }, is_syntactically_string, resolved_other_files, has_external_references)
+                        }
+                        k.KIND_MINUS_TOKEN => {
+                            return new_result(Value{ .number = @as(jsnum.Number, -@as(f64, value)) }, is_syntactically_string, resolved_other_files, has_external_references)
+                        }
+                        k.KIND_TILDE_TOKEN => {
+                            return new_result(Value{ .number = value.bitwise_not() }, is_syntactically_string, resolved_other_files, has_external_references)
+                        }
+                        else => {}
+                    }
+                }
+                else => {}
+            }
+        }
+        k.KIND_BINARY_EXPRESSION => {
+            const bin = f.binary_expression(expr)
+            const left = evaluate(a, f, bin.left, location, outer_expressions_to_skip, evaluate_entity)
+            defer left.free(a)
+            const right = evaluate(a, f, bin.right, location, outer_expressions_to_skip, evaluate_entity)
+            defer right.free(a)
+            const operator = f.kind(bin.operator_token)
+            is_syntactically_string = (left.is_syntactically_string or right.is_syntactically_string) and operator == k.KIND_PLUS_TOKEN
+            resolved_other_files = left.resolved_other_files or right.resolved_other_files
+            has_external_references = left.has_external_references or right.has_external_references
+
+            var left_is_num = false
+            var left_num: jsnum.Number = @as(jsnum.Number, 0.0)
+            var left_is_str = false
+            switch (left.value) {
+                .number => |n| {
+                    left_is_num = true
+                    left_num = n
+                }
+                .string, .owned_string => {
+                    left_is_str = true
+                }
+                else => {}
+            }
+
+            var right_is_num = false
+            var right_num: jsnum.Number = @as(jsnum.Number, 0.0)
+            var right_is_str = false
+            switch (right.value) {
+                .number => |n| {
+                    right_is_num = true
+                    right_num = n
+                }
+                .string, .owned_string => {
+                    right_is_str = true
+                }
+                else => {}
+            }
+
+            if (left_is_num and right_is_num) {
+                switch (operator) {
+                    k.KIND_BAR_TOKEN => {
+                        return new_result(Value{ .number = left_num.bitwise_or(right_num) }, is_syntactically_string, resolved_other_files, has_external_references)
+                    }
+                    k.KIND_AMPERSAND_TOKEN => {
+                        return new_result(Value{ .number = left_num.bitwise_and(right_num) }, is_syntactically_string, resolved_other_files, has_external_references)
+                    }
+                    k.KIND_GREATER_THAN_GREATER_THAN_TOKEN => {
+                        return new_result(Value{ .number = left_num.signed_right_shift(right_num) }, is_syntactically_string, resolved_other_files, has_external_references)
+                    }
+                    k.KIND_GREATER_THAN_GREATER_THAN_GREATER_THAN_TOKEN => {
+                        return new_result(Value{ .number = left_num.unsigned_right_shift(right_num) }, is_syntactically_string, resolved_other_files, has_external_references)
+                    }
+                    k.KIND_LESS_THAN_LESS_THAN_TOKEN => {
+                        return new_result(Value{ .number = left_num.left_shift(right_num) }, is_syntactically_string, resolved_other_files, has_external_references)
+                    }
+                    k.KIND_CARET_TOKEN => {
+                        return new_result(Value{ .number = left_num.bitwise_xor(right_num) }, is_syntactically_string, resolved_other_files, has_external_references)
+                    }
+                    k.KIND_ASTERISK_TOKEN => {
+                        return new_result(Value{ .number = @as(jsnum.Number, @as(f64, left_num) * @as(f64, right_num)) }, is_syntactically_string, resolved_other_files, has_external_references)
+                    }
+                    k.KIND_SLASH_TOKEN => {
+                        return new_result(Value{ .number = @as(jsnum.Number, @as(f64, left_num) / @as(f64, right_num)) }, is_syntactically_string, resolved_other_files, has_external_references)
+                    }
+                    k.KIND_PLUS_TOKEN => {
+                        return new_result(Value{ .number = @as(jsnum.Number, @as(f64, left_num) + @as(f64, right_num)) }, is_syntactically_string, resolved_other_files, has_external_references)
+                    }
+                    k.KIND_MINUS_TOKEN => {
+                        return new_result(Value{ .number = @as(jsnum.Number, @as(f64, left_num) - @as(f64, right_num)) }, is_syntactically_string, resolved_other_files, has_external_references)
+                    }
+                    k.KIND_PERCENT_TOKEN => {
+                        return new_result(Value{ .number = left_num.remainder(right_num) }, is_syntactically_string, resolved_other_files, has_external_references)
+                    }
+                    k.KIND_ASTERISK_ASTERISK_TOKEN => {
+                        return new_result(Value{ .number = left_num.exponentiate(right_num) }, is_syntactically_string, resolved_other_files, has_external_references)
+                    }
+                    else => {}
+                }
+            }
+            if ((left_is_str or left_is_num) and (right_is_str or right_is_num) and operator == k.KIND_PLUS_TOKEN) {
+                var sb: Buf(u8) = .empty
+                append_string_or_number(a, &sb, left.value)
+                append_string_or_number(a, &sb, right.value)
+                return new_result(Value{ .owned_string = sb }, is_syntactically_string, resolved_other_files, has_external_references)
+            }
+        }
+        k.KIND_STRING_LITERAL, k.KIND_NO_SUBSTITUTION_TEMPLATE_LITERAL => {
+            return new_result(Value{ .string = hand.text(f, a, expr) }, true, false, false)
+        }
+        k.KIND_TEMPLATE_EXPRESSION => {
+            return evaluate_template_expression(a, f, expr, location, outer_expressions_to_skip, evaluate_entity)
+        }
+        k.KIND_NUMERIC_LITERAL => {
+            return new_result(Value{ .number = jsnum_str.from_string(a, hand.text(f, a, expr)) }, false, false, false)
+        }
+        k.KIND_IDENTIFIER => {
+            return evaluate_entity(expr, location)
+        }
+        k.KIND_ELEMENT_ACCESS_EXPRESSION, k.KIND_PROPERTY_ACCESS_EXPRESSION => {
+            if (ast_util.is_entity_name_expression(f, a, hand.expression(f, a, expr))) {
+                return evaluate_entity(expr, location)
+            }
+        }
+        else => {}
+    }
+    return new_result(.none, is_syntactically_string, resolved_other_files, has_external_references)
+}
+
+fn append_string_or_number(a: Allocator, inout sb: Buf(u8), v: Value) void {
+    switch (v) {
+        .string => |s| {
+            a.append_str(&sb, s)
+        }
+        .owned_string => |s| {
+            a.append_str(&sb, s)
+        }
+        .number => |n| {
+            const ns = jsnum_str.to_string(a, n)
+            defer a.free(ns)
+            a.append_str(&sb, ns)
+        }
+        else => {}
+    }
+}
+
+fn evaluate_template_expression(
+    a: Allocator,
+    f: ast.AstStore,
+    expr: ast.NodeId,
+    location: ast.NodeId,
+    outer_expressions_to_skip: ast_util.OuterExpressionKinds,
+    evaluate_entity: fn(ast.NodeId, ast.NodeId) Result,
+) Result {
+    const te = f.template_expression(expr)
+    var sb: Buf(u8) = .empty
+    a.append_str(&sb, hand.text(f, a, te.head))
+    var resolved_other_files = false
+    var has_external_references = false
+    const spans = f.node_list_nodes(te.template_spans)
+    for (spans) |span| {
+        const ts = f.template_span(span)
+        const span_result = evaluate(a, f, ts.expression, location, outer_expressions_to_skip, evaluate_entity)
+        defer span_result.free(a)
+        switch (span_result.value) {
+            .none => {
+                a.free(sb)
+                return new_result(.none, true, false, false)
+            }
+            else => {}
+        }
+        const sv = any_to_string(a, span_result.value)
+        defer a.free(sv)
+        a.append_str(&sb, sv)
+        a.append_str(&sb, hand.text(f, a, ts.literal))
+        resolved_other_files = resolved_other_files or span_result.resolved_other_files
+        has_external_references = has_external_references or span_result.has_external_references
+    }
+    return new_result(Value{ .owned_string = sb }, true, resolved_other_files, has_external_references)
+}
+
+fn any_to_string(a: Allocator, v: Value) Buf(u8) {
+    switch (v) {
+        .string => |s| {
+            return a.concat(s, "")
+        }
+        .owned_string => |s| {
+            return a.concat(s, "")
+        }
+        .number => |n| {
+            return jsnum_str.to_string(a, n)
+        }
+        .boolean => |b| {
+            return a.concat(if (b) "true" else "false", "")
+        }
+        .big_int => |bi| {
+            return bi.string(a)
+        }
+        .none => {
+            @panic("Unhandled case in AnyToString")
+        }
+    }
+}
+
+fn is_truthy(v: Value) bool {
+    switch (v) {
+        .string => |s| {
+            return @len(s) != 0
+        }
+        .owned_string => |s| {
+            return @len(s) != 0
+        }
+        .number => |n| {
+            return @as(f64, n) != 0.0 and !n.is_nan()
+        }
+        .boolean => |b| {
+            return b
+        }
+        .big_int => |bi| {
+            return bi.negative or @len(bi.base10_value) != 0
+        }
+        .none => {
+            @panic("Unhandled case in IsTruthy")
+        }
+    }
+}

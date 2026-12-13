@@ -213,6 +213,443 @@ const Number = distinct f64 {
         }
         return @as(Number, f64_mod(@as(f64, self), @as(f64, d)))
     }
+
+    fn exponentiate(self: Number, exponent: Number) Number {
+        const b = @as(f64, self)
+        const e = @as(f64, exponent)
+        if (f64_is_nan(e)) {
+            return nan()
+        }
+        if (e == 0.0) {
+            return @as(Number, 1.0)
+        }
+        if (f64_is_nan(b)) {
+            return nan()
+        }
+        const ab = f64_abs(b)
+        const e_inf = f64_is_inf(e)
+        if (e_inf) {
+            if (ab == 1.0) {
+                return nan()
+            }
+            if (ab > 1.0) {
+                return if (e > 0.0) inf(1) else @as(Number, 0.0)
+            }
+            return if (e > 0.0) @as(Number, 0.0) else inf(1)
+        }
+        const is_odd_int = f64_is_odd_integer(e)
+        if (f64_is_inf(b)) {
+            if (b > 0.0) {
+                return if (e > 0.0) inf(1) else @as(Number, 0.0)
+            }
+            if (e > 0.0) {
+                return if (is_odd_int) inf(-1) else inf(1)
+            }
+            return if (is_odd_int) @as(Number, -0.0) else @as(Number, 0.0)
+        }
+        if (b == 0.0) {
+            const neg_zero = (@floatBits(b) & SIGN_BIT) != 0
+            if (e > 0.0) {
+                return if (neg_zero and is_odd_int) @as(Number, -0.0) else @as(Number, 0.0)
+            }
+            return if (neg_zero and is_odd_int) inf(-1) else inf(1)
+        }
+        const e_is_int = e == f64_trunc(e)
+        if (b < 0.0 and !e_is_int) {
+            return nan()
+        }
+        if (e == 0.5) {
+            return @as(Number, f64_sqrt(ab))
+        }
+        if (e == -0.5) {
+            return @as(Number, 1.0 / f64_sqrt(ab))
+        }
+        // Exact big-uint path matching Go's jsnum.Number.Exponentiate for
+        // integer base ** non-negative integer exponent whose result exceeds 53 bits.
+        if (b >= -9007199254740992.0 and b <= 9007199254740992.0 and b == f64_trunc(b) and
+            e >= 0.0 and e <= 1074.0 and e_is_int) {
+            const bi = @as(u64, ab)
+            const ei = @as(i64, e)
+            if (bi >= 2 and ei >= 2) {
+                const mag = e * (f64_ln(ab) / LN2)
+                if (mag > 53.0 and mag <= 1024.0) {
+                    const exact = f64_pow_exact_uint(bi, ei)
+                    const neg_res = b < 0.0 and is_odd_int
+                    return @as(Number, if (neg_res) -exact else exact)
+                }
+            }
+        }
+        if (e_is_int and e != 0.0 and f64_abs(e) <= 1074.0) {
+            const neg_res = b < 0.0 and is_odd_int
+            const r = f64_pow_int_scaled(ab, @as(i64, f64_abs(e)), e < 0.0)
+            return @as(Number, if (neg_res) -r else r)
+        }
+        const res = f64_exp(e * f64_ln(ab))
+        if (b < 0.0 and is_odd_int) {
+            return @as(Number, -res)
+        }
+        return @as(Number, res)
+    }
+}
+
+fn f64_is_odd_integer(x: f64) bool {
+    if (f64_is_non_finite(x)) {
+        return false
+    }
+    if (x != f64_trunc(x)) {
+        return false
+    }
+    const ax = f64_abs(x)
+    if (ax >= 9007199254740992.0) {
+        return false
+    }
+    return (@as(i64, ax) & 1) == 1
+}
+
+// Bit-exact IEEE-754 round-to-nearest-even sqrt for finite x > 0.
+fn f64_sqrt(x: f64) f64 {
+    if (x == 0.0 or f64_is_non_finite(x)) {
+        return x
+    }
+    const bits = @floatBits(x)
+    var k = @as(i64, (bits >> 52) & 0x7FF) - 1023
+    var mant_bits: u64 = bits & 0x000FFFFFFFFFFFFF
+    if (k == -1023) {
+        k = -1022
+        while (mant_bits < 0x0010000000000000) {
+            mant_bits = mant_bits << 1
+            k = k - 1
+        }
+    } else {
+        mant_bits = mant_bits | 0x0010000000000000
+    }
+    // Make exponent even: x = mant_bits * 2^(k - 52).
+    // If k is odd, double mant_bits and decrement k so mant_bits in [2^52, 2^54).
+    if ((k & 1) != 0) {
+        mant_bits = mant_bits << 1
+        k = k - 1
+    }
+    // Compute floor(sqrt(mant_bits * 2^54)) via 54-step digit-by-digit algorithm.
+    // Input bits: mant_bits occupies bits [107..54], bits [53..0] are 0.
+    // All intermediates fit in u64 (max trial < 2^56).
+    var rem: u64 = 0
+    var root: u64 = 0
+    var i: i64 = 0
+    while (i < 54) {
+        var pair: u64 = 0
+        if (i < 27) {
+            const shift = @as(u32, 52 - i * 2)
+            pair = (mant_bits >> shift) & 3
+        }
+        rem = (rem << 2) | pair
+        const trial = (root << 2) | 1
+        if (rem >= trial) {
+            rem = rem - trial
+            root = (root << 1) | 1
+        } else {
+            root = root << 1
+        }
+        i = i + 1
+    }
+    var q = root >> 1
+    const round_bit = root & 1
+    if (round_bit != 0 and (rem != 0 or (q & 1) != 0)) {
+        q = q + 1
+    }
+    return f64_scale2(@as(f64, q), k / 2 - 52)
+}
+
+// Normalized binary exponentiation: keeps mantissa in [1, 2) and binary exponent
+// separate so intermediate products never overflow or round into subnormals,
+// then applies reciprocation (for neg_exp) and a single final f64_scale2.
+fn f64_pow_int_scaled(base: f64, exp: i64, neg_exp: bool) f64 {
+    const bits = @floatBits(base)
+    var be = @as(i64, (bits >> 52) & 0x7FF) - 1023
+    var mant_bits: u64 = bits & 0x000FFFFFFFFFFFFF
+    if (be == -1023) {
+        be = -1022
+        while (mant_bits < 0x0010000000000000) {
+            mant_bits = mant_bits << 1
+            be = be - 1
+        }
+    } else {
+        mant_bits = mant_bits | 0x0010000000000000
+    }
+    var bm = @as(f64, mant_bits) * (1.0 / 4503599627370496.0)
+    var rm: f64 = 1.0
+    var re: i64 = 0
+    var e = exp
+    while (e > 0) {
+        if ((e & 1) != 0) {
+            rm = rm * bm
+            re = re + be
+            if (rm >= 2.0) {
+                rm = rm * 0.5
+                re = re + 1
+            }
+        }
+        e = e >> 1
+        if (e > 0) {
+            bm = bm * bm
+            be = be + be
+            if (bm >= 2.0) {
+                bm = bm * 0.5
+                be = be + 1
+            }
+        }
+    }
+    if (neg_exp) {
+        return f64_scale2(1.0 / rm, -re)
+    }
+    return f64_scale2(rm, re)
+}
+
+// Exact unsigned big-integer exponentiation (base ** exp) rounded to nearest-even f64.
+// Used when the exact result exceeds 53 bits and fits within IEEE-754 max float (< 2^1024).
+const BigUint = struct {
+    limbs: [36]u32
+    len: i64
+}
+
+fn big_uint_from_u64(v: u64) BigUint {
+    var r = BigUint{
+        .limbs = [_]u32{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+        .len = 0,
+    }
+    if (v == 0) {
+        return r
+    }
+    r.limbs[0] = @as(u32, v & 0xFFFFFFFF)
+    const hi = @as(u32, v >> 32)
+    if (hi != 0) {
+        r.limbs[1] = hi
+        r.len = 2
+    } else {
+        r.len = 1
+    }
+    return r
+}
+
+fn big_uint_mul(a: BigUint, b: BigUint) BigUint {
+    var r = BigUint{
+        .limbs = [_]u32{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+        .len = 0,
+    }
+    if (a.len == 0 or b.len == 0) {
+        return r
+    }
+    var i: i64 = 0
+    while (i < a.len) {
+        var carry: u64 = 0
+        const ai = @as(u64, a.limbs[i])
+        var j: i64 = 0
+        while (j < b.len) {
+            const idx = i + j
+            if (idx < 36) {
+                const prod = ai * @as(u64, b.limbs[j]) + @as(u64, r.limbs[idx]) + carry
+                r.limbs[idx] = @as(u32, prod & 0xFFFFFFFF)
+                carry = prod >> 32
+            } else {
+                carry = 0
+            }
+            j = j + 1
+        }
+        var k = i + b.len
+        while (carry != 0 and k < 36) {
+            const sum = @as(u64, r.limbs[k]) + carry
+            r.limbs[k] = @as(u32, sum & 0xFFFFFFFF)
+            carry = sum >> 32
+            k = k + 1
+        }
+        i = i + 1
+    }
+    var n = a.len + b.len
+    if (n > 36) {
+        n = 36
+    }
+    while (n > 0 and r.limbs[n - 1] == 0) {
+        n = n - 1
+    }
+    r.len = n
+    return r
+}
+
+fn big_uint_bit_len(a: BigUint) i64 {
+    if (a.len == 0) {
+        return 0
+    }
+    var top = a.limbs[a.len - 1]
+    var bits: i64 = (a.len - 1) * 32
+    while (top != 0) {
+        bits = bits + 1
+        top = top >> 1
+    }
+    return bits
+}
+
+fn big_uint_bit(a: BigUint, pos: i64) u64 {
+    if (pos < 0) {
+        return 0
+    }
+    const limb = pos / 32
+    if (limb >= a.len) {
+        return 0
+    }
+    return @as(u64, (a.limbs[limb] >> @as(u32, pos % 32)) & 1)
+}
+
+fn f64_pow_exact_uint(base: u64, exp: i64) f64 {
+    var result = big_uint_from_u64(1)
+    var b = big_uint_from_u64(base)
+    var e = exp
+    while (e > 0) {
+        if ((e & 1) != 0) {
+            result = big_uint_mul(result, b)
+        }
+        e = e >> 1
+        if (e > 0) {
+            b = big_uint_mul(b, b)
+        }
+    }
+    const blen = big_uint_bit_len(result)
+    if (blen == 0) {
+        return 0.0
+    }
+    if (blen > 1024) {
+        return @as(f64, inf(1))
+    }
+    // Extract top 53 bits and round-to-nearest-even.
+    const shift = blen - 53
+    var mant: u64 = 0
+    var i: i64 = 0
+    while (i < 53) {
+        const bit_pos = blen - 1 - i
+        mant = (mant << 1) | big_uint_bit(result, bit_pos)
+        i = i + 1
+    }
+    if (shift > 0) {
+        const round_bit = big_uint_bit(result, shift - 1)
+        var sticky: u64 = 0
+        var s: i64 = 0
+        while (s < shift - 1) {
+            if (big_uint_bit(result, s) != 0) {
+                sticky = 1
+                break
+            }
+            s = s + 1
+        }
+        if (round_bit != 0 and (sticky != 0 or (mant & 1) != 0)) {
+            mant = mant + 1
+        }
+    }
+    return f64_scale2(@as(f64, mant), shift)
+}
+
+// Multiply x by 2^k with at most one rounding into subnormal range.
+fn f64_scale2(x: f64, k: i64) f64 {
+    var res = x
+    var shift = k
+    while (shift >= 512) {
+        res = res * 1.3407807929942597e154
+        shift = shift - 512
+    }
+    while (shift <= -512) {
+        res = res * 7.458340731200207e-155
+        shift = shift + 512
+    }
+    if (shift > 0) {
+        var p: f64 = 1.0
+        var b: f64 = 2.0
+        var s = shift
+        while (s > 0) {
+            if ((s & 1) != 0) {
+                p = p * b
+            }
+            s = s >> 1
+            if (s > 0) {
+                b = b * b
+            }
+        }
+        res = res * p
+    } else if (shift < 0) {
+        var p: f64 = 1.0
+        var b: f64 = 0.5
+        var s = -shift
+        while (s > 0) {
+            if ((s & 1) != 0) {
+                p = p * b
+            }
+            s = s >> 1
+            if (s > 0) {
+                b = b * b
+            }
+        }
+        res = res * p
+    }
+    return res
+}
+
+const LN2: f64 = 0.693147180559945309417232121458176568
+const LN2_HI: f64 = 0.69314718036912381649017333984375
+const LN2_LO: f64 = 1.90821492927058770002e-10
+const SQRT2: f64 = 1.414213562373095048801688724209698079
+
+// Natural logarithm for finite x > 0.
+fn f64_ln(x: f64) f64 {
+    const bits = @floatBits(x)
+    var k = @as(i64, (bits >> 52) & 0x7FF) - 1023
+    var mant_bits: u64 = bits & 0x000FFFFFFFFFFFFF
+    if (k == -1023) {
+        k = -1022
+        while (mant_bits < 0x0010000000000000) {
+            mant_bits = mant_bits << 1
+            k = k - 1
+        }
+    } else {
+        mant_bits = mant_bits | 0x0010000000000000
+    }
+    // m in [1, 2)
+    var m = @as(f64, mant_bits) * (1.0 / 4503599627370496.0)
+    if (m > SQRT2) {
+        m = m * 0.5
+        k = k + 1
+    }
+    // ln(m) = 2 * (u + u^3/3 + u^5/5 + ...), |u| <= (sqrt(2)-1)/(sqrt(2)+1) ~= 0.1716
+    const u = (m - 1.0) / (m + 1.0)
+    const u2 = u * u
+    var term = u
+    var sum = u
+    var denom: f64 = 3.0
+    var i: i64 = 0
+    while (i < 12) {
+        term = term * u2
+        sum = sum + term / denom
+        denom = denom + 2.0
+        i = i + 1
+    }
+    return @as(f64, k) * LN2_HI + (@as(f64, k) * LN2_LO + 2.0 * sum)
+}
+
+// Exponential e^x for finite x.
+fn f64_exp(x: f64) f64 {
+    if (x > 709.782712893384) {
+        return @as(f64, inf(1))
+    }
+    if (x < -745.1332191019412) {
+        return 0.0
+    }
+    const kf = f64_floor(x / LN2 + 0.5)
+    const k = @as(i64, kf)
+    const r = (x - kf * LN2_HI) - kf * LN2_LO
+    var sum: f64 = 1.0
+    var term: f64 = 1.0
+    var i: i64 = 1
+    while (i <= 18) {
+        term = term * r / @as(f64, i)
+        sum = sum + term
+        i = i + 1
+    }
+    return f64_scale2(sum, k)
 }
 
 fn nan() Number {

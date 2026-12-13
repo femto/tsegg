@@ -1,0 +1,44 @@
+=== evaluate (skip=0)
+  [0] +42 => val=num(42) str=false other=false ext=false
+  [1] -42 => val=num(-42) str=false other=false ext=false
+  [2] ~5 => val=num(-6) str=false other=false ext=false
+  [3] 1 + 2 * 3 - 4 / 2 => val=num(5) str=false other=false ext=false
+  [4] 10 % 3 => val=num(1) str=false other=false ext=false
+  [5] 2 ** 10 => val=num(1024) str=false other=false ext=false
+  [6] (-2) ** 3 => val=num(-8) str=false other=false ext=false
+  [7] 9 ** 0.5 => val=num(3) str=false other=false ext=false
+  [8] 2 ** 0.5 => val=num(1.4142135623730951) str=false other=false ext=false
+  [9] 5 ** 33 => val=num(1.164153218269348e+23) str=false other=false ext=false
+  [10] 10 ** -2 => val=num(0.01) str=false other=false ext=false
+  [11] 0.1 ** -308 => val=num(9.999999999999667e+307) str=false other=false ext=false
+  [12] 2 ** -1023 => val=num(1.1125369292536007e-308) str=false other=false ext=false
+  [13] 2 ** -1024 => val=num(5.562684646268003e-309) str=false other=false ext=false
+  [14] 2 ** -1074.75 => val=num(5e-324) str=false other=false ext=false
+  [15] (1 | 2) & 3 ^ 5 => val=num(6) str=false other=false ext=false
+  [16] 1 << 4 => val=num(16) str=false other=false ext=false
+  [17] -16 >> 2 => val=num(-4) str=false other=false ext=false
+  [18] -1 >>> 0 => val=num(4294967295) str=false other=false ext=false
+  [19] ("a" + "b") + "c" => val=str("abc") str=true other=false ext=false
+  [20] "n=" + 42 => val=str("n=42") str=true other=false ext=false
+  [21] 1 + 2 + "x" => val=str("3x") str=true other=false ext=false
+  [22] `hello ${A} and ${B} and ${flag} and ${big}` => val=str("hello 10 and world and true and 12345678901234567890") str=true other=true ext=true
+  [23] `bad ${unknown}` => val=nil str=true other=false ext=false
+  [24] (1 + 2) => val=num(3) str=false other=false ext=false
+  [25] "one" as any => val=nil str=false other=false ext=false
+  [26] A + E.X => val=num(15) str=false other=true ext=true
+  [27] E["Y"] + "!" => val=str("elem!") str=true other=false ext=true
+  [28] 1 / 0 => val=num(Infinity) str=false other=false ext=false
+  [29] (-1) ** (1 / 0) => val=num(NaN) str=false other=false ext=false
+  [30] 0 ** 0 => val=num(1) str=false other=false ext=false
+=== evaluate (skip=OEKTypeAssertions)
+  "one" as any => val=str("one") str=true
+=== AnyToString & IsTruthy
+  str("") -> str="" truthy=false
+  str("abc") -> str="abc" truthy=true
+  num(0) -> str="0" truthy=false
+  num(NaN) -> str="NaN" truthy=false
+  num(3.5) -> str="3.5" truthy=true
+  bool(false) -> str="false" truthy=false
+  bool(true) -> str="true" truthy=true
+  bigint(0) -> str="0" truthy=false
+  bigint(-42) -> str="-42" truthy=true

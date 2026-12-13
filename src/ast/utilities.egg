@@ -1621,3 +1621,124 @@ fn is_dotted_name(f: g.AstStore, a: Allocator, node: g.NodeId) bool {
     }
     return false
 }
+
+fn is_function_like_declaration(f: g.AstStore, node: g.NodeId) bool {
+    return node != g.NODE_ID_NONE and is_function_like_declaration_kind(f.kind(node))
+}
+
+fn get_source_file_of_node(f: g.AstStore, node: g.NodeId) g.NodeId {
+    var cur = node
+    while (cur != g.NODE_ID_NONE and f.kind(cur) != k.KIND_SOURCE_FILE) {
+        cur = f.parent(cur)
+    }
+    return cur
+}
+
+fn has_static_modifier(f: g.AstStore, node: g.NodeId) bool {
+    return has_syntactic_modifier(f, node, mf.MODIFIER_FLAGS_STATIC)
+}
+
+fn is_declaration(f: g.AstStore, node: g.NodeId) bool {
+    if (node == g.NODE_ID_NONE) {
+        return false
+    }
+    if (f.kind(node) == k.KIND_TYPE_PARAMETER) {
+        return f.parent(node) != g.NODE_ID_NONE
+    }
+    return f.is_declaration_node(node)
+}
+
+fn is_module_or_enum_declaration(f: g.AstStore, node: g.NodeId) bool {
+    if (node == g.NODE_ID_NONE) {
+        return false
+    }
+    const kind = f.kind(node)
+    return kind == k.KIND_MODULE_DECLARATION or kind == k.KIND_ENUM_DECLARATION
+}
+
+fn is_const_type_reference(f: g.AstStore, node: g.NodeId) bool {
+    if (node == g.NODE_ID_NONE or !f.is_type_reference_node(node)) {
+        return false
+    }
+    const tr = f.type_reference_node(node)
+    return f.node_list_len(tr.type_arguments) == 0 and f.is_identifier(tr.type_name) and f.identifier(tr.type_name).text == "const"
+}
+
+fn is_const_assertion(f: g.AstStore, node: g.NodeId) bool {
+    if (node == g.NODE_ID_NONE) {
+        return false
+    }
+    switch (f.kind(node)) {
+        k.KIND_AS_EXPRESSION, k.KIND_TYPE_ASSERTION_EXPRESSION => {
+            return is_const_type_reference(f, hand.type_(f, node))
+        }
+        else => {}
+    }
+    return false
+}
+
+fn is_global_source_file(f: g.AstStore, node: g.NodeId) bool {
+    return node != g.NODE_ID_NONE and f.kind(node) == k.KIND_SOURCE_FILE and !is_external_or_common_js_module(f, node)
+}
+
+fn find_constructor_declaration(f: g.AstStore, node: g.NodeId) g.NodeId {
+    if (node == g.NODE_ID_NONE) {
+        return g.NODE_ID_NONE
+    }
+    const members = if (f.kind(node) == k.KIND_CLASS_DECLARATION) f.class_declaration(node).members else if (f.kind(node) == k.KIND_CLASS_EXPRESSION) f.class_expression(node).members else g.NODE_LIST_ID_NONE
+    const n = f.node_list_len(members)
+    var i: i64 = 0
+    while (i < n) {
+        const m = f.node_list_nodes(members)[i]
+        if (f.is_constructor_declaration(m) and node_is_present(f, f.constructor_declaration(m).body)) {
+            return m
+        }
+        i = i + 1
+    }
+    return g.NODE_ID_NONE
+}
+
+fn get_declaration_container(f: g.AstStore, node: g.NodeId) g.NodeId {
+    var cur = get_root_declaration(f, node)
+    while (cur != g.NODE_ID_NONE) {
+        switch (f.kind(cur)) {
+            k.KIND_VARIABLE_DECLARATION, k.KIND_VARIABLE_DECLARATION_LIST, k.KIND_IMPORT_SPECIFIER, k.KIND_NAMED_IMPORTS, k.KIND_NAMESPACE_IMPORT, k.KIND_IMPORT_CLAUSE => {
+                cur = f.parent(cur)
+            }
+            else => {
+                return f.parent(cur)
+            }
+        }
+    }
+    return g.NODE_ID_NONE
+}
+
+fn is_alias_symbol_declaration(f: g.AstStore, a: Allocator, node: g.NodeId) bool {
+    if (node == g.NODE_ID_NONE) {
+        return false
+    }
+    switch (f.kind(node)) {
+        k.KIND_IMPORT_EQUALS_DECLARATION, k.KIND_NAMESPACE_EXPORT_DECLARATION, k.KIND_NAMESPACE_IMPORT, k.KIND_NAMESPACE_EXPORT, k.KIND_IMPORT_SPECIFIER, k.KIND_EXPORT_SPECIFIER => {
+            return true
+        }
+        k.KIND_IMPORT_CLAUSE => {
+            return f.import_clause(node).name != g.NODE_ID_NONE
+        }
+        k.KIND_EXPORT_ASSIGNMENT => {
+            return expression_is_alias(f, a, f.export_assignment(node).expression)
+        }
+        k.KIND_VARIABLE_DECLARATION, k.KIND_BINDING_ELEMENT => {
+            return is_variable_declaration_initialized_to_require(f, node)
+        }
+        k.KIND_BINARY_EXPRESSION => {
+            switch (get_assignment_declaration_kind(f, a, node)) {
+                JS_DECLARATION_KIND_MODULE_EXPORTS, JS_DECLARATION_KIND_EXPORTS_PROPERTY => {
+                    return expression_is_alias(f, a, f.binary_expression(node).right)
+                }
+                else => {}
+            }
+        }
+        else => {}
+    }
+    return false
+}

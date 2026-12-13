@@ -233,6 +233,27 @@ const SymbolStore = struct {
         }
         return ast_util.modifier_flags(f, vd) & mf.MODIFIER_FLAGS_STATIC != 0
     }
+
+    fn get_declaration_of_kind(self: SymbolStore, f: g.AstStore, s: g.SymbolId, kind: k.Kind) g.NodeId {
+        if (s == SYMBOL_ID_NONE) {
+            return g.NODE_ID_NONE
+        }
+        for (self.declarations(s)) |d| {
+            if (f.kind(d) == kind) {
+                return d
+            }
+        }
+        return g.NODE_ID_NONE
+    }
+
+    fn is_non_local_alias(self: SymbolStore, s: g.SymbolId, excludes: sf.SymbolFlags) bool {
+        if (s == SYMBOL_ID_NONE) {
+            return false
+        }
+        const f = self.flags(s)
+        return (f & (sf.SYMBOL_FLAGS_ALIAS | excludes) == sf.SYMBOL_FLAGS_ALIAS) or
+            (f & sf.SYMBOL_FLAGS_ALIAS != 0 and f & sf.SYMBOL_FLAGS_ASSIGNMENT != 0)
+    }
 }
 
 fn new_symbol_store(a: Allocator) SymbolStore {

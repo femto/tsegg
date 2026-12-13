@@ -1,0 +1,174 @@
+// NameResolver and ReferenceResolver: test/binder_resolvers.expected is what
+// the Go code prints for the same cases (tools/goref.sh binder_resolvers).
+uses io, alloc
+
+const parser = @import("tsegg/parser/parser")
+const binder = @import("tsegg/binder/binder")
+const nr = @import("tsegg/binder/nameresolver")
+const rr = @import("tsegg/binder/referenceresolver")
+const ast = @import("tsegg/ast/ast_generated")
+const hand = @import("tsegg/ast/ast")
+const sym = @import("tsegg/ast/symbol")
+const sf = @import("tsegg/ast/symbolflags")
+const fl = @import("tsegg/ast/flow")
+const diag = @import("tsegg/ast/diagnostic")
+const k = @import("tsegg/ast/kind_generated")
+const parseoptions = @import("tsegg/ast/parseoptions")
+const scriptkind = @import("tsegg/core/scriptkind")
+const co = @import("tsegg/core/compileroptions")
+const msgs = @import("tsegg/diagnostics/diagnostics")
+const m = @import("tsegg/diagnostics/diagnostics_generated")
+const rooted_path = @import("tsegg/tspath/rooted_path")
+
+fn append_node(a: Allocator, f: ast.AstStore, inout buf: Buf(u8), n: ast.NodeId) void {
+    if (n == ast.NODE_ID_NONE) {
+        a.append_str(&buf, "nil")
+        return
+    }
+    a.append_str(&buf, f.kind(n).string(a))
+    a.append_str(&buf, "[")
+    a.append_int(&buf, f.pos(n))
+    a.append_str(&buf, ",")
+    a.append_int(&buf, f.end(n))
+    a.append_str(&buf, "]")
+}
+
+fn append_sym(a: Allocator, f: ast.AstStore, symbols: sym.SymbolStore, inout buf: Buf(u8), s: ast.SymbolId) void {
+    if (s == sym.SYMBOL_ID_NONE) {
+        a.append_str(&buf, "nil")
+        return
+    }
+    a.append_str(&buf, symbols.name(s))
+    a.append_str(&buf, "(flags=")
+    a.append_int(&buf, @as(i64, @as(u32, symbols.flags(s))))
+    a.append_str(&buf, ",vd=")
+    append_node(a, f, &buf, symbols.value_declaration(s))
+    a.append_str(&buf, ")")
+}
+
+fn collect_identifiers(a: Allocator, f: ast.AstStore, n: ast.NodeId, inout out: Buf(ast.NodeId)) void {
+    if (f.kind(n) == k.KIND_IDENTIFIER) {
+        a.push(&out, n)
+    }
+    var kids: Buf(ast.NodeId) = .empty
+    defer a.free(kids)
+    _ = f.for_each_child(n, fn(c: ast.NodeId) bool {
+        a.push(&kids, c)
+        return false
+    })
+    for (kids) |c| {
+        collect_identifiers(a, f, c, &out)
+    }
+}
+
+fn main(io: Io, a: Allocator) void {
+    var factory = ast.new_ast_store(a)
+    var symbols = sym.new_symbol_store(a)
+    var flows = fl.new_flow_store(a)
+    var diags = diag.new_diagnostic_store(a)
+
+    const src = "import { val } from \"./m\";\nimport type { TOnly } from \"./t\";\nexport const expVar = 1;\nexport function expFn() { return expVar; }\nexport default function defFn() { return defFn; }\nnamespace NS {\n  export let x = 1;\n  export function g() { return x + val; }\n}\nenum E { A = 1, B = A }\nfunction fn<T>(p: T): T {\n  const local = arguments;\n  const c = 1 as const;\n  const fe = function inner() { return inner; };\n  return p;\n}\ntype Unwrap<X> = X extends Promise<infer U> ? U : U;\nclass Box<T> {\n  static bad: T;\n  val: T;\n  [foo<T>()]() {}\n}\ntype UseTypeOnly = TOnly;\nconst refTypeOnly = TOnly;\n"
+
+    const opts = parseoptions.SourceFileParseOptions{
+        .file_name = @as(rooted_path.RootedFilePath, "/res.ts"),
+        .path_key = "",
+        .external_module_indicator_options = parseoptions.ExternalModuleIndicatorOptions{
+            .jsx = false,
+            .force = false,
+        },
+    }
+    const pr = parser.parse_source_file(a, factory, diags, opts, src, scriptkind.SCRIPT_KIND_TS)
+    factory = pr.factory
+    diags = pr.diags
+    const file = pr.file
+
+    const br = binder.bind_source_file(a, factory, symbols, flows, diags, file)
+    factory = br.factory
+    symbols = br.symbols
+    flows = br.flows
+    diags = br.diags
+
+    var idents: Buf(ast.NodeId) = .empty
+    defer a.free(idents)
+    collect_identifiers(a, factory, file, &idents)
+
+    var err_buf: Buf(u8) = .empty
+    defer a.free(err_buf)
+
+    var name_res = nr.new_name_resolver(co.empty_compiler_options())
+    var ref_res = rr.new_reference_resolver(co.empty_compiler_options(), rr.empty_reference_resolver_hooks())
+
+    io.print("=== NameResolver.Resolve (Value|Type|Namespace|Alias)")
+    const meaning = sf.SYMBOL_FLAGS_VALUE | sf.SYMBOL_FLAGS_TYPE | sf.SYMBOL_FLAGS_NAMESPACE | sf.SYMBOL_FLAGS_ALIAS
+    for (idents) |id| {
+        a.resize(&err_buf, 0, 0)
+        const s = name_res.resolve_with_error(a, factory, &symbols, id, hand.text(factory, a, id), meaning, m.CANNOT_FIND_NAME_0, false, false, fn(loc: ast.NodeId, msg: msgs.Message, args: []str) void {
+            if (@len(err_buf) > 0) {
+                a.append_str(&err_buf, "; ")
+            }
+            a.append_str(&err_buf, "err ")
+            a.append_int(&err_buf, @as(i64, msg.code()))
+            a.append_str(&err_buf, " at ")
+            append_node(a, factory, &err_buf, loc)
+        })
+        var line: Buf(u8) = .empty
+        defer a.free(line)
+        a.append_str(&line, "  ")
+        a.append_str(&line, hand.text(factory, a, id))
+        a.append_str(&line, "[")
+        a.append_int(&line, factory.pos(id))
+        a.append_str(&line, ",")
+        a.append_int(&line, factory.end(id))
+        a.append_str(&line, "] -> ")
+        append_sym(a, factory, symbols, &line, s)
+        if (@len(err_buf) > 0) {
+            a.append_str(&line, " ")
+            a.append_str(&line, err_buf)
+        }
+        io.print(line)
+    }
+
+    io.print("=== ReferenceResolver")
+    for (idents) |id| {
+        const ec0 = ref_res.get_referenced_export_container(a, factory, &symbols, id, false)
+        const ec1 = ref_res.get_referenced_export_container(a, factory, &symbols, id, true)
+        const imp = ref_res.get_referenced_import_declaration(a, factory, &symbols, id)
+        const vd = ref_res.get_referenced_value_declaration(a, factory, &symbols, id)
+        const vds = ref_res.get_referenced_value_declarations(a, factory, &symbols, id)
+        defer a.free(vds)
+        if (ec0 != ast.NODE_ID_NONE or ec1 != ast.NODE_ID_NONE or imp != ast.NODE_ID_NONE or vd != ast.NODE_ID_NONE or @len(vds) > 0) {
+            var line: Buf(u8) = .empty
+            defer a.free(line)
+            a.append_str(&line, "  ")
+            a.append_str(&line, hand.text(factory, a, id))
+            a.append_str(&line, "[")
+            a.append_int(&line, factory.pos(id))
+            a.append_str(&line, ",")
+            a.append_int(&line, factory.end(id))
+            a.append_str(&line, "] ec0=")
+            append_node(a, factory, &line, ec0)
+            a.append_str(&line, " ec1=")
+            append_node(a, factory, &line, ec1)
+            a.append_str(&line, " imp=")
+            append_node(a, factory, &line, imp)
+            a.append_str(&line, " vd=")
+            append_node(a, factory, &line, vd)
+            a.append_str(&line, " vds=[")
+            var vi: i64 = 0
+            while (vi < @len(vds)) {
+                if (vi > 0) {
+                    a.append_str(&line, ",")
+                }
+                append_node(a, factory, &line, vds[vi])
+                vi = vi + 1
+            }
+            a.append_str(&line, "]")
+            io.print(line)
+        }
+    }
+
+    factory.free(a)
+    symbols.free(a)
+    flows.free(a)
+    diags.free(a)
+}

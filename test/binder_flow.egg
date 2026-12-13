@@ -1,0 +1,281 @@
+// Control-flow graph produced by binder.BindSourceFile: test/binder_flow.expected
+// is what the Go code prints for the same cases (tools/goref.sh binder_flow).
+uses io, alloc
+
+const map = @import("std/map")
+const parser = @import("tsegg/parser/parser")
+const binder = @import("tsegg/binder/binder")
+const ast = @import("tsegg/ast/ast_generated")
+const nf = @import("tsegg/ast/nodeflags")
+const sym = @import("tsegg/ast/symbol")
+const fl = @import("tsegg/ast/flow")
+const diag = @import("tsegg/ast/diagnostic")
+const k = @import("tsegg/ast/kind_generated")
+const parseoptions = @import("tsegg/ast/parseoptions")
+const scriptkind = @import("tsegg/core/scriptkind")
+const rooted_path = @import("tsegg/tspath/rooted_path")
+
+const FlowDumper = struct {
+    a: Allocator
+    ids: map.HashMap(ast.FlowNodeId, i64)
+    order: Buf(ast.FlowNodeId)
+
+    fn free(sink self: FlowDumper) void {
+        self.a.free(self.ids)
+        self.a.free(self.order)
+    }
+
+    fn intern(inout self: FlowDumper, flows: fl.FlowStore, fn_id: ast.FlowNodeId) i64 {
+        if (fn_id == fl.FLOW_NODE_ID_NONE) {
+            return 0
+        }
+        if (self.ids.get(fn_id)) |id| {
+            return id
+        }
+        const id = @len(self.order) + 1
+        self.ids.put(self.a, fn_id, id)
+        self.a.push(&self.order, fn_id)
+        const fn_node = flows.get(fn_id)
+        if (fn_node.antecedent != fl.FLOW_NODE_ID_NONE) {
+            _ = self.intern(flows, fn_node.antecedent)
+        }
+        var cur = fn_node.antecedents
+        while (cur != fl.FLOW_LIST_ID_NONE) {
+            const entry = flows.list(cur)
+            _ = self.intern(flows, entry.flow)
+            cur = entry.next
+        }
+        if (fn_node.flags & fl.FLOW_FLAGS_REDUCE_LABEL != 0) {
+            const rl = flows.reduce_label(fn_id)
+            _ = self.intern(flows, rl.target)
+            var rcur = rl.antecedents
+            while (rcur != fl.FLOW_LIST_ID_NONE) {
+                const entry = flows.list(rcur)
+                _ = self.intern(flows, entry.flow)
+                rcur = entry.next
+            }
+        }
+        return id
+    }
+
+    fn visit(inout self: FlowDumper, io: Io, f: ast.AstStore, flows: fl.FlowStore, n: ast.NodeId) void {
+        var line: Buf(u8) = .empty
+        defer self.a.free(line)
+        var has_any = false
+
+        const fn_id = f.flow_node(n)
+        if (fn_id != fl.FLOW_NODE_ID_NONE) {
+            self.a.append_str(&line, " flow=F")
+            self.a.append_int(&line, self.intern(flows, fn_id))
+            has_any = true
+        }
+        const ef = f.end_flow_node(n)
+        if (ef != fl.FLOW_NODE_ID_NONE) {
+            self.a.append_str(&line, " endFlow=F")
+            self.a.append_int(&line, self.intern(flows, ef))
+            has_any = true
+        }
+        const rf = f.return_flow_node(n)
+        if (rf != fl.FLOW_NODE_ID_NONE) {
+            self.a.append_str(&line, " retFlow=F")
+            self.a.append_int(&line, self.intern(flows, rf))
+            has_any = true
+        }
+        const nk = f.kind(n)
+        if (nk == k.KIND_CASE_CLAUSE or nk == k.KIND_DEFAULT_CLAUSE) {
+            const ff = f.case_or_default_clause(n).fallthrough_flow_node
+            if (ff != fl.FLOW_NODE_ID_NONE) {
+                self.a.append_str(&line, " fallthrough=F")
+                self.a.append_int(&line, self.intern(flows, ff))
+                has_any = true
+            }
+        }
+        const flags = f.flags(n)
+        if (flags & nf.NODE_FLAGS_UNREACHABLE != 0) {
+            self.a.append_str(&line, " UNREACHABLE")
+            has_any = true
+        }
+        if (flags & nf.NODE_FLAGS_HAS_IMPLICIT_RETURN != 0) {
+            self.a.append_str(&line, " IMPLICIT_RETURN")
+            has_any = true
+        }
+        if (flags & nf.NODE_FLAGS_HAS_EXPLICIT_RETURN != 0) {
+            self.a.append_str(&line, " EXPLICIT_RETURN")
+            has_any = true
+        }
+
+        if (has_any) {
+            var out: Buf(u8) = .empty
+            defer self.a.free(out)
+            self.a.append_str(&out, "  ")
+            self.a.append_str(&out, nk.string(self.a))
+            self.a.append_str(&out, "[")
+            self.a.append_int(&out, f.pos(n))
+            self.a.append_str(&out, ",")
+            self.a.append_int(&out, f.end(n))
+            self.a.append_str(&out, "]")
+            self.a.append_str(&out, line)
+            io.print(out)
+        }
+
+        var kids: Buf(ast.NodeId) = .empty
+        defer self.a.free(kids)
+        _ = f.for_each_child(n, fn(c: ast.NodeId) bool {
+            self.a.push(&kids, c)
+            return false
+        })
+        for (kids) |c| {
+            self.visit(io, f, flows, c)
+        }
+    }
+
+    fn dump_graph(self: FlowDumper, io: Io, f: ast.AstStore, flows: fl.FlowStore) void {
+        var i: i64 = 0
+        while (i < @len(self.order)) {
+            const fn_id = self.order[i]
+            const fn_node = flows.get(fn_id)
+            var out: Buf(u8) = .empty
+            defer self.a.free(out)
+            self.a.append_str(&out, "  F")
+            self.a.append_int(&out, i + 1)
+            self.a.append_str(&out, ": flags=")
+            self.a.append_int(&out, @as(i64, @as(u32, fn_node.flags)))
+
+            if (fn_node.flags & fl.FLOW_FLAGS_SWITCH_CLAUSE != 0) {
+                const sc = flows.switch_clause(fn_id)
+                self.a.append_str(&out, " switch=")
+                self.a.append_str(&out, f.kind(sc.switch_statement).string(self.a))
+                self.a.append_str(&out, "[")
+                self.a.append_int(&out, f.pos(sc.switch_statement))
+                self.a.append_str(&out, ",")
+                self.a.append_int(&out, f.end(sc.switch_statement))
+                self.a.append_str(&out, "] clauses=[")
+                self.a.append_int(&out, @as(i64, sc.clause_start))
+                self.a.append_str(&out, ",")
+                self.a.append_int(&out, @as(i64, sc.clause_end))
+                self.a.append_str(&out, ")")
+            } else if (fn_node.flags & fl.FLOW_FLAGS_REDUCE_LABEL != 0) {
+                const rl = flows.reduce_label(fn_id)
+                self.a.append_str(&out, " reduce=F")
+                self.a.append_int(&out, self.ids.get(rl.target) orelse 0)
+                self.a.append_str(&out, "[")
+                var cur = rl.antecedents
+                var first = true
+                while (cur != fl.FLOW_LIST_ID_NONE) {
+                    const entry = flows.list(cur)
+                    if (!first) {
+                        self.a.append_str(&out, ",")
+                    }
+                    first = false
+                    self.a.append_str(&out, "F")
+                    self.a.append_int(&out, self.ids.get(entry.flow) orelse 0)
+                    cur = entry.next
+                }
+                self.a.append_str(&out, "]")
+            } else if (fn_node.node != ast.NODE_ID_NONE) {
+                self.a.append_str(&out, " node=")
+                self.a.append_str(&out, f.kind(fn_node.node).string(self.a))
+                self.a.append_str(&out, "[")
+                self.a.append_int(&out, f.pos(fn_node.node))
+                self.a.append_str(&out, ",")
+                self.a.append_int(&out, f.end(fn_node.node))
+                self.a.append_str(&out, "]")
+            }
+
+            if (fn_node.antecedent != fl.FLOW_NODE_ID_NONE) {
+                self.a.append_str(&out, " ant=F")
+                self.a.append_int(&out, self.ids.get(fn_node.antecedent) orelse 0)
+            }
+            if (fn_node.antecedents != fl.FLOW_LIST_ID_NONE) {
+                self.a.append_str(&out, " ants=[")
+                var cur = fn_node.antecedents
+                var first = true
+                while (cur != fl.FLOW_LIST_ID_NONE) {
+                    const entry = flows.list(cur)
+                    if (!first) {
+                        self.a.append_str(&out, ",")
+                    }
+                    first = false
+                    self.a.append_str(&out, "F")
+                    self.a.append_int(&out, self.ids.get(entry.flow) orelse 0)
+                    cur = entry.next
+                }
+                self.a.append_str(&out, "]")
+            }
+
+            io.print(out)
+            i = i + 1
+        }
+    }
+}
+
+const FlowCase = struct {
+    name: str
+    text: str
+}
+
+fn main(io: Io, a: Allocator) void {
+    var factory = ast.new_ast_store(a)
+    var symbols = sym.new_symbol_store(a)
+    var flows = fl.new_flow_store(a)
+    var diags = diag.new_diagnostic_store(a)
+
+    const cases = [_]FlowCase{
+        FlowCase{
+            .name = "if logical ternary negation",
+            .text = "function f(x: any, y: any) {\n  if (x && !y) { return x; } else { y = 1; }\n  const z = x || y ? x : (y ?? 2);\n  return z;\n}\n",
+        },
+        FlowCase{
+            .name = "loops labels break continue unreachable",
+            .text = "function loops(a: any, b: any) {\n  outer: while (a) {\n    if (b) break outer;\n    continue outer;\n    const dead = 1;\n  }\n  do { a = 1; } while (b);\n  for (let i = 0; i < 10; i++) { a = i; }\n  for (const k in a) { b = k; }\n  for (const v of b) { a = v; }\n  for ([a = 1] of b) { a; }\n  unused: { a = 2; }\n}\n",
+        },
+        FlowCase{
+            .name = "switch fallthrough and no default",
+            .text = "function sw(x: number) {\n  switch (x) {\n    case 1:\n    case 2:\n      x = 10;\n    case 3:\n      return x;\n  }\n  return x;\n}\n",
+        },
+        FlowCase{
+            .name = "try catch finally and iife",
+            .text = "function tcf(x: any) {\n  try {\n    x = 1;\n    if (x) return x;\n  } catch (e) {\n    x = 2;\n  } finally {\n    x = 3;\n  }\n  const r = (() => { x = 4; return x; })();\n  return r;\n}\nclass C {\n  x: number;\n  constructor() { this.x = 1; }\n  static { const s = 1; }\n}\n",
+        },
+        FlowCase{
+            .name = "mutations optional chain destructuring calls initializers",
+            .text = "declare function assert(v: any): asserts v;\nfunction mut(a: any, obj: any, arr: number[], p = (a = 1)) {\n  assert(a);\n  arr[0] = 1;\n  arr.push(2);\n  a ??= 3;\n  delete obj.k;\n  [a, obj.k] = [1, 2];\n  ({ k: a = 5 } = obj);\n  const v = obj?.a?.b;\n  return v;\n}\n",
+        },
+    }
+
+    for (cases) |tc| {
+        io.print("=== ", tc.name)
+        const opts = parseoptions.SourceFileParseOptions{
+            .file_name = @as(rooted_path.RootedFilePath, "/flow.ts"),
+            .path_key = "",
+            .external_module_indicator_options = parseoptions.ExternalModuleIndicatorOptions{
+                .jsx = false,
+                .force = false,
+            },
+        }
+        const pr = parser.parse_source_file(a, factory, diags, opts, tc.text, scriptkind.SCRIPT_KIND_TS)
+        factory = pr.factory
+        diags = pr.diags
+        const file = pr.file
+
+        const br = binder.bind_source_file(a, factory, symbols, flows, diags, file)
+        factory = br.factory
+        symbols = br.symbols
+        flows = br.flows
+        diags = br.diags
+
+        var dumper = FlowDumper{
+            .a = a,
+            .ids = map.HashMap(ast.FlowNodeId, i64).init(),
+            .order = .empty,
+        }
+        dumper.visit(io, factory, flows, file)
+        dumper.dump_graph(io, factory, flows)
+        dumper.free()
+    }
+
+    factory.free(a)
+    symbols.free(a)
+    flows.free(a)
+    diags.free(a)
+}

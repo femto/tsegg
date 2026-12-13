@@ -1457,3 +1457,167 @@ fn is_binding_pattern(f: g.AstStore, node: g.NodeId) bool {
     const kind = f.kind(node)
     return kind == k.KIND_OBJECT_BINDING_PATTERN or kind == k.KIND_ARRAY_BINDING_PATTERN
 }
+
+fn is_destructuring_assignment(f: g.AstStore, a: Allocator, node: g.NodeId) bool {
+    if (is_assignment_expression(f, a, node, true)) {
+        const kind = f.kind(f.binary_expression(node).left)
+        return kind == k.KIND_OBJECT_LITERAL_EXPRESSION or kind == k.KIND_ARRAY_LITERAL_EXPRESSION
+    }
+    return false
+}
+
+fn is_for_in_or_of_statement(f: g.AstStore, node: g.NodeId) bool {
+    if (node == g.NODE_ID_NONE) {
+        return false
+    }
+    const kind = f.kind(node)
+    return kind == k.KIND_FOR_IN_STATEMENT or kind == k.KIND_FOR_OF_STATEMENT
+}
+
+fn get_assignment_target(f: g.AstStore, node: g.NodeId) g.NodeId {
+    var cur = node
+    while (cur != g.NODE_ID_NONE) {
+        const parent = f.parent(cur)
+        if (parent == g.NODE_ID_NONE) {
+            return g.NODE_ID_NONE
+        }
+        switch (f.kind(parent)) {
+            k.KIND_BINARY_EXPRESSION => {
+                const bin = f.binary_expression(parent)
+                if (g.is_assignment_operator(f.kind(bin.operator_token)) and bin.left == cur) {
+                    return parent
+                }
+                return g.NODE_ID_NONE
+            }
+            k.KIND_PREFIX_UNARY_EXPRESSION => {
+                const op = f.prefix_unary_expression(parent).operator
+                if (op == k.KIND_PLUS_PLUS_TOKEN or op == k.KIND_MINUS_MINUS_TOKEN) {
+                    return parent
+                }
+                return g.NODE_ID_NONE
+            }
+            k.KIND_POSTFIX_UNARY_EXPRESSION => {
+                const op = f.postfix_unary_expression(parent).operator
+                if (op == k.KIND_PLUS_PLUS_TOKEN or op == k.KIND_MINUS_MINUS_TOKEN) {
+                    return parent
+                }
+                return g.NODE_ID_NONE
+            }
+            k.KIND_FOR_IN_STATEMENT, k.KIND_FOR_OF_STATEMENT => {
+                if (hand.initializer(f, parent) == cur) {
+                    return parent
+                }
+                return g.NODE_ID_NONE
+            }
+            k.KIND_PARENTHESIZED_EXPRESSION, k.KIND_ARRAY_LITERAL_EXPRESSION, k.KIND_SPREAD_ELEMENT, k.KIND_NON_NULL_EXPRESSION => {
+                cur = parent
+            }
+            k.KIND_SPREAD_ASSIGNMENT => {
+                cur = f.parent(parent)
+            }
+            k.KIND_SHORTHAND_PROPERTY_ASSIGNMENT => {
+                if (f.name(parent) != cur) {
+                    return g.NODE_ID_NONE
+                }
+                cur = f.parent(parent)
+            }
+            k.KIND_PROPERTY_ASSIGNMENT => {
+                if (f.name(parent) == cur) {
+                    return g.NODE_ID_NONE
+                }
+                cur = f.parent(parent)
+            }
+            else => {
+                return g.NODE_ID_NONE
+            }
+        }
+    }
+    return g.NODE_ID_NONE
+}
+
+fn is_assignment_target(f: g.AstStore, node: g.NodeId) bool {
+    return get_assignment_target(f, node) != g.NODE_ID_NONE
+}
+
+fn is_logical_binary_operator(token: k.Kind) bool {
+    return token == k.KIND_BAR_BAR_TOKEN or token == k.KIND_AMPERSAND_AMPERSAND_TOKEN
+}
+
+fn is_logical_or_coalescing_binary_operator(token: k.Kind) bool {
+    return is_logical_binary_operator(token) or token == k.KIND_QUESTION_QUESTION_TOKEN
+}
+
+fn is_logical_or_coalescing_binary_expression(f: g.AstStore, expr: g.NodeId) bool {
+    return expr != g.NODE_ID_NONE and f.is_binary_expression(expr) and is_logical_or_coalescing_binary_operator(f.kind(f.binary_expression(expr).operator_token))
+}
+
+fn is_logical_or_coalescing_assignment_expression(f: g.AstStore, expr: g.NodeId) bool {
+    return expr != g.NODE_ID_NONE and f.is_binary_expression(expr) and g.is_logical_or_coalescing_assignment_operator(f.kind(f.binary_expression(expr).operator_token))
+}
+
+fn is_logical_expression(f: g.AstStore, node: g.NodeId) bool {
+    var cur = node
+    while (cur != g.NODE_ID_NONE) {
+        if (f.kind(cur) == k.KIND_PARENTHESIZED_EXPRESSION) {
+            cur = f.parenthesized_expression(cur).expression
+        } else if (f.kind(cur) == k.KIND_PREFIX_UNARY_EXPRESSION and f.prefix_unary_expression(cur).operator == k.KIND_EXCLAMATION_TOKEN) {
+            cur = f.prefix_unary_expression(cur).operand
+        } else {
+            return is_logical_or_coalescing_binary_expression(f, cur)
+        }
+    }
+    return false
+}
+
+fn is_push_or_unshift_identifier(f: g.AstStore, node: g.NodeId) bool {
+    if (node == g.NODE_ID_NONE or !f.is_identifier(node)) {
+        return false
+    }
+    const text = f.identifier(node).text
+    return text == "push" or text == "unshift"
+}
+
+fn is_boolean_literal(f: g.AstStore, node: g.NodeId) bool {
+    if (node == g.NODE_ID_NONE) {
+        return false
+    }
+    const kind = f.kind(node)
+    return kind == k.KIND_TRUE_KEYWORD or kind == k.KIND_FALSE_KEYWORD
+}
+
+fn is_optional_chain_root(f: g.AstStore, node: g.NodeId) bool {
+    return is_optional_chain(f, node) and !f.is_non_null_expression(node) and hand.question_dot_token(f, node) != g.NODE_ID_NONE
+}
+
+fn is_outermost_optional_chain(f: g.AstStore, a: Allocator, node: g.NodeId) bool {
+    const parent = f.parent(node)
+    return parent == g.NODE_ID_NONE or
+        !is_optional_chain(f, parent) or
+        is_optional_chain_root(f, parent) or
+        node != hand.expression(f, a, parent)
+}
+
+fn is_expression_of_optional_chain_root(f: g.AstStore, a: Allocator, node: g.NodeId) bool {
+    const parent = f.parent(node)
+    return parent != g.NODE_ID_NONE and is_optional_chain_root(f, parent) and hand.expression(f, a, parent) == node
+}
+
+fn is_nullish_coalesce(f: g.AstStore, node: g.NodeId) bool {
+    return node != g.NODE_ID_NONE and f.kind(node) == k.KIND_BINARY_EXPRESSION and f.kind(f.binary_expression(node).operator_token) == k.KIND_QUESTION_QUESTION_TOKEN
+}
+
+fn is_dotted_name(f: g.AstStore, a: Allocator, node: g.NodeId) bool {
+    if (node == g.NODE_ID_NONE) {
+        return false
+    }
+    switch (f.kind(node)) {
+        k.KIND_IDENTIFIER, k.KIND_THIS_KEYWORD, k.KIND_SUPER_KEYWORD, k.KIND_META_PROPERTY => {
+            return true
+        }
+        k.KIND_PROPERTY_ACCESS_EXPRESSION, k.KIND_PARENTHESIZED_EXPRESSION => {
+            return is_dotted_name(f, a, hand.expression(f, a, node))
+        }
+        else => {}
+    }
+    return false
+}

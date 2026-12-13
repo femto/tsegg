@@ -294,7 +294,13 @@ const Number = distinct f64 {
                 const r = f64_scale2(1.0, exp_b * @as(i64, e))
                 return @as(Number, if (neg_res) -r else r)
             }
-            const r = f64_exp(e * f64_ln(ab))
+            const pos = f64_pow_int(ab, -@as(i64, e))
+            var r = 0.0
+            if (!f64_is_non_finite(pos) and pos != 0.0) {
+                r = 1.0 / pos
+            } else {
+                r = f64_exp(e * f64_ln(ab))
+            }
             return @as(Number, if (neg_res) -r else r)
         }
         const res = f64_exp(e * f64_ln(ab))

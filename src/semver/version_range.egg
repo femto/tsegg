@@ -1,0 +1,564 @@
+// Port of tsc/internal/semver/version_range.go.
+uses alloc
+
+const ver = @import("version.egg")
+const unicode = @import("../go/unicode.egg")
+const su = @import("../stringutil/util.egg")
+
+const ComparatorOperator = enum {
+    less_than
+    less_than_equal
+    equal
+    greater_than_equal
+    greater_than
+}
+
+fn comparator_operator_text(op: ComparatorOperator) str {
+    switch (op) {
+        .less_than => { return "<" }
+        .less_than_equal => { return "<=" }
+        .equal => { return "=" }
+        .greater_than_equal => { return ">=" }
+        .greater_than => { return ">" }
+    }
+}
+
+const VersionComparator = struct {
+    operator: ComparatorOperator
+    operand: ver.Version
+}
+
+const VersionRange = struct {
+    alternatives: Buf(Buf(VersionComparator))
+
+    fn free(sink self: VersionRange, a: Allocator) void {
+        a.free(self.alternatives)
+    }
+
+    fn string(self: VersionRange, a: Allocator) Buf(u8) {
+        var sb: Buf(u8) = .empty
+        format_disjunction(a, &sb, self.alternatives)
+        return sb
+    }
+
+    fn test_version(self: VersionRange, version: ver.Version) bool {
+        if (@len(self.alternatives) == 0) {
+            return true
+        }
+        var i: i64 = 0
+        while (i < @len(self.alternatives)) {
+            if (test_alternative(self.alternatives[i], version)) {
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+}
+
+fn format_disjunction(a: Allocator, inout sb: Buf(u8), alternatives: Buf(Buf(VersionComparator))) void {
+    const orig_len = @len(sb)
+    var i: i64 = 0
+    while (i < @len(alternatives)) {
+        if (i > 0) {
+            a.append_str(&sb, " || ")
+        }
+        format_alternative(a, &sb, alternatives[i])
+        i = i + 1
+    }
+    if (@len(sb) == orig_len) {
+        a.append_str(&sb, "*")
+    }
+}
+
+fn format_alternative(a: Allocator, inout sb: Buf(u8), comparators: Buf(VersionComparator)) void {
+    var i: i64 = 0
+    while (i < @len(comparators)) {
+        if (i > 0) {
+            a.push(&sb, ' ')
+        }
+        format_comparator(a, &sb, comparators[i])
+        i = i + 1
+    }
+}
+
+fn format_comparator(a: Allocator, inout sb: Buf(u8), comparator: VersionComparator) void {
+    a.append_str(&sb, comparator_operator_text(comparator.operator))
+    const vs = comparator.operand.string(a)
+    defer a.free(vs)
+    a.append_str(&sb, vs)
+}
+
+fn test_alternative(alternative: Buf(VersionComparator), version: ver.Version) bool {
+    var i: i64 = 0
+    while (i < @len(alternative)) {
+        if (!test_comparator(alternative[i], version)) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn test_comparator(comparator: VersionComparator, version: ver.Version) bool {
+    const cmp = version.compare(comparator.operand)
+    switch (comparator.operator) {
+        .less_than => { return cmp < 0 }
+        .less_than_equal => { return cmp <= 0 }
+        .equal => { return cmp == 0 }
+        .greater_than_equal => { return cmp >= 0 }
+        .greater_than => { return cmp > 0 }
+    }
+}
+
+const ParseVersionRangeResult = struct {
+    range: VersionRange
+    ok: bool
+
+    fn free(sink self: ParseVersionRangeResult, a: Allocator) void {
+        self.range.free(a)
+    }
+}
+
+fn try_parse_version_range(a: Allocator, text: str) ParseVersionRangeResult {
+    var alternatives: Buf(Buf(VersionComparator)) = .empty
+    const trimmed = trim_unicode_space(text)
+    const n = @len(trimmed)
+
+    var start: i64 = 0
+    while (true) {
+        var end = start
+        while (end + 1 < n and !(trimmed[end] == '|' and trimmed[end + 1] == '|')) {
+            end = end + 1
+        }
+        const hit_or = end + 1 < n and trimmed[end] == '|' and trimmed[end + 1] == '|'
+        if (!hit_or) {
+            end = n
+        }
+        const r = trim_unicode_space(trimmed[start..end])
+        if (@len(r) > 0) {
+            var comparators: Buf(VersionComparator) = .empty
+            const hm = match_hyphen(r)
+            if (hm.ok) {
+                if (!parse_hyphen(a, hm.left, hm.right, &comparators)) {
+                    a.free(comparators)
+                    a.free(alternatives)
+                    return ParseVersionRangeResult{ .range = VersionRange{ .alternatives = .empty }, .ok = false }
+                }
+            } else {
+                const rn = @len(r)
+                var pos: i64 = 0
+                while (pos < rn) {
+                    var seg_end = pos
+                    while (seg_end < rn and !is_re2_space(r[seg_end])) {
+                        seg_end = seg_end + 1
+                    }
+                    const simple = trim_unicode_space(r[pos..seg_end])
+                    const rm = match_range_simple(simple)
+                    if (!rm.ok) {
+                        a.free(comparators)
+                        a.free(alternatives)
+                        return ParseVersionRangeResult{ .range = VersionRange{ .alternatives = .empty }, .ok = false }
+                    }
+                    if (!parse_comparator(a, rm.op, rm.text, &comparators)) {
+                        a.free(comparators)
+                        a.free(alternatives)
+                        return ParseVersionRangeResult{ .range = VersionRange{ .alternatives = .empty }, .ok = false }
+                    }
+                    pos = seg_end
+                    while (pos < rn and is_re2_space(r[pos])) {
+                        pos = pos + 1
+                    }
+                }
+            }
+            a.push(&alternatives, comparators)
+        }
+        if (!hit_or) {
+            break
+        }
+        start = end + 2
+    }
+    return ParseVersionRangeResult{ .range = VersionRange{ .alternatives = alternatives }, .ok = true }
+}
+
+// Go RE2 \s character class: [\t\n\f\r ] (does NOT include vertical tab 0x0b).
+fn is_re2_space(c: u8) bool {
+    return c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == 0x0c
+}
+
+// Go strings.TrimSpace: trims all leading/trailing Unicode whitespace (unicode.IsSpace).
+fn trim_unicode_space(s: str) str {
+    var lo: i64 = 0
+    var hi: i64 = @len(s)
+    while (lo < hi) {
+        const d = su.decode_rune(s[lo..hi])
+        if (d.size == 0 or !unicode.is_space(d.r)) {
+            break
+        }
+        lo = lo + d.size
+    }
+    while (hi > lo) {
+        const d = su.decode_last_rune(s[lo..hi])
+        if (d.size == 0 or !unicode.is_space(d.r)) {
+            break
+        }
+        hi = hi - d.size
+    }
+    return s[lo..hi]
+}
+
+fn is_range_version_rune(r: i32) bool {
+    return ver.is_ident_or_dot_rune(r) or r == '+' or r == '*'
+}
+
+const HyphenMatch = struct {
+    left: str
+    right: str
+    ok: bool
+}
+
+// (?i)^\s*([a-z0-9-+.*]+)\s+-\s+([a-z0-9-+.*]+)\s*$
+fn match_hyphen(s: str) HyphenMatch {
+    const empty = HyphenMatch{ .left = "", .right = "", .ok = false }
+    const n = @len(s)
+    var pos: i64 = 0
+    while (pos < n and is_re2_space(s[pos])) {
+        pos = pos + 1
+    }
+    const left_start = pos
+    while (pos < n) {
+        const d = su.decode_rune(s[pos..])
+        if (d.size == 0 or !is_range_version_rune(d.r)) {
+            break
+        }
+        pos = pos + d.size
+    }
+    if (pos == left_start) {
+        return empty
+    }
+    const left = s[left_start..pos]
+    const ws1_start = pos
+    while (pos < n and is_re2_space(s[pos])) {
+        pos = pos + 1
+    }
+    if (pos == ws1_start or pos >= n or s[pos] != '-') {
+        return empty
+    }
+    pos = pos + 1
+    const ws2_start = pos
+    while (pos < n and is_re2_space(s[pos])) {
+        pos = pos + 1
+    }
+    if (pos == ws2_start) {
+        return empty
+    }
+    const right_start = pos
+    while (pos < n) {
+        const d = su.decode_rune(s[pos..])
+        if (d.size == 0 or !is_range_version_rune(d.r)) {
+            break
+        }
+        pos = pos + d.size
+    }
+    if (pos == right_start) {
+        return empty
+    }
+    const right = s[right_start..pos]
+    while (pos < n and is_re2_space(s[pos])) {
+        pos = pos + 1
+    }
+    if (pos != n) {
+        return empty
+    }
+    return HyphenMatch{ .left = left, .right = right, .ok = true }
+}
+
+const SimpleRangeMatch = struct {
+    op: str
+    text: str
+    ok: bool
+}
+
+// (?i)^([~^<>=]|<=|>=)?\s*([a-z0-9-+.*]+)$
+fn match_range_simple(s: str) SimpleRangeMatch {
+    const empty = SimpleRangeMatch{ .op = "", .text = "", .ok = false }
+    const n = @len(s)
+    var pos: i64 = 0
+    var op: str = ""
+    if (n >= 2 and ((s[0] == '<' and s[1] == '=') or (s[0] == '>' and s[1] == '='))) {
+        op = s[0..2]
+        pos = 2
+    } else if (n >= 1 and (s[0] == '~' or s[0] == '^' or s[0] == '<' or s[0] == '>' or s[0] == '=')) {
+        op = s[0..1]
+        pos = 1
+    }
+    while (pos < n and is_re2_space(s[pos])) {
+        pos = pos + 1
+    }
+    const text_start = pos
+    while (pos < n) {
+        const d = su.decode_rune(s[pos..])
+        if (d.size == 0 or !is_range_version_rune(d.r)) {
+            break
+        }
+        pos = pos + d.size
+    }
+    if (pos == text_start or pos != n) {
+        return empty
+    }
+    return SimpleRangeMatch{ .op = op, .text = s[text_start..pos], .ok = true }
+}
+
+fn parse_hyphen(a: Allocator, left: str, right: str, inout out: Buf(VersionComparator)) bool {
+    const left_res = parse_partial(left)
+    if (!left_res.ok) {
+        return false
+    }
+    const right_res = parse_partial(right)
+    if (!right_res.ok) {
+        return false
+    }
+    if (!is_wildcard(left_res.major_str)) {
+        a.push(&out, VersionComparator{
+            .operator = .greater_than_equal,
+            .operand = left_res.version,
+        })
+    }
+    if (!is_wildcard(right_res.major_str)) {
+        var op = ComparatorOperator.less_than_equal
+        var operand = right_res.version
+        if (is_wildcard(right_res.minor_str)) {
+            operand = operand.increment_major()
+            op = .less_than
+        } else if (is_wildcard(right_res.patch_str)) {
+            operand = operand.increment_minor()
+            op = .less_than
+        }
+        a.push(&out, VersionComparator{
+            .operator = op,
+            .operand = operand,
+        })
+    }
+    return true
+}
+
+const PartialVersion = struct {
+    version: ver.Version
+    major_str: str
+    minor_str: str
+    patch_str: str
+    ok: bool
+}
+
+fn scan_xr_part(text: str, start: i64) i64 {
+    const n = @len(text)
+    if (start >= n) {
+        return -1
+    }
+    const c = text[start]
+    if (c == 'x' or c == 'X' or c == '*' or c == '0') {
+        return start + 1
+    }
+    if (c >= '1' and c <= '9') {
+        var i = start + 1
+        while (i < n and ver.is_ascii_digit(text[i])) {
+            i = i + 1
+        }
+        return i
+    }
+    return -1
+}
+
+// (?i)^([x*0]|[1-9]\d*)(?:\.([x*0]|[1-9]\d*)(?:\.([x*0]|[1-9]\d*)(?:-([a-z0-9-.]+))?(?:\+([a-z0-9-.]+))?)?)?$
+fn parse_partial(text: str) PartialVersion {
+    const empty = PartialVersion{
+        .version = ver.Version{ .major = 0, .minor = 0, .patch = 0, .prerelease = "", .build = "" },
+        .major_str = "",
+        .minor_str = "",
+        .patch_str = "",
+        .ok = false,
+    }
+    const n = @len(text)
+    const major_end = scan_xr_part(text, 0)
+    if (major_end < 0) {
+        return empty
+    }
+    const major_str = text[0..major_end]
+    var minor_str: str = ""
+    var patch_str: str = ""
+    var prerelease_str: str = ""
+    var build_str: str = ""
+
+    var pos = major_end
+    if (pos < n) {
+        if (text[pos] != '.') {
+            return empty
+        }
+        pos = pos + 1
+        const minor_end = scan_xr_part(text, pos)
+        if (minor_end < 0) {
+            return empty
+        }
+        minor_str = text[pos..minor_end]
+        pos = minor_end
+        if (pos < n) {
+            if (text[pos] != '.') {
+                return empty
+            }
+            pos = pos + 1
+            const patch_end = scan_xr_part(text, pos)
+            if (patch_end < 0) {
+                return empty
+            }
+            patch_str = text[pos..patch_end]
+            pos = patch_end
+            if (pos < n and text[pos] == '-') {
+                pos = pos + 1
+                const pre_start = pos
+                while (pos < n) {
+                    const d = su.decode_rune(text[pos..])
+                    if (d.size == 0 or !ver.is_ident_or_dot_rune(d.r)) {
+                        break
+                    }
+                    pos = pos + d.size
+                }
+                if (pos == pre_start) {
+                    return empty
+                }
+                prerelease_str = text[pre_start..pos]
+            }
+            if (pos < n and text[pos] == '+') {
+                pos = pos + 1
+                const bld_start = pos
+                while (pos < n) {
+                    const d = su.decode_rune(text[pos..])
+                    if (d.size == 0 or !ver.is_ident_or_dot_rune(d.r)) {
+                        break
+                    }
+                    pos = pos + d.size
+                }
+                if (pos == bld_start) {
+                    return empty
+                }
+                build_str = text[bld_start..pos]
+            }
+            if (pos != n) {
+                return empty
+            }
+        }
+    }
+
+    if (@len(minor_str) == 0) {
+        minor_str = "*"
+    }
+    if (@len(patch_str) == 0) {
+        patch_str = "*"
+    }
+
+    var major_num: u32 = 0
+    var minor_num: u32 = 0
+    var patch_num: u32 = 0
+
+    if (!is_wildcard(major_str)) {
+        const maj = ver.get_uint_component(major_str)
+        if (!maj.ok) {
+            return empty
+        }
+        major_num = maj.val
+        if (!is_wildcard(minor_str)) {
+            const min = ver.get_uint_component(minor_str)
+            if (!min.ok) {
+                return empty
+            }
+            minor_num = min.val
+            if (!is_wildcard(patch_str)) {
+                const pat = ver.get_uint_component(patch_str)
+                if (!pat.ok) {
+                    return empty
+                }
+                patch_num = pat.val
+            }
+        }
+    }
+
+    return PartialVersion{
+        .version = ver.Version{
+            .major = major_num,
+            .minor = minor_num,
+            .patch = patch_num,
+            .prerelease = prerelease_str,
+            .build = build_str,
+        },
+        .major_str = major_str,
+        .minor_str = minor_str,
+        .patch_str = patch_str,
+        .ok = true,
+    }
+}
+
+fn parse_comparator(a: Allocator, op: str, text: str, inout out: Buf(VersionComparator)) bool {
+    const result = parse_partial(text)
+    if (!result.ok) {
+        return false
+    }
+    if (!is_wildcard(result.major_str)) {
+        if (op == "~") {
+            const second_version = if (is_wildcard(result.minor_str)) result.version.increment_major() else result.version.increment_minor()
+            a.push(&out, VersionComparator{ .operator = .greater_than_equal, .operand = result.version })
+            a.push(&out, VersionComparator{ .operator = .less_than, .operand = second_version })
+        } else if (op == "^") {
+            var second_version = result.version
+            if (result.version.major > 0 or is_wildcard(result.minor_str)) {
+                second_version = result.version.increment_major()
+            } else if (result.version.minor > 0 or is_wildcard(result.patch_str)) {
+                second_version = result.version.increment_minor()
+            } else {
+                second_version = result.version.increment_patch()
+            }
+            a.push(&out, VersionComparator{ .operator = .greater_than_equal, .operand = result.version })
+            a.push(&out, VersionComparator{ .operator = .less_than, .operand = second_version })
+        } else if (op == "<" or op == ">=") {
+            var version = result.version
+            if (is_wildcard(result.minor_str) or is_wildcard(result.patch_str)) {
+                version.prerelease = "0"
+            }
+            const cop = if (op == "<") ComparatorOperator.less_than else ComparatorOperator.greater_than_equal
+            a.push(&out, VersionComparator{ .operator = cop, .operand = version })
+        } else if (op == "<=" or op == ">") {
+            var version = result.version
+            var cop = if (op == "<=") ComparatorOperator.less_than_equal else ComparatorOperator.greater_than
+            if (is_wildcard(result.minor_str)) {
+                cop = if (op == "<=") ComparatorOperator.less_than else ComparatorOperator.greater_than_equal
+                version = version.increment_major()
+                version.prerelease = "0"
+            } else if (is_wildcard(result.patch_str)) {
+                cop = if (op == "<=") ComparatorOperator.less_than else ComparatorOperator.greater_than_equal
+                version = version.increment_minor()
+                version.prerelease = "0"
+            }
+            a.push(&out, VersionComparator{ .operator = cop, .operand = version })
+        } else if (op == "=" or op == "") {
+            if (is_wildcard(result.minor_str) or is_wildcard(result.patch_str)) {
+                var first_version = result.version
+                first_version.prerelease = "0"
+                var second_version = if (is_wildcard(result.minor_str)) result.version.increment_major() else result.version.increment_minor()
+                second_version.prerelease = "0"
+                a.push(&out, VersionComparator{ .operator = .greater_than_equal, .operand = first_version })
+                a.push(&out, VersionComparator{ .operator = .less_than, .operand = second_version })
+            } else {
+                a.push(&out, VersionComparator{ .operator = .equal, .operand = result.version })
+            }
+        } else {
+            @panic("Unexpected operator")
+        }
+    } else {
+        if (op == "<" or op == ">") {
+            a.push(&out, VersionComparator{ .operator = .less_than, .operand = ver.version_zero() })
+        }
+    }
+    return true
+}
+
+fn is_wildcard(text: str) bool {
+    return text == "*" or text == "x" or text == "X"
+}

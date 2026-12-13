@@ -1,0 +1,173 @@
+// semver: test/semver.expected is what the Go code prints for the same cases
+// (tools/goref.sh semver).
+uses io, alloc
+
+const ver = @import("tsegg/semver/version")
+const vr = @import("tsegg/semver/version_range")
+
+fn main(io: Io, a: Allocator) void {
+    io.print("=== TryParseVersion")
+    const parse_inputs = [_]str{
+        "1",
+        "1.2",
+        "1.2.3",
+        "0.0.0-0",
+        "1.2.3-alpha.1",
+        "1.2.3-0.3.7",
+        "1.2.3+build.123",
+        "1.2.3-beta.11+exp.sha.5114f85",
+        "1.2.3-x-y-z.--",
+        "1.2.3-\xE2\x84\xAA",
+        "1.2.3+\xC5\xBF",
+        "",
+        "01.2.3",
+        "1.02.3",
+        "1.2.03",
+        "1.2.3-",
+        "1.2.3+",
+        "1.2.3-01",
+        "1.2.3-a..b",
+        "1.2.3+a..b",
+        "99999999999.0.0",
+        "1.2.3.4",
+        "v1.2.3",
+    }
+    for (parse_inputs) |s| {
+        const r = ver.try_parse_version(s)
+        var line: Buf(u8) = .empty
+        defer a.free(line)
+        a.append_str(&line, "  \"")
+        a.append_str(&line, s)
+        a.append_str(&line, "\" -> ")
+        if (!r.ok) {
+            a.append_str(&line, "err")
+        } else {
+            const vs = r.version.string(a)
+            defer a.free(vs)
+            a.append_str(&line, vs)
+        }
+        io.print(line)
+    }
+
+    io.print("=== Version.Compare")
+    const cmp_left = [_]str{
+        "1.0.0",
+        "1.0.0+a",
+        "1.0.0-alpha",
+        "1.0.0-alpha",
+        "1.0.0-alpha.1",
+        "1.0.0-alpha.beta",
+        "1.0.0-beta",
+        "1.0.0-beta.2",
+        "1.0.0-beta.11",
+        "1.0.0-rc.1",
+        "1.0.0-999999999999",
+        "1.0.0-999999999999",
+        "2.0.0",
+    }
+    const cmp_right = [_]str{
+        "1.0.0",
+        "1.0.0+b",
+        "1.0.0",
+        "1.0.0-alpha.1",
+        "1.0.0-alpha.beta",
+        "1.0.0-beta",
+        "1.0.0-beta.2",
+        "1.0.0-beta.11",
+        "1.0.0-rc.1",
+        "1.0.0",
+        "1.0.0-1000000000000",
+        "1.0.0-999999999998",
+        "1.9.9",
+    }
+    var ci: i64 = 0
+    while (ci < @len(cmp_left)) {
+        const va = ver.must_parse(cmp_left[ci])
+        const vb = ver.must_parse(cmp_right[ci])
+        var line: Buf(u8) = .empty
+        defer a.free(line)
+        a.append_str(&line, "  cmp(")
+        a.append_str(&line, cmp_left[ci])
+        a.append_str(&line, ", ")
+        a.append_str(&line, cmp_right[ci])
+        a.append_str(&line, ") = ")
+        a.append_int(&line, va.compare(vb))
+        io.print(line)
+        ci = ci + 1
+    }
+
+    io.print("=== TryParseVersionRange & Test")
+    const range_inputs = [_]str{
+        "*",
+        "",
+        "x",
+        "1.x",
+        "1.2.x",
+        "=1.2.3",
+        "<1.2.3",
+        "<=1.2.3",
+        ">1.2.3",
+        ">=1.2.3",
+        "<1.2",
+        "<=1.2",
+        ">1.2",
+        ">=1.2",
+        "<*",
+        ">*",
+        "~1",
+        "~1.2",
+        "~1.2.3",
+        "^0.0.3",
+        "^0.2.3",
+        "^1.2.3",
+        "^0.x",
+        "^0.0.x",
+        "1.2.3 - 2.3.4",
+        "1.2 - 2.3.4",
+        "1.2.3 - 2.3",
+        "1.2.3 - 2",
+        "* - 2.0.0",
+        "1.0.0 - *",
+        ">=1.0.0 <2.0.0 || >=3.0.0",
+        "|| 1.2.3 ||",
+        ">= 1.2.3",
+        "1.2.3 -",
+        "foo",
+        "1.2.3 - 2.3.4 - 3.4.5",
+        "\xC2\xA01.2.3",
+        "1.2.3\x0B<2.0.0",
+        "1.2.3-\xE2\x84\xAA",
+        "^4294967295.0.0",
+    }
+    const test_vers = [_]ver.Version{
+        ver.must_parse("0.0.3"),
+        ver.must_parse("0.2.5"),
+        ver.must_parse("1.2.0-0"),
+        ver.must_parse("1.2.3"),
+        ver.must_parse("1.5.0"),
+        ver.must_parse("2.3.4"),
+        ver.must_parse("3.1.0"),
+    }
+    for (range_inputs) |s| {
+        const r = vr.try_parse_version_range(a, s)
+        defer r.free(a)
+        var line: Buf(u8) = .empty
+        defer a.free(line)
+        a.append_str(&line, "  \"")
+        a.append_str(&line, s)
+        a.append_str(&line, "\" -> ")
+        if (!r.ok) {
+            a.append_str(&line, "invalid")
+        } else {
+            const rs = r.range.string(a)
+            defer a.free(rs)
+            a.append_str(&line, "\"")
+            a.append_str(&line, rs)
+            a.append_str(&line, "\" mask=")
+            for (test_vers) |tv| {
+                a.push(&line, if (r.range.test_version(tv)) '1' else '0')
+            }
+        }
+        io.print(line)
+    }
+}

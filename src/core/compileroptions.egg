@@ -1,0 +1,66 @@
+// Port of tsc/internal/core/compileroptions.go (subset needed by binder/resolvers;
+// will be extended as checker/compiler options are ported).
+
+const st = @import("scripttarget.egg")
+const mk = @import("modulekind.egg")
+const ts = @import("tristate.egg")
+
+const CompilerOptions = struct {
+    target: st.ScriptTarget
+    module: mk.ModuleKind
+    isolated_modules: ts.Tristate
+    verbatim_module_syntax: ts.Tristate
+    use_define_for_class_fields: ts.Tristate
+
+    fn get_emit_script_target(self: CompilerOptions) st.ScriptTarget {
+        if (self.target != st.SCRIPT_TARGET_NONE) {
+            return self.target
+        }
+        return st.SCRIPT_TARGET_LATEST_STANDARD
+    }
+
+    fn get_emit_module_kind(self: CompilerOptions) mk.ModuleKind {
+        if (self.module != mk.MODULE_KIND_NONE) {
+            return self.module
+        }
+        const target = self.get_emit_script_target()
+        if (target == st.SCRIPT_TARGET_ESNEXT) {
+            return mk.MODULE_KIND_ES_NEXT
+        }
+        if (target >= st.SCRIPT_TARGET_ES2022) {
+            return mk.MODULE_KIND_ES2022
+        }
+        if (target >= st.SCRIPT_TARGET_ES2020) {
+            return mk.MODULE_KIND_ES2020
+        }
+        if (target >= st.SCRIPT_TARGET_ES2015) {
+            return mk.MODULE_KIND_ES2015
+        }
+        return mk.MODULE_KIND_COMMON_JS
+    }
+
+    fn get_isolated_modules(self: CompilerOptions) bool {
+        return self.isolated_modules == ts.TS_TRUE or self.verbatim_module_syntax == ts.TS_TRUE
+    }
+
+    fn get_emit_standard_class_fields(self: CompilerOptions) bool {
+        return self.use_define_for_class_fields != ts.TS_FALSE and self.get_emit_script_target() >= st.SCRIPT_TARGET_ES2022
+    }
+
+    fn get_use_define_for_class_fields(self: CompilerOptions) bool {
+        if (self.use_define_for_class_fields == ts.TS_UNKNOWN) {
+            return self.get_emit_script_target() >= st.SCRIPT_TARGET_ES2022
+        }
+        return self.use_define_for_class_fields == ts.TS_TRUE
+    }
+}
+
+fn empty_compiler_options() CompilerOptions {
+    return CompilerOptions{
+        .target = st.SCRIPT_TARGET_NONE,
+        .module = mk.MODULE_KIND_NONE,
+        .isolated_modules = ts.TS_UNKNOWN,
+        .verbatim_module_syntax = ts.TS_UNKNOWN,
+        .use_define_for_class_fields = ts.TS_UNKNOWN,
+    }
+}

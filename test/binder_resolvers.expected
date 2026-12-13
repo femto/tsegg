@@ -1,0 +1,76 @@
+=== NameResolver.Resolve (Value|Type|Namespace|Alias)
+  val[8,12] -> val(flags=2097152,vd=nil)
+  TOnly[40,46] -> TOnly(flags=2097152,vd=nil)
+  expVar[73,80] -> expVar(flags=2,vd=KindVariableDeclaration[73,84])
+  expFn[101,107] -> expFn(flags=16,vd=KindFunctionDeclaration[85,128])
+  expVar[118,125] -> expVar(flags=2,vd=KindVariableDeclaration[73,84])
+  defFn[152,158] -> default(flags=16,vd=KindFunctionDeclaration[128,178])
+  defFn[169,175] -> default(flags=16,vd=KindFunctionDeclaration[128,178])
+  NS[188,191] -> NS(flags=512,vd=KindModuleDeclaration[178,257])
+  x[206,208] -> x(flags=2,vd=KindVariableDeclaration[206,212])
+  g[231,233] -> g(flags=16,vd=KindFunctionDeclaration[213,255])
+  x[244,246] -> x(flags=2,vd=KindVariableDeclaration[206,212])
+  val[248,252] -> val(flags=2097152,vd=nil)
+  E[262,264] -> E(flags=256,vd=KindEnumDeclaration[257,281])
+  A[266,268] -> A(flags=8,vd=KindEnumMember[266,272])
+  B[273,275] -> B(flags=8,vd=KindEnumMember[273,279])
+  A[277,279] -> A(flags=8,vd=KindEnumMember[266,272])
+  fn[290,293] -> fn(flags=16,vd=KindFunctionDeclaration[281,421])
+  T[294,295] -> T(flags=262144,vd=nil)
+  p[297,298] -> p(flags=1,vd=KindParameter[297,301])
+  T[299,301] -> T(flags=262144,vd=nil)
+  T[303,305] -> T(flags=262144,vd=nil)
+  local[315,321] -> local(flags=2,vd=KindVariableDeclaration[315,333])
+  arguments[323,333] -> arguments(flags=33554436,vd=nil)
+  c[342,344] -> c(flags=2,vd=KindVariableDeclaration[342,357])
+  const[351,357] -> nil
+  fe[366,369] -> fe(flags=2,vd=KindVariableDeclaration[366,406])
+  inner[380,386] -> inner(flags=16,vd=KindFunctionExpression[371,406])
+  inner[397,403] -> inner(flags=16,vd=KindFunctionExpression[371,406])
+  p[416,418] -> p(flags=1,vd=KindParameter[297,301])
+  Unwrap[426,433] -> Unwrap(flags=524288,vd=nil)
+  X[434,435] -> X(flags=262144,vd=nil)
+  X[438,440] -> X(flags=262144,vd=nil)
+  Promise[448,456] -> nil
+  U[462,464] -> U(flags=262144,vd=nil)
+  U[467,469] -> U(flags=262144,vd=nil)
+  U[471,473] -> nil
+  Box[480,484] -> Box(flags=32,vd=KindClassDeclaration[474,536])
+  T[485,486] -> T(flags=262144,vd=nil)
+  bad[498,502] -> nil
+  T[503,505] -> nil err 2302 at KindIdentifier[503,505]
+  val[506,512] -> val(flags=2097152,vd=nil)
+  T[513,515] -> T(flags=262144,vd=nil)
+  foo[520,523] -> nil
+  T[524,525] -> nil err 2467 at KindIdentifier[524,525]
+  UseTypeOnly[541,553] -> UseTypeOnly(flags=524288,vd=nil)
+  TOnly[555,561] -> TOnly(flags=2097152,vd=nil)
+  refTypeOnly[568,580] -> refTypeOnly(flags=2,vd=KindVariableDeclaration[568,588])
+  TOnly[582,588] -> TOnly(flags=2097152,vd=nil)
+=== ReferenceResolver
+  val[8,12] ec0=nil ec1=nil imp=KindImportSpecifier[8,12] vd=nil vds=[]
+  expVar[73,80] ec0=KindSourceFile[0,590] ec1=KindSourceFile[0,590] imp=nil vd=KindVariableDeclaration[73,84] vds=[KindVariableDeclaration[73,84]]
+  expFn[101,107] ec0=nil ec1=KindSourceFile[0,590] imp=nil vd=KindFunctionDeclaration[85,128] vds=[KindFunctionDeclaration[85,128]]
+  expVar[118,125] ec0=KindSourceFile[0,590] ec1=KindSourceFile[0,590] imp=nil vd=KindVariableDeclaration[73,84] vds=[KindVariableDeclaration[73,84]]
+  defFn[152,158] ec0=nil ec1=KindSourceFile[0,590] imp=nil vd=KindFunctionDeclaration[128,178] vds=[KindFunctionDeclaration[128,178]]
+  defFn[169,175] ec0=nil ec1=KindSourceFile[0,590] imp=nil vd=KindFunctionDeclaration[128,178] vds=[KindFunctionDeclaration[128,178]]
+  NS[188,191] ec0=nil ec1=nil imp=nil vd=KindModuleDeclaration[178,257] vds=[KindModuleDeclaration[178,257]]
+  x[206,208] ec0=KindModuleDeclaration[178,257] ec1=KindModuleDeclaration[178,257] imp=nil vd=KindVariableDeclaration[206,212] vds=[KindVariableDeclaration[206,212]]
+  g[231,233] ec0=nil ec1=KindModuleDeclaration[178,257] imp=nil vd=KindFunctionDeclaration[213,255] vds=[KindFunctionDeclaration[213,255]]
+  x[244,246] ec0=KindModuleDeclaration[178,257] ec1=KindModuleDeclaration[178,257] imp=nil vd=KindVariableDeclaration[206,212] vds=[KindVariableDeclaration[206,212]]
+  val[248,252] ec0=nil ec1=nil imp=KindImportSpecifier[8,12] vd=nil vds=[]
+  E[262,264] ec0=nil ec1=nil imp=nil vd=KindEnumDeclaration[257,281] vds=[KindEnumDeclaration[257,281]]
+  A[266,268] ec0=KindEnumDeclaration[257,281] ec1=KindEnumDeclaration[257,281] imp=nil vd=KindEnumMember[266,272] vds=[KindEnumMember[266,272]]
+  B[273,275] ec0=KindEnumDeclaration[257,281] ec1=KindEnumDeclaration[257,281] imp=nil vd=KindEnumMember[273,279] vds=[KindEnumMember[273,279]]
+  A[277,279] ec0=KindEnumDeclaration[257,281] ec1=KindEnumDeclaration[257,281] imp=nil vd=KindEnumMember[266,272] vds=[KindEnumMember[266,272]]
+  fn[290,293] ec0=nil ec1=nil imp=nil vd=KindFunctionDeclaration[281,421] vds=[KindFunctionDeclaration[281,421]]
+  p[297,298] ec0=nil ec1=nil imp=nil vd=KindParameter[297,301] vds=[KindParameter[297,301]]
+  local[315,321] ec0=nil ec1=nil imp=nil vd=KindVariableDeclaration[315,333] vds=[KindVariableDeclaration[315,333]]
+  c[342,344] ec0=nil ec1=nil imp=nil vd=KindVariableDeclaration[342,357] vds=[KindVariableDeclaration[342,357]]
+  fe[366,369] ec0=nil ec1=nil imp=nil vd=KindVariableDeclaration[366,406] vds=[KindVariableDeclaration[366,406]]
+  inner[380,386] ec0=nil ec1=nil imp=nil vd=KindFunctionExpression[371,406] vds=[KindFunctionExpression[371,406]]
+  inner[397,403] ec0=nil ec1=nil imp=nil vd=KindFunctionExpression[371,406] vds=[KindFunctionExpression[371,406]]
+  p[416,418] ec0=nil ec1=nil imp=nil vd=KindParameter[297,301] vds=[KindParameter[297,301]]
+  Box[480,484] ec0=nil ec1=nil imp=nil vd=KindClassDeclaration[474,536] vds=[KindClassDeclaration[474,536]]
+  val[506,512] ec0=nil ec1=nil imp=KindImportSpecifier[8,12] vd=nil vds=[]
+  refTypeOnly[568,580] ec0=nil ec1=nil imp=nil vd=KindVariableDeclaration[568,588] vds=[KindVariableDeclaration[568,588]]

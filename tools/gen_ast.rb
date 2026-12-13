@@ -760,6 +760,9 @@ end
 dispatch_data(out, "fn is_locals_container(self: AstStore, n: NodeId) bool", "locals", "                return false\n", ["source_file"]) do |_|
   "                return true\n"
 end
+dispatch_data(out, "fn is_declaration_node(self: AstStore, n: NodeId) bool", "symbol", "                return false\n", ["source_file"]) do |_|
+  "                return true\n"
+end
 
 # DeepCloneReparse / DeepCloneReparseModifiers (deepclone.go)
 out << <<~CLONE.gsub(/^/, "    ")

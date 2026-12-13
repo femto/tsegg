@@ -1,0 +1,569 @@
+// Port of tsc/internal/binder/nameresolver.go.
+uses alloc
+
+const ast = @import("../ast/ast_generated.egg")
+const hand = @import("../ast/ast.egg")
+const ast_util = @import("../ast/utilities.egg")
+const k = @import("../ast/kind_generated.egg")
+const mf = @import("../ast/modifierflags.egg")
+const nf = @import("../ast/nodeflags.egg")
+const sf = @import("../ast/symbolflags.egg")
+const sym = @import("../ast/symbol.egg")
+const co = @import("../core/compileroptions.egg")
+const st = @import("../core/scripttarget.egg")
+const ts = @import("../core/tristate.egg")
+const msgs = @import("../diagnostics/diagnostics.egg")
+const m = @import("../diagnostics/diagnostics_generated.egg")
+
+const NameResolver = struct {
+    compiler_options: co.CompilerOptions
+    globals: ast.SymbolTableId
+    arguments_symbol: ast.SymbolId
+    require_symbol: ast.SymbolId
+
+    get_symbol_of_declaration_fn: ?fn(ast.NodeId) ast.SymbolId
+    error_fn: ?fn(ast.NodeId, msgs.Message, []str) void
+    lookup_fn: ?fn(ast.SymbolTableId, str, sf.SymbolFlags) ast.SymbolId
+    symbol_referenced_fn: ?fn(ast.SymbolId, sf.SymbolFlags) void
+    set_requires_scope_change_cache_fn: ?fn(ast.NodeId, ts.Tristate) void
+    get_requires_scope_change_cache_fn: ?fn(ast.NodeId) ts.Tristate
+    on_property_with_invalid_initializer_fn: ?fn(ast.NodeId, str, ast.NodeId, ast.SymbolId) bool
+    on_failed_to_resolve_symbol_fn: ?fn(ast.NodeId, str, sf.SymbolFlags, msgs.Message) void
+    on_successfully_resolved_symbol_fn: ?fn(ast.NodeId, ast.SymbolId, sf.SymbolFlags, ast.NodeId, ast.NodeId, bool) void
+
+    fn resolve(
+        inout r: NameResolver,
+        a: Allocator,
+        f: ast.AstStore,
+        inout symbols: sym.SymbolStore,
+        location_in: ast.NodeId,
+        name: str,
+        meaning: sf.SymbolFlags,
+        name_not_found_message: ?msgs.Message,
+        is_use: bool,
+        exclude_globals: bool,
+    ) ast.SymbolId {
+        return r.resolve_with_error(a, f, &symbols, location_in, name, meaning, name_not_found_message, is_use, exclude_globals, fn(loc: ast.NodeId, msg: msgs.Message, args: []str) void {
+            r.report_error(loc, msg, args)
+        })
+    }
+
+    fn resolve_with_error(
+        inout r: NameResolver,
+        a: Allocator,
+        f: ast.AstStore,
+        inout symbols: sym.SymbolStore,
+        location_in: ast.NodeId,
+        name: str,
+        meaning: sf.SymbolFlags,
+        name_not_found_message: ?msgs.Message,
+        is_use: bool,
+        exclude_globals: bool,
+        on_error: fn(ast.NodeId, msgs.Message, []str) void,
+    ) ast.SymbolId {
+        var location = location_in
+        var result = sym.SYMBOL_ID_NONE
+        var last_location = ast.NODE_ID_NONE
+        var last_self_reference_location = ast.NODE_ID_NONE
+        var property_with_invalid_initializer = ast.NODE_ID_NONE
+        var associated_decl = ast.NODE_ID_NONE
+        var within_deferred_context = false
+        const original_location = location
+        const name_is_const = name == "const"
+
+        var found = false
+        while (location != ast.NODE_ID_NONE and !found) {
+            if (name_is_const and ast_util.is_const_assertion(f, location)) {
+                return sym.SYMBOL_ID_NONE
+            }
+            if (ast_util.is_module_or_enum_declaration(f, location) and last_location != ast.NODE_ID_NONE and f.name(location) == last_location) {
+                last_location = location
+                location = f.parent(location)
+                if (location == ast.NODE_ID_NONE) {
+                    break
+                }
+            }
+            const is_module_attributes = f.is_module_declaration(location) and
+                f.module_declaration(location).attributes != ast.NODE_ID_NONE and
+                last_location == f.module_declaration(location).attributes
+            const locals = f.locals(location)
+            if (locals != sym.SYMBOL_TABLE_ID_NONE and !ast_util.is_global_source_file(f, location)) {
+                result = r.lookup(symbols, locals, name, meaning)
+                if (result != sym.SYMBOL_ID_NONE) {
+                    var use_result = true
+                    if (is_module_attributes) {
+                        use_result = false
+                    } else if (ast_util.is_function_like(f, location) and last_location != ast.NODE_ID_NONE and last_location != hand.body(f, location)) {
+                        if (meaning & symbols.flags(result) & sf.SYMBOL_FLAGS_TYPE != 0 and f.kind(last_location) != k.KIND_JSDOC) {
+                            const lk = f.kind(last_location)
+                            use_result = symbols.flags(result) & sf.SYMBOL_FLAGS_TYPE_PARAMETER != 0 and
+                                (f.flags(last_location) & nf.NODE_FLAGS_SYNTHESIZED != 0 or
+                                    last_location == hand.type_(f, location) or
+                                    lk == k.KIND_PARAMETER or
+                                    lk == k.KIND_JSDOC_PARAMETER_TAG or
+                                    lk == k.KIND_JSDOC_RETURN_TAG or
+                                    lk == k.KIND_TYPE_PARAMETER)
+                        }
+                        if (meaning & symbols.flags(result) & sf.SYMBOL_FLAGS_VARIABLE != 0) {
+                            if (r.use_outer_variable_scope_in_parameter(f, symbols, result, location, last_location)) {
+                                use_result = false
+                            } else if (symbols.flags(result) & sf.SYMBOL_FLAGS_FUNCTION_SCOPED_VARIABLE != 0) {
+                                use_result = f.kind(last_location) == k.KIND_PARAMETER or
+                                    f.flags(last_location) & nf.NODE_FLAGS_SYNTHESIZED != 0 or
+                                    (last_location == hand.type_(f, location) and has_parameter_ancestor(f, symbols.value_declaration(result)))
+                            }
+                        }
+                    } else if (f.kind(location) == k.KIND_CONDITIONAL_TYPE) {
+                        use_result = last_location == f.conditional_type_node(location).true_type
+                    }
+                    if (use_result) {
+                        found = true
+                        break
+                    }
+                    result = sym.SYMBOL_ID_NONE
+                }
+            }
+            within_deferred_context = within_deferred_context or get_is_deferred_context(f, a, location, last_location)
+
+            const lk = f.kind(location)
+            switch (lk) {
+                k.KIND_SOURCE_FILE, k.KIND_MODULE_DECLARATION => {
+                    if (lk == k.KIND_SOURCE_FILE and !ast_util.is_external_or_common_js_module(f, location)) {
+                        // skip
+                    } else if (!is_module_attributes) {
+                        const module_symbol = r.get_symbol_of_declaration(f, location)
+                        if (module_symbol != sym.SYMBOL_ID_NONE) {
+                            const module_exports = symbols.exports(module_symbol)
+                            var skip_exports = false
+                            if (f.is_source_file(location) or (f.is_module_declaration(location) and f.flags(location) & nf.NODE_FLAGS_AMBIENT != 0 and !ast_util.is_global_scope_augmentation(f, location))) {
+                                result = symbols.table_get(module_exports, sym.INTERNAL_SYMBOL_NAME_DEFAULT)
+                                if (result != sym.SYMBOL_ID_NONE) {
+                                    const local_symbol = get_local_symbol_for_export_default(f, symbols, result)
+                                    if (local_symbol != sym.SYMBOL_ID_NONE and symbols.flags(result) & meaning != 0 and symbols.name(local_symbol) == name) {
+                                        found = true
+                                        break
+                                    }
+                                    result = sym.SYMBOL_ID_NONE
+                                }
+                                const module_export = symbols.table_get(module_exports, name)
+                                if (module_export != sym.SYMBOL_ID_NONE and symbols.flags(module_export) == sf.SYMBOL_FLAGS_ALIAS and
+                                    (symbols.get_declaration_of_kind(f, module_export, k.KIND_EXPORT_SPECIFIER) != ast.NODE_ID_NONE or
+                                        symbols.get_declaration_of_kind(f, module_export, k.KIND_NAMESPACE_EXPORT) != ast.NODE_ID_NONE)) {
+                                    skip_exports = true
+                                }
+                            }
+                            if (!skip_exports and name != sym.INTERNAL_SYMBOL_NAME_DEFAULT) {
+                                result = r.lookup(symbols, module_exports, name, meaning & sf.SYMBOL_FLAGS_MODULE_MEMBER)
+                                if (result != sym.SYMBOL_ID_NONE) {
+                                    if (f.is_source_file(location) and f.source_file(location).common_js_module_indicator != ast.NODE_ID_NONE and symbols.flags(result) & sf.SYMBOL_FLAGS_TYPE == 0) {
+                                        result = sym.SYMBOL_ID_NONE
+                                    } else {
+                                        found = true
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                k.KIND_ENUM_DECLARATION => {
+                    const enum_symbol = r.get_symbol_of_declaration(f, location)
+                    if (enum_symbol != sym.SYMBOL_ID_NONE) {
+                        result = r.lookup(symbols, symbols.exports(enum_symbol), name, meaning & sf.SYMBOL_FLAGS_ENUM_MEMBER)
+                        if (result != sym.SYMBOL_ID_NONE) {
+                            if (name_not_found_message != null and r.compiler_options.get_isolated_modules() and
+                                f.flags(location) & nf.NODE_FLAGS_AMBIENT == 0 and
+                                ast_util.get_source_file_of_node(f, location) != ast_util.get_source_file_of_node(f, symbols.value_declaration(result))) {
+                                const flag_name = if (r.compiler_options.verbatim_module_syntax == ts.TS_TRUE) "verbatimModuleSyntax" else "isolatedModules"
+                                var qualified: Buf(u8) = .empty
+                                defer a.free(qualified)
+                                a.append_str(&qualified, symbols.name(enum_symbol))
+                                a.append_str(&qualified, ".")
+                                a.append_str(&qualified, name)
+                                const qual_str = a.leak(qualified)
+                                on_error(original_location, m.CANNOT_ACCESS_0_FROM_ANOTHER_FILE_WITHOUT_QUALIFICATION_WHEN_1_IS_ENABLED_USE_2_INSTEAD, [_]str{ name, flag_name, qual_str }[0..])
+                            }
+                            found = true
+                            break
+                        }
+                    }
+                }
+                k.KIND_PROPERTY_DECLARATION => {
+                    if (!ast_util.is_static(f, location)) {
+                        const ctor = ast_util.find_constructor_declaration(f, f.parent(location))
+                        if (ctor != ast.NODE_ID_NONE and f.locals(ctor) != sym.SYMBOL_TABLE_ID_NONE) {
+                            if (r.lookup(symbols, f.locals(ctor), name, meaning & sf.SYMBOL_FLAGS_VALUE) != sym.SYMBOL_ID_NONE) {
+                                property_with_invalid_initializer = location
+                            }
+                        }
+                    }
+                }
+                k.KIND_CLASS_DECLARATION, k.KIND_CLASS_EXPRESSION, k.KIND_INTERFACE_DECLARATION => {
+                    const decl_sym = r.get_symbol_of_declaration(f, location)
+                    if (decl_sym != sym.SYMBOL_ID_NONE) {
+                        result = r.lookup(symbols, symbols.members(decl_sym), name, meaning & sf.SYMBOL_FLAGS_TYPE)
+                        if (result != sym.SYMBOL_ID_NONE) {
+                            if (!is_type_parameter_symbol_declared_in_container(f, symbols, result, location)) {
+                                result = sym.SYMBOL_ID_NONE
+                            } else if (last_location != ast.NODE_ID_NONE and ast_util.is_static(f, last_location)) {
+                                if (name_not_found_message != null) {
+                                    on_error(original_location, m.STATIC_MEMBERS_CANNOT_REFERENCE_CLASS_TYPE_PARAMETERS, [_]str{ "" }[0..0])
+                                }
+                                return sym.SYMBOL_ID_NONE
+                            } else {
+                                found = true
+                                break
+                            }
+                        }
+                    }
+                    if (f.is_class_expression(location) and meaning & sf.SYMBOL_FLAGS_CLASS != 0) {
+                        const class_name = f.name(location)
+                        if (class_name != ast.NODE_ID_NONE and name == hand.text(f, a, class_name)) {
+                            result = f.symbol(location)
+                            found = true
+                            break
+                        }
+                    }
+                }
+                k.KIND_EXPRESSION_WITH_TYPE_ARGUMENTS => {
+                    const p = f.parent(location)
+                    if (last_location == f.expression_with_type_arguments(location).expression and
+                        p != ast.NODE_ID_NONE and f.is_heritage_clause(p) and
+                        f.heritage_clause(p).token == k.KIND_EXTENDS_KEYWORD) {
+                        const container = f.parent(p)
+                        if (ast_util.is_class_like(f, container)) {
+                            const container_sym = r.get_symbol_of_declaration(f, container)
+                            if (container_sym != sym.SYMBOL_ID_NONE) {
+                                result = r.lookup(symbols, symbols.members(container_sym), name, meaning & sf.SYMBOL_FLAGS_TYPE)
+                                if (result != sym.SYMBOL_ID_NONE) {
+                                    if (name_not_found_message != null) {
+                                        on_error(original_location, m.BASE_CLASS_EXPRESSIONS_CANNOT_REFERENCE_CLASS_TYPE_PARAMETERS, [_]str{ "" }[0..0])
+                                    }
+                                    return sym.SYMBOL_ID_NONE
+                                }
+                            }
+                        }
+                    }
+                }
+                k.KIND_COMPUTED_PROPERTY_NAME => {
+                    const p = f.parent(location)
+                    const grandparent = if (p != ast.NODE_ID_NONE) f.parent(p) else ast.NODE_ID_NONE
+                    if (ast_util.is_class_like(f, grandparent) or f.is_interface_declaration(grandparent)) {
+                        const gp_sym = r.get_symbol_of_declaration(f, grandparent)
+                        if (gp_sym != sym.SYMBOL_ID_NONE) {
+                            result = r.lookup(symbols, symbols.members(gp_sym), name, meaning & sf.SYMBOL_FLAGS_TYPE)
+                            if (result != sym.SYMBOL_ID_NONE) {
+                                if (name_not_found_message != null) {
+                                    on_error(original_location, m.A_COMPUTED_PROPERTY_NAME_CANNOT_REFERENCE_A_TYPE_PARAMETER_FROM_ITS_CONTAINING_TYPE, [_]str{ "" }[0..0])
+                                }
+                                return sym.SYMBOL_ID_NONE
+                            }
+                        }
+                    }
+                }
+                k.KIND_METHOD_DECLARATION, k.KIND_CONSTRUCTOR, k.KIND_GET_ACCESSOR, k.KIND_SET_ACCESSOR, k.KIND_FUNCTION_DECLARATION => {
+                    if (meaning & sf.SYMBOL_FLAGS_VARIABLE != 0 and name == "arguments") {
+                        result = r.get_arguments_symbol(a, &symbols)
+                        found = true
+                        break
+                    }
+                }
+                k.KIND_FUNCTION_EXPRESSION => {
+                    if (meaning & sf.SYMBOL_FLAGS_VARIABLE != 0 and name == "arguments") {
+                        result = r.get_arguments_symbol(a, &symbols)
+                        found = true
+                        break
+                    }
+                    if (meaning & sf.SYMBOL_FLAGS_FUNCTION != 0) {
+                        const fn_name = f.function_expression(location).name
+                        if (fn_name != ast.NODE_ID_NONE and name == hand.text(f, a, fn_name)) {
+                            result = f.symbol(location)
+                            found = true
+                            break
+                        }
+                    }
+                }
+                k.KIND_DECORATOR => {
+                    var p = f.parent(location)
+                    if (p != ast.NODE_ID_NONE and f.kind(p) == k.KIND_PARAMETER) {
+                        location = p
+                        p = f.parent(location)
+                    }
+                    if (p != ast.NODE_ID_NONE and (ast_util.is_class_element(f, p) or f.kind(p) == k.KIND_CLASS_DECLARATION)) {
+                        location = p
+                    }
+                }
+                k.KIND_PARAMETER => {
+                    const param = f.parameter_declaration(location)
+                    if (last_location != ast.NODE_ID_NONE and (last_location == param.initializer or
+                        (last_location == param.name and ast_util.is_binding_pattern(f, last_location)))) {
+                        if (associated_decl == ast.NODE_ID_NONE) {
+                            associated_decl = location
+                        }
+                    }
+                }
+                k.KIND_BINDING_ELEMENT => {
+                    const elem = f.binding_element(location)
+                    if (last_location != ast.NODE_ID_NONE and (last_location == elem.initializer or
+                        (last_location == elem.name and ast_util.is_binding_pattern(f, last_location)))) {
+                        if (ast_util.is_part_of_parameter_declaration(f, location) and associated_decl == ast.NODE_ID_NONE) {
+                            associated_decl = location
+                        }
+                    }
+                }
+                k.KIND_INFER_TYPE => {
+                    if (meaning & sf.SYMBOL_FLAGS_TYPE_PARAMETER != 0) {
+                        const tp = f.infer_type_node(location).type_parameter
+                        const param_name = f.type_parameter_declaration(tp).name
+                        if (param_name != ast.NODE_ID_NONE and name == hand.text(f, a, param_name)) {
+                            result = f.symbol(tp)
+                            found = true
+                            break
+                        }
+                    }
+                }
+                k.KIND_EXPORT_SPECIFIER => {
+                    const es = f.export_specifier(location)
+                    if (last_location != ast.NODE_ID_NONE and last_location == es.property_name) {
+                        const p = f.parent(location)
+                        const gp = if (p != ast.NODE_ID_NONE) f.parent(p) else ast.NODE_ID_NONE
+                        if (gp != ast.NODE_ID_NONE and hand.module_specifier(f, a, gp) != ast.NODE_ID_NONE) {
+                            location = f.parent(gp)
+                        }
+                    }
+                }
+                else => {}
+            }
+
+            if (is_self_reference_location(f, location, last_location)) {
+                last_self_reference_location = location
+            }
+            last_location = location
+            location = f.parent(location)
+        }
+
+        if (is_use and result != sym.SYMBOL_ID_NONE and (last_self_reference_location == ast.NODE_ID_NONE or result != f.symbol(last_self_reference_location))) {
+            if (r.symbol_referenced_fn) |cb| {
+                cb(result, meaning)
+            }
+        }
+        if (result == sym.SYMBOL_ID_NONE and !exclude_globals) {
+            result = r.lookup(symbols, r.globals, name, meaning | sf.SYMBOL_FLAGS_GLOBAL_LOOKUP)
+        }
+        if (result == sym.SYMBOL_ID_NONE) {
+            if (original_location != ast.NODE_ID_NONE and ast_util.is_in_js_file(f, original_location)) {
+                const op = f.parent(original_location)
+                if (op != ast.NODE_ID_NONE and ast_util.is_require_call(f, op, false)) {
+                    return r.require_symbol
+                }
+            }
+        }
+        if (name_not_found_message) |msg| {
+            if (property_with_invalid_initializer != ast.NODE_ID_NONE) {
+                if (r.on_property_with_invalid_initializer_fn) |cb| {
+                    if (cb(original_location, name, property_with_invalid_initializer, result)) {
+                        return sym.SYMBOL_ID_NONE
+                    }
+                }
+            }
+            if (result == sym.SYMBOL_ID_NONE) {
+                if (r.on_failed_to_resolve_symbol_fn) |cb| {
+                    cb(original_location, name, meaning, msg)
+                }
+            } else {
+                if (r.on_successfully_resolved_symbol_fn) |cb| {
+                    cb(original_location, result, meaning, last_location, associated_decl, within_deferred_context)
+                }
+            }
+        }
+        return result
+    }
+
+    fn use_outer_variable_scope_in_parameter(r: NameResolver, f: ast.AstStore, symbols: sym.SymbolStore, result: ast.SymbolId, location: ast.NodeId, last_location: ast.NodeId) bool {
+        if (f.is_parameter_declaration(last_location)) {
+            const body = hand.body(f, location)
+            const vd = symbols.value_declaration(result)
+            if (body != ast.NODE_ID_NONE and vd != ast.NODE_ID_NONE and f.pos(vd) >= f.pos(body) and f.end(vd) <= f.end(body)) {
+                var decl_requires_scope_change = ts.TS_UNKNOWN
+                if (r.get_requires_scope_change_cache_fn) |cb| {
+                    decl_requires_scope_change = cb(location)
+                }
+                if (decl_requires_scope_change == ts.TS_UNKNOWN) {
+                    var any = false
+                    for (hand.parameters(f, location)) |p| {
+                        if (r.requires_scope_change(f, p)) {
+                            any = true
+                            break
+                        }
+                    }
+                    decl_requires_scope_change = if (any) ts.TS_TRUE else ts.TS_FALSE
+                    if (r.set_requires_scope_change_cache_fn) |cb| {
+                        cb(location, decl_requires_scope_change)
+                    }
+                }
+                return decl_requires_scope_change != ts.TS_TRUE
+            }
+        }
+        return false
+    }
+
+    fn requires_scope_change(r: NameResolver, f: ast.AstStore, node: ast.NodeId) bool {
+        const d = f.parameter_declaration(node)
+        return r.requires_scope_change_worker(f, d.name) or (d.initializer != ast.NODE_ID_NONE and r.requires_scope_change_worker(f, d.initializer))
+    }
+
+    fn requires_scope_change_worker(r: NameResolver, f: ast.AstStore, node: ast.NodeId) bool {
+        if (node == ast.NODE_ID_NONE) {
+            return false
+        }
+        switch (f.kind(node)) {
+            k.KIND_ARROW_FUNCTION, k.KIND_FUNCTION_EXPRESSION, k.KIND_FUNCTION_DECLARATION, k.KIND_CONSTRUCTOR => {
+                return false
+            }
+            k.KIND_METHOD_DECLARATION, k.KIND_GET_ACCESSOR, k.KIND_SET_ACCESSOR, k.KIND_PROPERTY_ASSIGNMENT => {
+                return r.requires_scope_change_worker(f, f.name(node))
+            }
+            k.KIND_PROPERTY_DECLARATION => {
+                if (ast_util.has_static_modifier(f, node)) {
+                    return !r.compiler_options.get_emit_standard_class_fields()
+                }
+                return r.requires_scope_change_worker(f, f.property_declaration(node).name)
+            }
+            else => {
+                if (ast_util.is_nullish_coalesce(f, node) or ast_util.is_optional_chain(f, node)) {
+                    return r.compiler_options.get_emit_script_target() < st.SCRIPT_TARGET_ES2020
+                }
+                if (f.is_binding_element(node) and f.binding_element(node).dot_dot_dot_token != ast.NODE_ID_NONE and f.is_object_binding_pattern(f.parent(node))) {
+                    return r.compiler_options.get_emit_script_target() < st.SCRIPT_TARGET_ES2017
+                }
+                if (ast_util.is_type_node(f, node)) {
+                    return false
+                }
+                return f.for_each_child(node, fn(c: ast.NodeId) bool {
+                    return r.requires_scope_change_worker(f, c)
+                })
+            }
+        }
+    }
+
+    fn report_error(r: NameResolver, location: ast.NodeId, message: msgs.Message, args: []str) void {
+        if (r.error_fn) |cb| {
+            cb(location, message, args)
+        }
+    }
+
+    fn get_symbol_of_declaration(r: NameResolver, f: ast.AstStore, node: ast.NodeId) ast.SymbolId {
+        if (r.get_symbol_of_declaration_fn) |cb| {
+            return cb(node)
+        }
+        return f.symbol(node)
+    }
+
+    fn lookup(r: NameResolver, symbols: sym.SymbolStore, table: ast.SymbolTableId, name: str, meaning: sf.SymbolFlags) ast.SymbolId {
+        if (r.lookup_fn) |cb| {
+            return cb(table, name, meaning)
+        }
+        if (meaning != sf.SYMBOL_FLAGS_NONE) {
+            const symbol = symbols.table_get(table, name)
+            if (symbol != sym.SYMBOL_ID_NONE and symbols.flags(symbol) & meaning != 0) {
+                return symbol
+            }
+        }
+        return sym.SYMBOL_ID_NONE
+    }
+
+    fn get_arguments_symbol(r: NameResolver, a: Allocator, inout symbols: sym.SymbolStore) ast.SymbolId {
+        if (r.arguments_symbol != sym.SYMBOL_ID_NONE) {
+            return r.arguments_symbol
+        }
+        return symbols.get_or_create_arguments_symbol(a)
+    }
+}
+
+fn new_name_resolver(options: co.CompilerOptions) NameResolver {
+    return NameResolver{
+        .compiler_options = options,
+        .globals = sym.SYMBOL_TABLE_ID_NONE,
+        .arguments_symbol = sym.SYMBOL_ID_NONE,
+        .require_symbol = sym.SYMBOL_ID_NONE,
+        .get_symbol_of_declaration_fn = null,
+        .error_fn = null,
+        .lookup_fn = null,
+        .symbol_referenced_fn = null,
+        .set_requires_scope_change_cache_fn = null,
+        .get_requires_scope_change_cache_fn = null,
+        .on_property_with_invalid_initializer_fn = null,
+        .on_failed_to_resolve_symbol_fn = null,
+        .on_successfully_resolved_symbol_fn = null,
+    }
+}
+
+fn has_parameter_ancestor(f: ast.AstStore, node: ast.NodeId) bool {
+    var cur = node
+    while (cur != ast.NODE_ID_NONE) {
+        if (f.is_parameter_declaration(cur)) {
+            return true
+        }
+        cur = f.parent(cur)
+    }
+    return false
+}
+
+fn get_local_symbol_for_export_default(f: ast.AstStore, symbols: sym.SymbolStore, symbol: ast.SymbolId) ast.SymbolId {
+    if (!is_export_default_symbol(f, symbols, symbol)) {
+        return sym.SYMBOL_ID_NONE
+    }
+    for (symbols.declarations(symbol)) |decl| {
+        const local_sym = f.local_symbol(decl)
+        if (local_sym != sym.SYMBOL_ID_NONE) {
+            return local_sym
+        }
+    }
+    return sym.SYMBOL_ID_NONE
+}
+
+fn is_export_default_symbol(f: ast.AstStore, symbols: sym.SymbolStore, symbol: ast.SymbolId) bool {
+    if (symbol == sym.SYMBOL_ID_NONE) {
+        return false
+    }
+    const decls = symbols.declarations(symbol)
+    return @len(decls) > 0 and ast_util.has_syntactic_modifier(f, decls[0], mf.MODIFIER_FLAGS_DEFAULT)
+}
+
+fn get_is_deferred_context(f: ast.AstStore, a: Allocator, location: ast.NodeId, last_location: ast.NodeId) bool {
+    const lk = f.kind(location)
+    if (lk != k.KIND_ARROW_FUNCTION and lk != k.KIND_FUNCTION_EXPRESSION) {
+        return f.is_type_query_node(location) or
+            ((ast_util.is_function_like_declaration(f, location) or (lk == k.KIND_PROPERTY_DECLARATION and !ast_util.is_static(f, location))) and
+                (last_location == ast.NODE_ID_NONE or last_location != f.name(location)))
+    }
+    if (last_location != ast.NODE_ID_NONE and last_location == f.name(location)) {
+        return false
+    }
+    if (hand.asterisk_token(f, location) != ast.NODE_ID_NONE or ast_util.has_syntactic_modifier(f, location, mf.MODIFIER_FLAGS_ASYNC)) {
+        return true
+    }
+    return ast_util.get_immediately_invoked_function_expression(f, a, location) == ast.NODE_ID_NONE
+}
+
+fn is_type_parameter_symbol_declared_in_container(f: ast.AstStore, symbols: sym.SymbolStore, symbol: ast.SymbolId, container: ast.NodeId) bool {
+    for (symbols.declarations(symbol)) |decl| {
+        if (f.kind(decl) == k.KIND_TYPE_PARAMETER and f.parent(decl) == container) {
+            return true
+        }
+    }
+    return false
+}
+
+fn is_self_reference_location(f: ast.AstStore, node: ast.NodeId, last_location: ast.NodeId) bool {
+    switch (f.kind(node)) {
+        k.KIND_PARAMETER => {
+            return last_location != ast.NODE_ID_NONE and last_location == f.name(node)
+        }
+        k.KIND_FUNCTION_DECLARATION, k.KIND_CLASS_DECLARATION, k.KIND_INTERFACE_DECLARATION, k.KIND_ENUM_DECLARATION, k.KIND_TYPE_ALIAS_DECLARATION, k.KIND_JS_TYPE_ALIAS_DECLARATION, k.KIND_MODULE_DECLARATION => {
+            return true
+        }
+        else => {}
+    }
+    return false
+}

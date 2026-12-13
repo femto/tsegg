@@ -1,0 +1,272 @@
+// Port of tsc/internal/binder/referenceresolver.go.
+uses alloc
+
+const ast = @import("../ast/ast_generated.egg")
+const hand = @import("../ast/ast.egg")
+const ast_util = @import("../ast/utilities.egg")
+const k = @import("../ast/kind_generated.egg")
+const sf = @import("../ast/symbolflags.egg")
+const sym = @import("../ast/symbol.egg")
+const co = @import("../core/compileroptions.egg")
+const msgs = @import("../diagnostics/diagnostics.egg")
+const nr = @import("nameresolver.egg")
+
+const ElementAccessNameResult = struct {
+    name: str
+    ok: bool
+}
+
+const ReferenceResolverHooks = struct {
+    resolve_name_fn: ?fn(ast.NodeId, str, sf.SymbolFlags, ?msgs.Message, bool, bool) ast.SymbolId
+    get_resolved_symbol_fn: ?fn(ast.NodeId) ast.SymbolId
+    get_merged_symbol_fn: ?fn(ast.SymbolId) ast.SymbolId
+    get_parent_of_symbol_fn: ?fn(ast.SymbolId) ast.SymbolId
+    get_symbol_of_declaration_fn: ?fn(ast.NodeId) ast.SymbolId
+    get_type_only_alias_declaration_fn: ?fn(ast.SymbolId, sf.SymbolFlags) ast.NodeId
+    get_export_symbol_of_value_symbol_if_exported_fn: ?fn(ast.SymbolId) ast.SymbolId
+    get_element_access_expression_name_fn: ?fn(ast.NodeId) ElementAccessNameResult
+}
+
+fn empty_reference_resolver_hooks() ReferenceResolverHooks {
+    return ReferenceResolverHooks{
+        .resolve_name_fn = null,
+        .get_resolved_symbol_fn = null,
+        .get_merged_symbol_fn = null,
+        .get_parent_of_symbol_fn = null,
+        .get_symbol_of_declaration_fn = null,
+        .get_type_only_alias_declaration_fn = null,
+        .get_export_symbol_of_value_symbol_if_exported_fn = null,
+        .get_element_access_expression_name_fn = null,
+    }
+}
+
+const ReferenceResolver = struct {
+    resolver: nr.NameResolver
+    options: co.CompilerOptions
+    hooks: ReferenceResolverHooks
+
+    fn get_resolved_symbol(r: ReferenceResolver, node: ast.NodeId) ast.SymbolId {
+        if (node != ast.NODE_ID_NONE) {
+            if (r.hooks.get_resolved_symbol_fn) |cb| {
+                return cb(node)
+            }
+        }
+        return sym.SYMBOL_ID_NONE
+    }
+
+    fn get_merged_symbol(r: ReferenceResolver, symbol: ast.SymbolId) ast.SymbolId {
+        if (symbol != sym.SYMBOL_ID_NONE) {
+            if (r.hooks.get_merged_symbol_fn) |cb| {
+                return cb(symbol)
+            }
+            return symbol
+        }
+        return sym.SYMBOL_ID_NONE
+    }
+
+    fn get_parent_of_symbol(r: ReferenceResolver, symbols: sym.SymbolStore, symbol: ast.SymbolId) ast.SymbolId {
+        if (symbol != sym.SYMBOL_ID_NONE) {
+            if (r.hooks.get_parent_of_symbol_fn) |cb| {
+                return cb(symbol)
+            }
+            return symbols.parent(symbol)
+        }
+        return sym.SYMBOL_ID_NONE
+    }
+
+    fn get_symbol_of_declaration(r: ReferenceResolver, f: ast.AstStore, declaration: ast.NodeId) ast.SymbolId {
+        if (declaration != ast.NODE_ID_NONE) {
+            if (r.hooks.get_symbol_of_declaration_fn) |cb| {
+                return cb(declaration)
+            }
+            return f.symbol(declaration)
+        }
+        return sym.SYMBOL_ID_NONE
+    }
+
+    fn get_referenced_value_symbol(inout r: ReferenceResolver, a: Allocator, f: ast.AstStore, inout symbols: sym.SymbolStore, reference: ast.NodeId, start_in_declaration_container: bool) ast.SymbolId {
+        const resolved = r.get_resolved_symbol(reference)
+        if (resolved != sym.SYMBOL_ID_NONE) {
+            return resolved
+        }
+
+        var location = reference
+        const p = f.parent(reference)
+        if (start_in_declaration_container and p != ast.NODE_ID_NONE and ast_util.is_declaration(f, p) and f.name(p) == reference) {
+            location = ast_util.get_declaration_container(f, p)
+        }
+
+        const meaning = sf.SYMBOL_FLAGS_EXPORT_VALUE | sf.SYMBOL_FLAGS_VALUE | sf.SYMBOL_FLAGS_ALIAS
+        const name = hand.text(f, a, reference)
+        if (r.hooks.resolve_name_fn) |cb| {
+            return cb(location, name, meaning, null, false, false)
+        }
+        return r.resolver.resolve(a, f, &symbols, location, name, meaning, null, false, false)
+    }
+
+    fn is_type_only_alias_declaration(r: ReferenceResolver, a: Allocator, f: ast.AstStore, symbols: sym.SymbolStore, symbol: ast.SymbolId) bool {
+        if (symbol != sym.SYMBOL_ID_NONE) {
+            if (r.hooks.get_type_only_alias_declaration_fn) |cb| {
+                return cb(symbol, sf.SYMBOL_FLAGS_VALUE) != ast.NODE_ID_NONE
+            }
+            var node = r.get_declaration_of_alias_symbol(a, f, symbols, symbol)
+            while (node != ast.NODE_ID_NONE) {
+                switch (f.kind(node)) {
+                    k.KIND_IMPORT_EQUALS_DECLARATION, k.KIND_EXPORT_DECLARATION => {
+                        return hand.is_type_only(f, node)
+                    }
+                    k.KIND_IMPORT_CLAUSE, k.KIND_IMPORT_SPECIFIER, k.KIND_EXPORT_SPECIFIER => {
+                        if (hand.is_type_only(f, node)) {
+                            return true
+                        }
+                        node = f.parent(node)
+                        continue
+                    }
+                    k.KIND_NAMED_IMPORTS, k.KIND_NAMED_EXPORTS => {
+                        node = f.parent(node)
+                        continue
+                    }
+                    else => {}
+                }
+                break
+            }
+        }
+        return false
+    }
+
+    fn get_declaration_of_alias_symbol(r: ReferenceResolver, a: Allocator, f: ast.AstStore, symbols: sym.SymbolStore, symbol: ast.SymbolId) ast.NodeId {
+        const decls = symbols.declarations(symbol)
+        var i = @len(decls) - 1
+        while (i >= 0) {
+            if (ast_util.is_alias_symbol_declaration(f, a, decls[i])) {
+                return decls[i]
+            }
+            i = i - 1
+        }
+        return ast.NODE_ID_NONE
+    }
+
+    fn get_export_symbol_of_value_symbol_if_exported(r: ReferenceResolver, symbols: sym.SymbolStore, symbol_in: ast.SymbolId) ast.SymbolId {
+        if (symbol_in != sym.SYMBOL_ID_NONE) {
+            if (r.hooks.get_export_symbol_of_value_symbol_if_exported_fn) |cb| {
+                return cb(symbol_in)
+            }
+            var symbol = symbol_in
+            if (symbols.flags(symbol) & sf.SYMBOL_FLAGS_EXPORT_VALUE != 0 and symbols.export_symbol(symbol) != sym.SYMBOL_ID_NONE) {
+                symbol = symbols.export_symbol(symbol)
+            }
+            return r.get_merged_symbol(symbol)
+        }
+        return sym.SYMBOL_ID_NONE
+    }
+
+    fn get_referenced_export_container(inout r: ReferenceResolver, a: Allocator, f: ast.AstStore, inout symbols: sym.SymbolStore, node: ast.NodeId, prefix_locals: bool) ast.NodeId {
+        const p = f.parent(node)
+        const start_in_decl_container = p != ast.NODE_ID_NONE and (f.kind(p) == k.KIND_MODULE_DECLARATION or f.kind(p) == k.KIND_ENUM_DECLARATION) and node == f.name(p)
+        var symbol = r.get_referenced_value_symbol(a, f, &symbols, node, start_in_decl_container)
+        if (symbol != sym.SYMBOL_ID_NONE) {
+            if (symbols.flags(symbol) & sf.SYMBOL_FLAGS_EXPORT_VALUE != 0) {
+                const export_symbol = r.get_merged_symbol(symbols.export_symbol(symbol))
+                if (!prefix_locals and symbols.flags(export_symbol) & sf.SYMBOL_FLAGS_EXPORT_HAS_LOCAL != 0 and symbols.flags(export_symbol) & sf.SYMBOL_FLAGS_VARIABLE == 0) {
+                    return ast.NODE_ID_NONE
+                }
+                symbol = export_symbol
+            }
+            const parent_symbol = r.get_parent_of_symbol(symbols, symbol)
+            if (parent_symbol != sym.SYMBOL_ID_NONE) {
+                const pvd = symbols.value_declaration(parent_symbol)
+                if (symbols.flags(parent_symbol) & sf.SYMBOL_FLAGS_VALUE_MODULE != 0 and pvd != ast.NODE_ID_NONE and f.kind(pvd) == k.KIND_SOURCE_FILE) {
+                    const reference_file = ast_util.get_source_file_of_node(f, node)
+                    if (pvd != reference_file) {
+                        return ast.NODE_ID_NONE
+                    }
+                    return pvd
+                }
+                var cur = f.parent(node)
+                while (cur != ast.NODE_ID_NONE) {
+                    const ck = f.kind(cur)
+                    if ((ck == k.KIND_MODULE_DECLARATION or ck == k.KIND_ENUM_DECLARATION) and r.get_symbol_of_declaration(f, cur) == parent_symbol) {
+                        return cur
+                    }
+                    cur = f.parent(cur)
+                }
+            }
+        }
+        return ast.NODE_ID_NONE
+    }
+
+    fn get_referenced_import_declaration(inout r: ReferenceResolver, a: Allocator, f: ast.AstStore, inout symbols: sym.SymbolStore, node: ast.NodeId) ast.NodeId {
+        const symbol = r.get_referenced_value_symbol(a, f, &symbols, node, false)
+        if (symbol != sym.SYMBOL_ID_NONE) {
+            if (symbols.is_non_local_alias(symbol, sf.SYMBOL_FLAGS_VALUE) and !r.is_type_only_alias_declaration(a, f, symbols, symbol)) {
+                return r.get_declaration_of_alias_symbol(a, f, symbols, symbol)
+            }
+        }
+        return ast.NODE_ID_NONE
+    }
+
+    fn get_referenced_value_declaration(inout r: ReferenceResolver, a: Allocator, f: ast.AstStore, inout symbols: sym.SymbolStore, node: ast.NodeId) ast.NodeId {
+        const symbol = r.get_referenced_value_symbol(a, f, &symbols, node, false)
+        if (symbol != sym.SYMBOL_ID_NONE) {
+            const exp = r.get_export_symbol_of_value_symbol_if_exported(symbols, symbol)
+            if (exp != sym.SYMBOL_ID_NONE) {
+                return symbols.value_declaration(exp)
+            }
+        }
+        return ast.NODE_ID_NONE
+    }
+
+    fn get_referenced_value_declarations(inout r: ReferenceResolver, a: Allocator, f: ast.AstStore, inout symbols: sym.SymbolStore, node: ast.NodeId) Buf(ast.NodeId) {
+        var declarations: Buf(ast.NodeId) = .empty
+        var symbol = r.get_referenced_value_symbol(a, f, &symbols, node, false)
+        if (symbol != sym.SYMBOL_ID_NONE) {
+            symbol = r.get_export_symbol_of_value_symbol_if_exported(symbols, symbol)
+            if (symbol != sym.SYMBOL_ID_NONE) {
+                for (symbols.declarations(symbol)) |decl| {
+                    switch (f.kind(decl)) {
+                        k.KIND_VARIABLE_DECLARATION, k.KIND_PARAMETER, k.KIND_BINDING_ELEMENT, k.KIND_PROPERTY_DECLARATION, k.KIND_PROPERTY_ASSIGNMENT, k.KIND_SHORTHAND_PROPERTY_ASSIGNMENT, k.KIND_ENUM_MEMBER, k.KIND_OBJECT_LITERAL_EXPRESSION, k.KIND_FUNCTION_DECLARATION, k.KIND_FUNCTION_EXPRESSION, k.KIND_ARROW_FUNCTION, k.KIND_CLASS_DECLARATION, k.KIND_CLASS_EXPRESSION, k.KIND_ENUM_DECLARATION, k.KIND_METHOD_DECLARATION, k.KIND_GET_ACCESSOR, k.KIND_SET_ACCESSOR, k.KIND_MODULE_DECLARATION => {
+                            a.push(&declarations, decl)
+                        }
+                        else => {}
+                    }
+                }
+            }
+        }
+        return declarations
+    }
+
+    fn get_element_access_expression_name(r: ReferenceResolver, expression: ast.NodeId) str {
+        if (expression != ast.NODE_ID_NONE) {
+            if (r.hooks.get_element_access_expression_name_fn) |cb| {
+                const res = cb(expression)
+                if (res.ok) {
+                    return res.name
+                }
+            }
+        }
+        return ""
+    }
+
+    fn get_referenced_member_value_declaration(r: ReferenceResolver, f: ast.AstStore, symbols: sym.SymbolStore, node: ast.NodeId) ast.NodeId {
+        var s = r.get_resolved_symbol(node)
+        if (s == sym.SYMBOL_ID_NONE and f.symbol(node) != sym.SYMBOL_ID_NONE) {
+            s = r.get_merged_symbol(f.symbol(node))
+        }
+        if (s == sym.SYMBOL_ID_NONE) {
+            return ast.NODE_ID_NONE
+        }
+        const exp = r.get_export_symbol_of_value_symbol_if_exported(symbols, s)
+        if (exp == sym.SYMBOL_ID_NONE) {
+            return ast.NODE_ID_NONE
+        }
+        return symbols.value_declaration(exp)
+    }
+}
+
+fn new_reference_resolver(options: co.CompilerOptions, hooks: ReferenceResolverHooks) ReferenceResolver {
+    return ReferenceResolver{
+        .resolver = nr.new_name_resolver(options),
+        .options = options,
+        .hooks = hooks,
+    }
+}

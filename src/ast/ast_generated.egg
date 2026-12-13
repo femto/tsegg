@@ -12622,6 +12622,182 @@ const AstStore = struct {
             }
         }
     }
+
+    fn is_declaration_node(self: AstStore, n: NodeId) bool {
+        switch (self.kind(n)) {
+            kind_gen.KIND_VARIABLE_DECLARATION => {
+                return true
+            }
+            kind_gen.KIND_PARAMETER => {
+                return true
+            }
+            kind_gen.KIND_BINDING_ELEMENT => {
+                return true
+            }
+            kind_gen.KIND_MISSING_DECLARATION => {
+                return true
+            }
+            kind_gen.KIND_FUNCTION_DECLARATION => {
+                return true
+            }
+            kind_gen.KIND_CLASS_DECLARATION => {
+                return true
+            }
+            kind_gen.KIND_CLASS_EXPRESSION => {
+                return true
+            }
+            kind_gen.KIND_INTERFACE_DECLARATION => {
+                return true
+            }
+            kind_gen.KIND_TYPE_ALIAS_DECLARATION, kind_gen.KIND_JS_TYPE_ALIAS_DECLARATION => {
+                return true
+            }
+            kind_gen.KIND_ENUM_MEMBER => {
+                return true
+            }
+            kind_gen.KIND_ENUM_DECLARATION => {
+                return true
+            }
+            kind_gen.KIND_NOT_EMITTED_TYPE_ELEMENT => {
+                return true
+            }
+            kind_gen.KIND_IMPORT_DECLARATION, kind_gen.KIND_JS_IMPORT_DECLARATION => {
+                return true
+            }
+            kind_gen.KIND_NAMESPACE_IMPORT => {
+                return true
+            }
+            kind_gen.KIND_EXPORT_ASSIGNMENT => {
+                return true
+            }
+            kind_gen.KIND_NAMESPACE_EXPORT_DECLARATION => {
+                return true
+            }
+            kind_gen.KIND_NAMESPACE_EXPORT => {
+                return true
+            }
+            kind_gen.KIND_EXPORT_SPECIFIER => {
+                return true
+            }
+            kind_gen.KIND_CALL_SIGNATURE => {
+                return true
+            }
+            kind_gen.KIND_CONSTRUCT_SIGNATURE => {
+                return true
+            }
+            kind_gen.KIND_CONSTRUCTOR => {
+                return true
+            }
+            kind_gen.KIND_GET_ACCESSOR => {
+                return true
+            }
+            kind_gen.KIND_SET_ACCESSOR => {
+                return true
+            }
+            kind_gen.KIND_INDEX_SIGNATURE => {
+                return true
+            }
+            kind_gen.KIND_METHOD_SIGNATURE => {
+                return true
+            }
+            kind_gen.KIND_METHOD_DECLARATION => {
+                return true
+            }
+            kind_gen.KIND_PROPERTY_SIGNATURE => {
+                return true
+            }
+            kind_gen.KIND_PROPERTY_DECLARATION => {
+                return true
+            }
+            kind_gen.KIND_SEMICOLON_CLASS_ELEMENT => {
+                return true
+            }
+            kind_gen.KIND_CLASS_STATIC_BLOCK_DECLARATION => {
+                return true
+            }
+            kind_gen.KIND_NO_SUBSTITUTION_TEMPLATE_LITERAL => {
+                return true
+            }
+            kind_gen.KIND_BINARY_EXPRESSION => {
+                return true
+            }
+            kind_gen.KIND_ARROW_FUNCTION => {
+                return true
+            }
+            kind_gen.KIND_FUNCTION_EXPRESSION => {
+                return true
+            }
+            kind_gen.KIND_CALL_EXPRESSION => {
+                return true
+            }
+            kind_gen.KIND_OBJECT_LITERAL_EXPRESSION => {
+                return true
+            }
+            kind_gen.KIND_SPREAD_ASSIGNMENT => {
+                return true
+            }
+            kind_gen.KIND_PROPERTY_ASSIGNMENT => {
+                return true
+            }
+            kind_gen.KIND_SHORTHAND_PROPERTY_ASSIGNMENT => {
+                return true
+            }
+            kind_gen.KIND_MAPPED_TYPE => {
+                return true
+            }
+            kind_gen.KIND_TYPE_LITERAL => {
+                return true
+            }
+            kind_gen.KIND_NAMED_TUPLE_MEMBER => {
+                return true
+            }
+            kind_gen.KIND_FUNCTION_TYPE => {
+                return true
+            }
+            kind_gen.KIND_CONSTRUCTOR_TYPE => {
+                return true
+            }
+            kind_gen.KIND_JSX_ATTRIBUTES => {
+                return true
+            }
+            kind_gen.KIND_JSX_ATTRIBUTE => {
+                return true
+            }
+            kind_gen.KIND_JSX_SPREAD_ATTRIBUTE => {
+                return true
+            }
+            kind_gen.KIND_JSDOC_SIGNATURE => {
+                return true
+            }
+            kind_gen.KIND_SOURCE_FILE => {
+                return true
+            }
+            kind_gen.KIND_MODULE_DECLARATION => {
+                return true
+            }
+            kind_gen.KIND_IMPORT_EQUALS_DECLARATION => {
+                return true
+            }
+            kind_gen.KIND_EXPORT_DECLARATION => {
+                return true
+            }
+            kind_gen.KIND_IMPORT_CLAUSE => {
+                return true
+            }
+            kind_gen.KIND_IMPORT_SPECIFIER => {
+                return true
+            }
+            kind_gen.KIND_TYPE_PARAMETER => {
+                return true
+            }
+            kind_gen.KIND_JSDOC_TYPE_LITERAL => {
+                return true
+            }
+            else => {
+                return false
+            }
+        }
+    }
     
     fn deep_clone_reparse(inout self: AstStore, a: Allocator, node: NodeId) NodeId {
         if (node == NODE_ID_NONE) {

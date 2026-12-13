@@ -1,0 +1,1858 @@
+// Port of tsc/internal/binder/binder.go (PR 2: symbol binding, scopes,
+// containers, JS/CommonJS expando binding, and strict-mode diagnostics;
+// control-flow graph statements/expressions come in PR 3).
+
+uses alloc
+
+const map = @import("std/map")
+const k = @import("../ast/kind_generated.egg")
+const ast = @import("../ast/ast_generated.egg")
+const hand = @import("../ast/ast.egg")
+const ast_util = @import("../ast/utilities.egg")
+const diag = @import("../ast/diagnostic.egg")
+const nf = @import("../ast/nodeflags.egg")
+const mf = @import("../ast/modifierflags.egg")
+const sf = @import("../ast/symbolflags.egg")
+const sym = @import("../ast/symbol.egg")
+const fl = @import("../ast/flow.egg")
+const pattern = @import("../core/pattern.egg")
+const msgs = @import("../diagnostics/diagnostics.egg")
+const m = @import("../diagnostics/diagnostics_generated.egg")
+const tokens = @import("../scanner/tokens.egg")
+const scanner_util = @import("../scanner/utilities.egg")
+const statics = @import("../statics.egg")
+const ext = @import("../tspath/extension.egg")
+
+const NO_ARGS = comptime statics.strs(@comptimeAllocator(), [_]str{ "" }[0..0])
+
+const ContainerFlags = distinct i32
+
+const CONTAINER_FLAGS_NONE: ContainerFlags = 0
+const CONTAINER_FLAGS_IS_CONTAINER: ContainerFlags = 1 << 0
+const CONTAINER_FLAGS_IS_BLOCK_SCOPED_CONTAINER: ContainerFlags = 1 << 1
+const CONTAINER_FLAGS_IS_CONTROL_FLOW_CONTAINER: ContainerFlags = 1 << 2
+const CONTAINER_FLAGS_IS_FUNCTION_LIKE: ContainerFlags = 1 << 3
+const CONTAINER_FLAGS_IS_FUNCTION_EXPRESSION: ContainerFlags = 1 << 4
+const CONTAINER_FLAGS_HAS_LOCALS: ContainerFlags = 1 << 5
+const CONTAINER_FLAGS_IS_INTERFACE: ContainerFlags = 1 << 6
+const CONTAINER_FLAGS_IS_OBJECT_LITERAL_OR_CLASS_EXPRESSION_METHOD_OR_ACCESSOR: ContainerFlags = 1 << 7
+const CONTAINER_FLAGS_IS_THIS_CONTAINER: ContainerFlags = 1 << 8
+const CONTAINER_FLAGS_PROPAGATES_THIS_KEYWORD: ContainerFlags = 1 << 9
+
+const ExpandoAssignmentInfo = struct {
+    node: ast.NodeId
+    container: ast.NodeId
+    block_scope_container: ast.NodeId
+}
+
+const BindResult = struct {
+    factory: ast.AstStore
+    symbols: sym.SymbolStore
+    flows: fl.FlowStore
+    diags: diag.DiagnosticStore
+}
+
+const Binder = struct {
+    a: Allocator
+    factory: ast.AstStore
+    symbols: sym.SymbolStore
+    flows: fl.FlowStore
+    diags: diag.DiagnosticStore
+    file: ast.NodeId
+    unreachable_flow: ast.FlowNodeId
+
+    container: ast.NodeId
+    this_container: ast.NodeId
+    block_scope_container: ast.NodeId
+    last_container: ast.NodeId
+    current_flow: ast.FlowNodeId
+    current_break_target: ast.FlowNodeId
+    current_continue_target: ast.FlowNodeId
+    current_return_target: ast.FlowNodeId
+    current_true_target: ast.FlowNodeId
+    current_false_target: ast.FlowNodeId
+    current_exception_target: ast.FlowNodeId
+    pre_switch_case_flow: ast.FlowNodeId
+    emit_flags: nf.NodeFlags
+    seen_this_keyword: bool
+    has_explicit_return: bool
+    has_flow_effects: bool
+    in_assignment_pattern: bool
+    seen_parse_error: bool
+    symbol_count: i64
+    not_const_enum_only_modules: map.HashMap(ast.SymbolId, bool)
+    expando_assignments: Buf(ExpandoAssignmentInfo)
+    bind_diagnostics: Buf(diag.DiagnosticId)
+    pattern_ambient_modules: Buf(hand.PatternAmbientModule)
+
+    fn finish(sink b: Binder) BindResult {
+        b.a.free(b.not_const_enum_only_modules)
+        b.a.free(b.expando_assignments)
+        b.a.free(b.bind_diagnostics)
+        b.a.free(b.pattern_ambient_modules)
+        return BindResult{
+            .factory = b.factory,
+            .symbols = b.symbols,
+            .flows = b.flows,
+            .diags = b.diags,
+        }
+    }
+
+    fn new_symbol(inout b: Binder, flags: sf.SymbolFlags, name: str) ast.SymbolId {
+        b.symbol_count = b.symbol_count + 1
+        return b.symbols.new_symbol(b.a, flags, name)
+    }
+
+    fn get_locals(inout b: Binder, container: ast.NodeId) ast.SymbolTableId {
+        const existing = b.factory.locals(container)
+        if (existing != sym.SYMBOL_TABLE_ID_NONE) {
+            return existing
+        }
+        const tbl = b.symbols.new_symbol_table(b.a)
+        b.factory.set_locals(container, tbl)
+        return tbl
+    }
+
+    fn get_exports(inout b: Binder, symbol: ast.SymbolId) ast.SymbolTableId {
+        const existing = b.symbols.exports(symbol)
+        if (existing != sym.SYMBOL_TABLE_ID_NONE) {
+            return existing
+        }
+        const tbl = b.symbols.new_symbol_table(b.a)
+        b.symbols.set_exports(symbol, tbl)
+        return tbl
+    }
+
+    fn get_members(inout b: Binder, symbol: ast.SymbolId) ast.SymbolTableId {
+        const existing = b.symbols.members(symbol)
+        if (existing != sym.SYMBOL_TABLE_ID_NONE) {
+            return existing
+        }
+        const tbl = b.symbols.new_symbol_table(b.a)
+        b.symbols.set_members(symbol, tbl)
+        return tbl
+    }
+
+    fn get_global_exports(inout b: Binder) ast.SymbolTableId {
+        const fi = b.factory.data_idx(b.file)
+        const existing = b.factory.source_file_data[fi].global_exports
+        if (existing != sym.SYMBOL_TABLE_ID_NONE) {
+            return existing
+        }
+        const tbl = b.symbols.new_symbol_table(b.a)
+        b.factory.source_file_data[fi].global_exports = tbl
+        return tbl
+    }
+
+    fn declare_symbol(inout b: Binder, symbol_table: ast.SymbolTableId, parent: ast.SymbolId, node: ast.NodeId, includes: sf.SymbolFlags, excludes: sf.SymbolFlags) ast.SymbolId {
+        return b.declare_symbol_ex(symbol_table, parent, node, includes, excludes, false, false)
+    }
+
+    fn declare_symbol_ex(inout b: Binder, symbol_table: ast.SymbolTableId, parent: ast.SymbolId, node: ast.NodeId, includes: sf.SymbolFlags, excludes: sf.SymbolFlags, is_replaceable_by_method: bool, is_computed_name: bool) ast.SymbolId {
+        const is_default_export = ast_util.has_syntactic_modifier(b.factory, node, mf.MODIFIER_FLAGS_DEFAULT) or
+            (b.factory.is_export_specifier(node) and ast_util.module_export_name_is_default(b.factory, b.a, b.factory.export_specifier(node).name))
+        var name: str = ""
+        if (is_computed_name) {
+            name = sym.INTERNAL_SYMBOL_NAME_COMPUTED
+        } else if (is_default_export and parent != sym.SYMBOL_ID_NONE) {
+            name = sym.INTERNAL_SYMBOL_NAME_DEFAULT
+        } else {
+            name = b.get_declaration_name(node)
+        }
+        var symbol = sym.SYMBOL_ID_NONE
+        if (name == sym.INTERNAL_SYMBOL_NAME_MISSING) {
+            symbol = b.new_symbol(sf.SYMBOL_FLAGS_NONE, sym.INTERNAL_SYMBOL_NAME_MISSING)
+        } else {
+            symbol = b.symbols.table_get(symbol_table, name)
+            if (symbol == sym.SYMBOL_ID_NONE) {
+                symbol = b.new_symbol(sf.SYMBOL_FLAGS_NONE, name)
+                b.symbols.table_set(b.a, symbol_table, name, symbol)
+                if (is_replaceable_by_method) {
+                    b.symbols.set_flags(symbol, b.symbols.flags(symbol) | sf.SYMBOL_FLAGS_REPLACEABLE_BY_METHOD)
+                }
+            } else if (is_replaceable_by_method and b.symbols.flags(symbol) & sf.SYMBOL_FLAGS_REPLACEABLE_BY_METHOD == 0) {
+                return symbol
+            } else if (b.symbols.flags(symbol) & excludes != 0) {
+                if (b.symbols.flags(symbol) & sf.SYMBOL_FLAGS_REPLACEABLE_BY_METHOD != 0) {
+                    symbol = b.new_symbol(sf.SYMBOL_FLAGS_NONE, name)
+                    b.symbols.table_set(b.a, symbol_table, name, symbol)
+                } else if (!(includes & sf.SYMBOL_FLAGS_VARIABLE != 0 and b.symbols.flags(symbol) & sf.SYMBOL_FLAGS_ASSIGNMENT != 0 or
+                    includes & sf.SYMBOL_FLAGS_ASSIGNMENT != 0 and b.symbols.flags(symbol) & sf.SYMBOL_FLAGS_VARIABLE != 0)) {
+                    var message: msgs.Message = m.DUPLICATE_IDENTIFIER_0
+                    if (b.symbols.flags(symbol) & sf.SYMBOL_FLAGS_BLOCK_SCOPED_VARIABLE != 0) {
+                        message = m.CANNOT_REDECLARE_BLOCK_SCOPED_VARIABLE_0
+                    }
+                    var message_needs_name = true
+                    if (b.symbols.flags(symbol) & sf.SYMBOL_FLAGS_ENUM != 0 or includes & sf.SYMBOL_FLAGS_ENUM != 0) {
+                        message = m.ENUM_DECLARATIONS_CAN_ONLY_MERGE_WITH_NAMESPACE_OR_OTHER_ENUM_DECLARATIONS
+                        message_needs_name = false
+                    }
+                    var multiple_default_exports = false
+                    if (@len(b.symbols.declarations(symbol)) != 0) {
+                        if (is_default_export) {
+                            message = m.A_MODULE_CANNOT_HAVE_MULTIPLE_DEFAULT_EXPORTS
+                            message_needs_name = false
+                            multiple_default_exports = true
+                        } else if (b.factory.is_export_assignment(node) and !b.factory.export_assignment(node).is_export_equals) {
+                            message = m.A_MODULE_CANNOT_HAVE_MULTIPLE_DEFAULT_EXPORTS
+                            message_needs_name = false
+                            multiple_default_exports = true
+                        }
+                    }
+                    var declaration_name = ast_util.get_name_of_declaration(b.factory, b.a, node)
+                    if (declaration_name == ast.NODE_ID_NONE) {
+                        declaration_name = node
+                    }
+                    var d_main: diag.DiagnosticId = diag.DIAGNOSTIC_ID_NONE
+                    if (message_needs_name) {
+                        const dn = b.get_display_name(node)
+                        d_main = b.create_diagnostic_for_node(declaration_name, message, [_]str{ dn }[0..])
+                    } else {
+                        d_main = b.create_diagnostic_for_node(declaration_name, message, NO_ARGS[0..])
+                    }
+                    if (b.factory.is_type_alias_declaration(node) and ast_util.node_is_missing(b.factory, hand.type_(b.factory, node)) and ast_util.has_syntactic_modifier(b.factory, node, mf.MODIFIER_FLAGS_EXPORT) and b.symbols.flags(symbol) & (sf.SYMBOL_FLAGS_ALIAS | sf.SYMBOL_FLAGS_TYPE | sf.SYMBOL_FLAGS_NAMESPACE) != 0) {
+                        const suggestion = b.a.concat("export type { ", b.factory.identifier(b.factory.type_alias_declaration(node).name).text, " }")
+                        const rel = b.create_diagnostic_for_node(node, m.DID_YOU_MEAN_0, [_]str{ b.a.leak(suggestion) }[0..])
+                        b.a.free(suggestion)
+                        _ = b.diags.add_related_info(b.a, d_main, rel)
+                    }
+                    const decl_count = @len(b.symbols.declarations(symbol))
+                    var idx: i64 = 0
+                    while (idx < decl_count) {
+                        const declaration = b.symbols.declarations(symbol)[idx]
+                        var decl = ast_util.get_name_of_declaration(b.factory, b.a, declaration)
+                        if (decl == ast.NODE_ID_NONE) {
+                            decl = declaration
+                        }
+                        var d_prev: diag.DiagnosticId = diag.DIAGNOSTIC_ID_NONE
+                        if (message_needs_name) {
+                            const dn = b.get_display_name(declaration)
+                            d_prev = b.create_diagnostic_for_node(decl, message, [_]str{ dn }[0..])
+                        } else {
+                            d_prev = b.create_diagnostic_for_node(decl, message, NO_ARGS[0..])
+                        }
+                        if (multiple_default_exports) {
+                            const rel_msg = if (idx == 0) m.ANOTHER_EXPORT_DEFAULT_IS_HERE else m.X_AND_HERE
+                            const rel1 = b.create_diagnostic_for_node(declaration_name, rel_msg, NO_ARGS[0..])
+                            _ = b.diags.add_related_info(b.a, d_prev, rel1)
+                        }
+                        b.add_diagnostic(d_prev)
+                        if (multiple_default_exports) {
+                            const rel2 = b.create_diagnostic_for_node(decl, m.THE_FIRST_EXPORT_DEFAULT_IS_HERE, NO_ARGS[0..])
+                            _ = b.diags.add_related_info(b.a, d_main, rel2)
+                        }
+                        idx = idx + 1
+                    }
+                    b.add_diagnostic(d_main)
+                    if (b.symbols.flags(symbol) & sf.SYMBOL_FLAGS_ACCESSOR != 0 and b.symbols.flags(symbol) & sf.SYMBOL_FLAGS_ACCESSOR != includes & sf.SYMBOL_FLAGS_ACCESSOR) {
+                        b.symbols.set_flags(symbol, b.symbols.flags(symbol) | sf.SYMBOL_FLAGS_ACCESSOR)
+                    }
+                    symbol = b.new_symbol(sf.SYMBOL_FLAGS_NONE, name)
+                }
+            }
+        }
+        b.add_declaration_to_symbol(symbol, node, includes)
+        if (b.symbols.parent(symbol) == sym.SYMBOL_ID_NONE) {
+            b.symbols.set_parent(symbol, parent)
+        } else if (b.symbols.parent(symbol) != parent) {
+            @panic("Existing symbol parent should match new one")
+        }
+        return symbol
+    }
+
+    fn get_declaration_name(inout b: Binder, node: ast.NodeId) str {
+        if (b.factory.is_export_assignment(node)) {
+            return if (b.factory.export_assignment(node).is_export_equals) sym.INTERNAL_SYMBOL_NAME_EXPORT_EQUALS else sym.INTERNAL_SYMBOL_NAME_DEFAULT
+        }
+        const name = ast_util.get_name_of_declaration(b.factory, b.a, node)
+        if (name != ast.NODE_ID_NONE) {
+            if (ast_util.is_ambient_module(b.factory, node)) {
+                const module_name = hand.text(b.factory, b.a, name)
+                if (ast_util.is_global_scope_augmentation(b.factory, node)) {
+                    return sym.INTERNAL_SYMBOL_NAME_GLOBAL
+                }
+                const pat = pattern.try_parse_pattern(module_name)
+                if (pat.is_valid() and pat.star_index >= 0) {
+                    const attrs = b.factory.module_declaration(node).attributes
+                    if (attrs != ast.NODE_ID_NONE) {
+                        var buf: Buf(u8) = .empty
+                        b.a.append_str(&buf, sym.INTERNAL_SYMBOL_NAME_PREFIX)
+                        b.a.append_str(&buf, "\"")
+                        b.a.append_str(&buf, module_name)
+                        b.a.append_str(&buf, "\"pattern@")
+                        b.a.append_int(&buf, @as(i64, @as(u32, attrs)))
+                        const s = b.a.leak(buf)
+                        b.a.free(buf)
+                        return s
+                    }
+                }
+                const quoted = b.a.concat("\"", module_name, "\"")
+                const s = b.a.leak(quoted)
+                b.a.free(quoted)
+                return s
+            }
+            if (b.factory.is_private_identifier(name)) {
+                const containing_class = ast_util.get_containing_class(b.factory, node)
+                if (containing_class == ast.NODE_ID_NONE) {
+                    return sym.INTERNAL_SYMBOL_NAME_MISSING
+                }
+                return get_symbol_name_for_private_identifier(b.a, &b.symbols, b.factory.symbol(containing_class), hand.text(b.factory, b.a, name))
+            }
+            if (ast_util.is_property_name_literal(b.factory, name) or b.factory.is_jsx_namespaced_name(name)) {
+                return hand.text(b.factory, b.a, name)
+            }
+            if (b.factory.is_computed_property_name(name)) {
+                const name_expr = b.factory.computed_property_name(name).expression
+                if (ast_util.is_string_or_numeric_literal_like(b.factory, name_expr)) {
+                    return hand.text(b.factory, b.a, name_expr)
+                }
+                if (ast_util.is_signed_numeric_literal(b.factory, name_expr)) {
+                    const unary = b.factory.prefix_unary_expression(name_expr)
+                    const joined = b.a.concat(tokens.token_to_string(unary.operator), hand.text(b.factory, b.a, unary.operand))
+                    const s = b.a.leak(joined)
+                    b.a.free(joined)
+                    return s
+                }
+                @panic("Only computed properties with literal names have declaration names")
+            }
+            return sym.INTERNAL_SYMBOL_NAME_MISSING
+        }
+        switch (b.factory.kind(node)) {
+            k.KIND_CONSTRUCTOR => {
+                return sym.INTERNAL_SYMBOL_NAME_CONSTRUCTOR
+            }
+            k.KIND_FUNCTION_TYPE, k.KIND_CALL_SIGNATURE => {
+                return sym.INTERNAL_SYMBOL_NAME_CALL
+            }
+            k.KIND_CONSTRUCTOR_TYPE, k.KIND_CONSTRUCT_SIGNATURE => {
+                return sym.INTERNAL_SYMBOL_NAME_NEW
+            }
+            k.KIND_INDEX_SIGNATURE => {
+                return sym.INTERNAL_SYMBOL_NAME_INDEX
+            }
+            k.KIND_EXPORT_DECLARATION => {
+                return sym.INTERNAL_SYMBOL_NAME_EXPORT_STAR
+            }
+            k.KIND_SOURCE_FILE, k.KIND_BINARY_EXPRESSION => {
+                return sym.INTERNAL_SYMBOL_NAME_EXPORT_EQUALS
+            }
+            else => {}
+        }
+        return sym.INTERNAL_SYMBOL_NAME_MISSING
+    }
+
+    fn get_display_name(inout b: Binder, node: ast.NodeId) str {
+        const name_node = b.factory.name(node)
+        if (name_node != ast.NODE_ID_NONE) {
+            const dn = scanner_util.declaration_name_to_string(b.factory, b.a, b.file, name_node)
+            const s = b.a.leak(dn)
+            b.a.free(dn)
+            return s
+        }
+        const name = b.get_declaration_name(node)
+        if (name != sym.INTERNAL_SYMBOL_NAME_MISSING) {
+            return name
+        }
+        return "(Missing)"
+    }
+
+    fn declare_module_member(inout b: Binder, node: ast.NodeId, symbol_flags: sf.SymbolFlags, symbol_excludes: sf.SymbolFlags) ast.SymbolId {
+        const container = b.container
+        const has_export_modifier = ast_util.get_combined_modifier_flags(b.factory, node) & mf.MODIFIER_FLAGS_EXPORT != 0 or ast_util.is_implicitly_exported_jsdoc_declaration(b.factory, node)
+        if (symbol_flags & sf.SYMBOL_FLAGS_ALIAS != 0) {
+            if (b.factory.kind(node) == k.KIND_EXPORT_SPECIFIER or (b.factory.kind(node) == k.KIND_IMPORT_EQUALS_DECLARATION and has_export_modifier)) {
+                const csym = b.factory.symbol(container)
+                const exports = b.get_exports(csym)
+                return b.declare_symbol(exports, csym, node, symbol_flags, symbol_excludes)
+            }
+            const locals = b.get_locals(container)
+            return b.declare_symbol(locals, sym.SYMBOL_ID_NONE, node, symbol_flags, symbol_excludes)
+        }
+        if (!ast_util.is_ambient_module(b.factory, node) and (has_export_modifier or b.factory.flags(container) & nf.NODE_FLAGS_EXPORT_CONTEXT != 0)) {
+            if (!b.factory.is_locals_container(container) or (ast_util.has_syntactic_modifier(b.factory, node, mf.MODIFIER_FLAGS_DEFAULT) and b.get_declaration_name(node) == sym.INTERNAL_SYMBOL_NAME_MISSING)) {
+                const csym = b.factory.symbol(container)
+                const exports = b.get_exports(csym)
+                return b.declare_symbol(exports, csym, node, symbol_flags, symbol_excludes)
+            }
+            const export_kind = if (symbol_flags & sf.SYMBOL_FLAGS_VALUE != 0) sf.SYMBOL_FLAGS_EXPORT_VALUE else sf.SYMBOL_FLAGS_NONE
+            const locals = b.get_locals(container)
+            const local = b.declare_symbol(locals, sym.SYMBOL_ID_NONE, node, export_kind, symbol_excludes)
+            const csym = b.factory.symbol(container)
+            const exports = b.get_exports(csym)
+            const exp_sym = b.declare_symbol(exports, csym, node, symbol_flags, symbol_excludes)
+            b.symbols.set_export_symbol(local, exp_sym)
+            b.factory.set_local_symbol(node, local)
+            return local
+        }
+        const locals = b.get_locals(container)
+        return b.declare_symbol(locals, sym.SYMBOL_ID_NONE, node, symbol_flags, symbol_excludes)
+    }
+
+    fn declare_class_member(inout b: Binder, node: ast.NodeId, symbol_flags: sf.SymbolFlags, symbol_excludes: sf.SymbolFlags) ast.SymbolId {
+        const csym = b.factory.symbol(b.container)
+        if (ast_util.is_static(b.factory, node)) {
+            const exports = b.get_exports(csym)
+            return b.declare_symbol(exports, csym, node, symbol_flags, symbol_excludes)
+        }
+        const members = b.get_members(csym)
+        return b.declare_symbol(members, csym, node, symbol_flags, symbol_excludes)
+    }
+
+    fn declare_source_file_member(inout b: Binder, node: ast.NodeId, symbol_flags: sf.SymbolFlags, symbol_excludes: sf.SymbolFlags) ast.SymbolId {
+        if (ast_util.is_external_module(b.factory, b.file)) {
+            return b.declare_module_member(node, symbol_flags, symbol_excludes)
+        }
+        const locals = b.get_locals(b.file)
+        return b.declare_symbol(locals, sym.SYMBOL_ID_NONE, node, symbol_flags, symbol_excludes)
+    }
+
+    fn declare_symbol_and_add_to_symbol_table(inout b: Binder, node: ast.NodeId, symbol_flags: sf.SymbolFlags, symbol_excludes: sf.SymbolFlags) ast.SymbolId {
+        switch (b.factory.kind(b.container)) {
+            k.KIND_MODULE_DECLARATION => {
+                return b.declare_module_member(node, symbol_flags, symbol_excludes)
+            }
+            k.KIND_SOURCE_FILE => {
+                return b.declare_source_file_member(node, symbol_flags, symbol_excludes)
+            }
+            k.KIND_CLASS_EXPRESSION, k.KIND_CLASS_DECLARATION => {
+                return b.declare_class_member(node, symbol_flags, symbol_excludes)
+            }
+            k.KIND_ENUM_DECLARATION => {
+                const csym = b.factory.symbol(b.container)
+                const exports = b.get_exports(csym)
+                return b.declare_symbol(exports, csym, node, symbol_flags, symbol_excludes)
+            }
+            k.KIND_TYPE_LITERAL, k.KIND_OBJECT_LITERAL_EXPRESSION, k.KIND_INTERFACE_DECLARATION, k.KIND_JSX_ATTRIBUTES => {
+                const csym = b.factory.symbol(b.container)
+                const members = b.get_members(csym)
+                return b.declare_symbol(members, csym, node, symbol_flags, symbol_excludes)
+            }
+            k.KIND_FUNCTION_TYPE, k.KIND_CONSTRUCTOR_TYPE, k.KIND_CALL_SIGNATURE, k.KIND_CONSTRUCT_SIGNATURE, k.KIND_INDEX_SIGNATURE, k.KIND_METHOD_DECLARATION, k.KIND_METHOD_SIGNATURE, k.KIND_CONSTRUCTOR, k.KIND_GET_ACCESSOR, k.KIND_SET_ACCESSOR, k.KIND_FUNCTION_DECLARATION, k.KIND_FUNCTION_EXPRESSION, k.KIND_ARROW_FUNCTION, k.KIND_CLASS_STATIC_BLOCK_DECLARATION, k.KIND_TYPE_ALIAS_DECLARATION, k.KIND_JS_TYPE_ALIAS_DECLARATION, k.KIND_MAPPED_TYPE => {
+                const locals = b.get_locals(b.container)
+                return b.declare_symbol(locals, sym.SYMBOL_ID_NONE, node, symbol_flags, symbol_excludes)
+            }
+            else => {}
+        }
+        @panic("Unhandled case in declareSymbolAndAddToSymbolTable")
+    }
+
+    fn new_flow_node(inout b: Binder, flags: fl.FlowFlags) ast.FlowNodeId {
+        return b.flows.new_flow_node(b.a, flags)
+    }
+
+    fn add_antecedent(inout b: Binder, label: ast.FlowNodeId, antecedent: ast.FlowNodeId) void {
+        if (b.flows.flags(antecedent) & fl.FLOW_FLAGS_UNREACHABLE != 0) {
+            return
+        }
+        var last = fl.FLOW_LIST_ID_NONE
+        var cur = b.flows.antecedents(label)
+        while (cur != fl.FLOW_LIST_ID_NONE) {
+            const entry = b.flows.list(cur)
+            if (entry.flow == antecedent) {
+                return
+            }
+            last = cur
+            cur = entry.next
+        }
+        const item = b.flows.new_flow_list(b.a, antecedent, fl.FLOW_LIST_ID_NONE)
+        if (last == fl.FLOW_LIST_ID_NONE) {
+            b.flows.set_antecedents(label, item)
+        } else {
+            b.flows.lists[@as(i64, @as(u32, last))].next = item
+        }
+        set_flow_node_referenced(&b.flows, antecedent)
+    }
+
+    fn finish_flow_label(b: Binder, label: ast.FlowNodeId) ast.FlowNodeId {
+        const ants = b.flows.antecedents(label)
+        if (ants == fl.FLOW_LIST_ID_NONE) {
+            return b.unreachable_flow
+        }
+        const entry = b.flows.list(ants)
+        if (entry.next == fl.FLOW_LIST_ID_NONE) {
+            return entry.flow
+        }
+        return label
+    }
+
+    fn bind(inout b: Binder, node: ast.NodeId) bool {
+        if (node == ast.NODE_ID_NONE) {
+            return false
+        }
+        switch (b.factory.kind(node)) {
+            k.KIND_IDENTIFIER => {
+                b.factory.set_identifier_flow_node(node, b.current_flow)
+                b.check_contextual_identifier(node)
+            }
+            k.KIND_THIS_KEYWORD, k.KIND_SUPER_KEYWORD => {
+                if (b.factory.kind(node) == k.KIND_THIS_KEYWORD) {
+                    b.seen_this_keyword = true
+                }
+                b.factory.set_flow_node(node, b.current_flow)
+            }
+            k.KIND_QUALIFIED_NAME => {
+                if (b.current_flow != fl.FLOW_NODE_ID_NONE and ast_util.is_part_of_type_query(b.factory, node)) {
+                    b.factory.set_qualified_name_flow_node(node, b.current_flow)
+                }
+            }
+            k.KIND_META_PROPERTY => {
+                b.factory.set_meta_property_flow_node(node, b.current_flow)
+            }
+            k.KIND_PRIVATE_IDENTIFIER => {
+                b.check_private_identifier(node)
+            }
+            k.KIND_PROPERTY_ACCESS_EXPRESSION, k.KIND_ELEMENT_ACCESS_EXPRESSION => {
+                if (b.current_flow != fl.FLOW_NODE_ID_NONE and is_narrowable_reference(b.factory, b.a, node)) {
+                    b.factory.set_flow_node(node, b.current_flow)
+                }
+            }
+            k.KIND_BINARY_EXPRESSION => {
+                switch (ast_util.get_assignment_declaration_kind(b.factory, b.a, node)) {
+                    ast_util.JS_DECLARATION_KIND_MODULE_EXPORTS => {
+                        b.bind_module_exports_assignment(node)
+                    }
+                    ast_util.JS_DECLARATION_KIND_EXPORTS_PROPERTY => {
+                        b.bind_exports_or_object_define_property(node)
+                    }
+                    ast_util.JS_DECLARATION_KIND_PROPERTY => {
+                        b.bind_expando_property_assignment(node)
+                    }
+                    ast_util.JS_DECLARATION_KIND_THIS_PROPERTY => {
+                        b.bind_this_property_assignment(node)
+                    }
+                    else => {}
+                }
+                b.check_strict_mode_binary_expression(node)
+            }
+            k.KIND_CATCH_CLAUSE => {
+                b.check_strict_mode_catch_clause(node)
+            }
+            k.KIND_DELETE_EXPRESSION => {
+                b.check_strict_mode_delete_expression(node)
+            }
+            k.KIND_POSTFIX_UNARY_EXPRESSION => {
+                b.check_strict_mode_postfix_unary_expression(node)
+            }
+            k.KIND_PREFIX_UNARY_EXPRESSION => {
+                b.check_strict_mode_prefix_unary_expression(node)
+            }
+            k.KIND_WITH_STATEMENT => {
+                b.check_strict_mode_with_statement(node)
+            }
+            k.KIND_LABELED_STATEMENT => {
+                b.check_strict_mode_labeled_statement(node)
+            }
+            k.KIND_THIS_TYPE => {
+                b.seen_this_keyword = true
+            }
+            k.KIND_TYPE_PARAMETER => {
+                b.bind_type_parameter(node)
+            }
+            k.KIND_PARAMETER => {
+                b.bind_parameter(node)
+            }
+            k.KIND_VARIABLE_DECLARATION => {
+                b.bind_variable_declaration_or_binding_element(node)
+            }
+            k.KIND_BINDING_ELEMENT => {
+                b.factory.set_binding_element_flow_node(node, b.current_flow)
+                b.bind_variable_declaration_or_binding_element(node)
+            }
+            k.KIND_PROPERTY_DECLARATION, k.KIND_PROPERTY_SIGNATURE => {
+                b.bind_property_worker(node)
+            }
+            k.KIND_PROPERTY_ASSIGNMENT, k.KIND_SHORTHAND_PROPERTY_ASSIGNMENT => {
+                b.bind_property_or_method_or_accessor(node, sf.SYMBOL_FLAGS_PROPERTY, sf.SYMBOL_FLAGS_PROPERTY_EXCLUDES)
+            }
+            k.KIND_ENUM_MEMBER => {
+                b.bind_property_or_method_or_accessor(node, sf.SYMBOL_FLAGS_ENUM_MEMBER, sf.SYMBOL_FLAGS_ENUM_MEMBER_EXCLUDES)
+            }
+            k.KIND_CALL_SIGNATURE, k.KIND_CONSTRUCT_SIGNATURE, k.KIND_INDEX_SIGNATURE => {
+                _ = b.declare_symbol_and_add_to_symbol_table(node, sf.SYMBOL_FLAGS_SIGNATURE, sf.SYMBOL_FLAGS_NONE)
+            }
+            k.KIND_METHOD_DECLARATION, k.KIND_METHOD_SIGNATURE => {
+                const excludes = if (ast_util.is_object_literal_method(b.factory, node)) sf.SYMBOL_FLAGS_VALUE else sf.SYMBOL_FLAGS_METHOD_EXCLUDES
+                b.bind_property_or_method_or_accessor(node, sf.SYMBOL_FLAGS_METHOD | get_optional_symbol_flag_for_node(b.factory, node), excludes)
+            }
+            k.KIND_FUNCTION_DECLARATION => {
+                b.bind_function_declaration(node)
+            }
+            k.KIND_CONSTRUCTOR => {
+                _ = b.declare_symbol_and_add_to_symbol_table(node, sf.SYMBOL_FLAGS_CONSTRUCTOR, sf.SYMBOL_FLAGS_NONE)
+            }
+            k.KIND_GET_ACCESSOR => {
+                b.bind_property_or_method_or_accessor(node, sf.SYMBOL_FLAGS_GET_ACCESSOR, sf.SYMBOL_FLAGS_GET_ACCESSOR_EXCLUDES)
+            }
+            k.KIND_SET_ACCESSOR => {
+                b.bind_property_or_method_or_accessor(node, sf.SYMBOL_FLAGS_SET_ACCESSOR, sf.SYMBOL_FLAGS_SET_ACCESSOR_EXCLUDES)
+            }
+            k.KIND_FUNCTION_TYPE, k.KIND_CONSTRUCTOR_TYPE => {
+                b.bind_function_or_constructor_type(node)
+            }
+            k.KIND_TYPE_LITERAL, k.KIND_MAPPED_TYPE => {
+                b.bind_anonymous_declaration(node, sf.SYMBOL_FLAGS_TYPE_LITERAL, sym.INTERNAL_SYMBOL_NAME_TYPE)
+            }
+            k.KIND_OBJECT_LITERAL_EXPRESSION => {
+                b.bind_anonymous_declaration(node, sf.SYMBOL_FLAGS_OBJECT_LITERAL, sym.INTERNAL_SYMBOL_NAME_OBJECT)
+            }
+            k.KIND_FUNCTION_EXPRESSION, k.KIND_ARROW_FUNCTION => {
+                b.bind_function_expression(node)
+            }
+            k.KIND_CLASS_EXPRESSION, k.KIND_CLASS_DECLARATION => {
+                b.bind_class_like_declaration(node)
+            }
+            k.KIND_INTERFACE_DECLARATION => {
+                b.bind_block_scoped_declaration(node, sf.SYMBOL_FLAGS_INTERFACE, sf.SYMBOL_FLAGS_INTERFACE_EXCLUDES)
+            }
+            k.KIND_CALL_EXPRESSION => {
+                switch (ast_util.get_assignment_declaration_kind(b.factory, b.a, node)) {
+                    ast_util.JS_DECLARATION_KIND_OBJECT_DEFINE_PROPERTY_VALUE => {
+                        b.bind_expando_property_assignment(node)
+                    }
+                    ast_util.JS_DECLARATION_KIND_OBJECT_DEFINE_PROPERTY_EXPORTS => {
+                        b.bind_exports_or_object_define_property(node)
+                    }
+                    else => {}
+                }
+                if (ast_util.is_in_js_file(b.factory, node)) {
+                    b.bind_call_expression(node)
+                }
+            }
+            k.KIND_TYPE_ALIAS_DECLARATION => {
+                b.bind_block_scoped_declaration(node, sf.SYMBOL_FLAGS_TYPE_ALIAS, sf.SYMBOL_FLAGS_TYPE_ALIAS_EXCLUDES)
+            }
+            k.KIND_JS_TYPE_ALIAS_DECLARATION => {
+                if (!b.factory.is_source_file(b.block_scope_container)) {
+                    b.bind_block_scoped_declaration(node, sf.SYMBOL_FLAGS_TYPE_ALIAS, sf.SYMBOL_FLAGS_TYPE_ALIAS_EXCLUDES)
+                }
+            }
+            k.KIND_ENUM_DECLARATION => {
+                b.bind_enum_declaration(node)
+            }
+            k.KIND_MODULE_DECLARATION => {
+                b.bind_module_declaration(node)
+            }
+            k.KIND_IMPORT_EQUALS_DECLARATION, k.KIND_NAMESPACE_IMPORT, k.KIND_IMPORT_SPECIFIER, k.KIND_EXPORT_SPECIFIER => {
+                _ = b.declare_symbol_and_add_to_symbol_table(node, sf.SYMBOL_FLAGS_ALIAS, sf.SYMBOL_FLAGS_ALIAS_EXCLUDES)
+            }
+            k.KIND_NAMESPACE_EXPORT_DECLARATION => {
+                b.bind_namespace_export_declaration(node)
+            }
+            k.KIND_IMPORT_CLAUSE => {
+                b.bind_import_clause(node)
+            }
+            k.KIND_EXPORT_DECLARATION => {
+                b.bind_export_declaration(node)
+            }
+            k.KIND_EXPORT_ASSIGNMENT => {
+                b.bind_export_assignment(node)
+            }
+            k.KIND_SOURCE_FILE => {
+                b.bind_source_file_if_external_module()
+            }
+            k.KIND_JSX_ATTRIBUTES => {
+                b.bind_jsx_attributes(node)
+            }
+            k.KIND_JSX_ATTRIBUTE => {
+                b.bind_jsx_attribute(node, sf.SYMBOL_FLAGS_PROPERTY, sf.SYMBOL_FLAGS_PROPERTY_EXCLUDES)
+            }
+            else => {}
+        }
+
+        var this_node_or_any_subnodes_has_error = b.factory.flags(node) & nf.NODE_FLAGS_THIS_NODE_HAS_ERROR != 0
+        if (b.factory.kind(node) > k.KIND_LAST_TOKEN) {
+            const save_seen_parse_error = b.seen_parse_error
+            b.seen_parse_error = false
+            const container_flags = get_container_flags(b.factory, node)
+            if (container_flags == CONTAINER_FLAGS_NONE) {
+                b.bind_children(node)
+            } else {
+                b.bind_container(node, container_flags)
+            }
+            if (b.seen_parse_error) {
+                this_node_or_any_subnodes_has_error = true
+            }
+            b.seen_parse_error = save_seen_parse_error
+        }
+        if (this_node_or_any_subnodes_has_error) {
+            b.factory.set_flags(node, b.factory.flags(node) | nf.NODE_FLAGS_THIS_NODE_OR_ANY_SUB_NODES_HAS_ERROR)
+            b.seen_parse_error = true
+        }
+        return false
+    }
+
+    fn bind_property_worker(inout b: Binder, node: ast.NodeId) void {
+        const is_auto_accessor = ast_util.is_auto_accessor_property_declaration(b.factory, node)
+        const includes = if (is_auto_accessor) sf.SYMBOL_FLAGS_ACCESSOR else sf.SYMBOL_FLAGS_PROPERTY
+        const excludes = if (is_auto_accessor) sf.SYMBOL_FLAGS_ACCESSOR_EXCLUDES else sf.SYMBOL_FLAGS_PROPERTY_EXCLUDES
+        b.bind_property_or_method_or_accessor(node, includes | get_optional_symbol_flag_for_node(b.factory, node), excludes)
+    }
+
+    fn bind_source_file_if_external_module(inout b: Binder) void {
+        b.set_export_context_flag(b.file)
+        if (ast_util.is_external_or_common_js_module(b.factory, b.file)) {
+            b.bind_source_file_as_external_module()
+        } else if (ast_util.is_json_source_file(b.factory, b.file)) {
+            b.bind_source_file_as_external_module()
+            const original_symbol = b.factory.symbol(b.file)
+            const exports = b.get_exports(original_symbol)
+            _ = b.declare_symbol(exports, original_symbol, b.file, sf.SYMBOL_FLAGS_PROPERTY, sf.SYMBOL_FLAGS_ALL)
+            b.factory.set_symbol(b.file, original_symbol)
+        }
+    }
+
+    fn bind_source_file_as_external_module(inout b: Binder) void {
+        const fname = @as(str, b.factory.source_file(b.file).file_name)
+        const no_ext = ext.remove_file_extension(fname)
+        const quoted = b.a.concat("\"", no_ext, "\"")
+        const s = b.a.leak(quoted)
+        b.a.free(quoted)
+        b.bind_anonymous_declaration(b.file, sf.SYMBOL_FLAGS_VALUE_MODULE, s)
+    }
+
+    fn bind_module_declaration(inout b: Binder, node: ast.NodeId) void {
+        b.set_export_context_flag(node)
+        if (ast_util.is_ambient_module(b.factory, node)) {
+            if (ast_util.has_syntactic_modifier(b.factory, node, mf.MODIFIER_FLAGS_EXPORT)) {
+                b.error_on_first_token(node, m.X_EXPORT_MODIFIER_CANNOT_BE_APPLIED_TO_AMBIENT_MODULES_AND_MODULE_AUGMENTATIONS_SINCE_THEY_ARE_ALWAYS_VISIBLE, NO_ARGS[0..])
+            }
+            if (ast_util.is_module_augmentation_external(b.factory, node)) {
+                _ = b.declare_module_symbol(node)
+            } else {
+                const name = b.factory.module_declaration(node).name
+                const symbol = b.declare_symbol_and_add_to_symbol_table(node, sf.SYMBOL_FLAGS_VALUE_MODULE, sf.SYMBOL_FLAGS_VALUE_MODULE_EXCLUDES)
+
+                if (b.factory.is_string_literal(name)) {
+                    const attrs = b.factory.module_declaration(node).attributes
+                    const name_text = b.factory.string_literal(name).text
+                    const pat = pattern.try_parse_pattern(name_text)
+                    if (!pat.is_valid()) {
+                        b.error_on_first_token(name, m.PATTERN_0_CAN_HAVE_AT_MOST_ONE_ASTERISK_CHARACTER, [_]str{ name_text }[0..])
+                    } else if (pat.star_index >= 0) {
+                        b.a.push(&b.pattern_ambient_modules, hand.PatternAmbientModule{ .pattern = pat, .symbol = symbol })
+                    } else if (attrs != ast.NODE_ID_NONE) {
+                        b.error_on_node(name, m.AN_AMBIENT_MODULE_DECLARATION_WITH_IMPORT_ATTRIBUTES_MUST_USE_A_PATTERN_NAME_WITH_AN_ASTERISK_CHARACTER, NO_ARGS[0..])
+                    }
+                }
+            }
+        } else {
+            const state = b.declare_module_symbol(node)
+            if (state != ast_util.MODULE_INSTANCE_STATE_NON_INSTANTIATED) {
+                const symbol = b.factory.symbol(node)
+                const const_enum_only = (b.symbols.flags(symbol) & (sf.SYMBOL_FLAGS_FUNCTION | sf.SYMBOL_FLAGS_CLASS | sf.SYMBOL_FLAGS_REGULAR_ENUM) == 0) and
+                    state == ast_util.MODULE_INSTANCE_STATE_CONST_ENUM_ONLY and
+                    !b.not_const_enum_only_modules.contains(symbol)
+                if (const_enum_only) {
+                    b.symbols.set_flags(symbol, b.symbols.flags(symbol) | sf.SYMBOL_FLAGS_CONST_ENUM_ONLY_MODULE)
+                } else {
+                    b.symbols.set_flags(symbol, b.symbols.flags(symbol) & ~sf.SYMBOL_FLAGS_CONST_ENUM_ONLY_MODULE)
+                    b.not_const_enum_only_modules.put(b.a, symbol, true)
+                }
+            }
+        }
+    }
+
+    fn declare_module_symbol(inout b: Binder, node: ast.NodeId) ast_util.ModuleInstanceState {
+        const state = ast_util.get_module_instance_state(b.factory, b.a, node)
+        const instantiated = state != ast_util.MODULE_INSTANCE_STATE_NON_INSTANTIATED
+        const flags = if (instantiated) sf.SYMBOL_FLAGS_VALUE_MODULE else sf.SYMBOL_FLAGS_NAMESPACE_MODULE
+        const excludes = if (instantiated) sf.SYMBOL_FLAGS_VALUE_MODULE_EXCLUDES else sf.SYMBOL_FLAGS_NAMESPACE_MODULE_EXCLUDES
+        _ = b.declare_symbol_and_add_to_symbol_table(node, flags, excludes)
+        return state
+    }
+
+    fn bind_namespace_export_declaration(inout b: Binder, node: ast.NodeId) void {
+        if (b.factory.modifiers(node) != ast.NODE_LIST_ID_NONE) {
+            b.error_on_node(node, m.MODIFIERS_CANNOT_APPEAR_HERE, NO_ARGS[0..])
+        }
+        const parent = b.factory.parent(node)
+        if (!b.factory.is_source_file(parent)) {
+            b.error_on_node(node, m.GLOBAL_MODULE_EXPORTS_MAY_ONLY_APPEAR_AT_TOP_LEVEL, NO_ARGS[0..])
+        } else if (!ast_util.is_external_module(b.factory, parent)) {
+            b.error_on_node(node, m.GLOBAL_MODULE_EXPORTS_MAY_ONLY_APPEAR_IN_MODULE_FILES, NO_ARGS[0..])
+        } else if (!b.factory.source_file(parent).is_declaration_file) {
+            b.error_on_node(node, m.GLOBAL_MODULE_EXPORTS_MAY_ONLY_APPEAR_IN_DECLARATION_FILES, NO_ARGS[0..])
+        } else {
+            const globals = b.get_global_exports()
+            _ = b.declare_symbol(globals, b.factory.symbol(b.file), node, sf.SYMBOL_FLAGS_ALIAS, sf.SYMBOL_FLAGS_ALIAS_EXCLUDES)
+        }
+    }
+
+    fn bind_import_clause(inout b: Binder, node: ast.NodeId) void {
+        if (b.factory.import_clause(node).name != ast.NODE_ID_NONE) {
+            _ = b.declare_symbol_and_add_to_symbol_table(node, sf.SYMBOL_FLAGS_ALIAS, sf.SYMBOL_FLAGS_ALIAS_EXCLUDES)
+        }
+    }
+
+    fn bind_export_declaration(inout b: Binder, node: ast.NodeId) void {
+        const decl = b.factory.export_declaration(node)
+        const csym = b.factory.symbol(b.container)
+        if (csym == sym.SYMBOL_ID_NONE) {
+            const dn = b.get_declaration_name(node)
+            b.bind_anonymous_declaration(node, sf.SYMBOL_FLAGS_EXPORT_STAR, dn)
+        } else if (decl.export_clause == ast.NODE_ID_NONE) {
+            const exports = b.get_exports(csym)
+            _ = b.declare_symbol(exports, csym, node, sf.SYMBOL_FLAGS_EXPORT_STAR, sf.SYMBOL_FLAGS_NONE)
+        } else if (b.factory.is_namespace_export(decl.export_clause)) {
+            const exports = b.get_exports(csym)
+            _ = b.declare_symbol(exports, csym, decl.export_clause, sf.SYMBOL_FLAGS_ALIAS, sf.SYMBOL_FLAGS_ALIAS_EXCLUDES)
+        }
+    }
+
+    fn bind_export_assignment(inout b: Binder, node: ast.NodeId) void {
+        const container = b.container
+        const csym = b.factory.symbol(container)
+        if (csym == sym.SYMBOL_ID_NONE and b.factory.is_export_assignment(node)) {
+            const dn = b.get_declaration_name(node)
+            b.bind_anonymous_declaration(node, sf.SYMBOL_FLAGS_VALUE, dn)
+        } else {
+            const flags = if (ast_util.expression_is_alias(b.factory, b.a, hand.expression(b.factory, b.a, node))) sf.SYMBOL_FLAGS_ALIAS else sf.SYMBOL_FLAGS_PROPERTY
+            const exports = b.get_exports(csym)
+            const symbol = b.declare_symbol(exports, csym, node, flags, sf.SYMBOL_FLAGS_ALL)
+            if (b.factory.export_assignment(node).is_export_equals) {
+                set_value_declaration(b.factory, &b.symbols, symbol, node)
+            }
+        }
+    }
+
+    fn bind_jsx_attributes(inout b: Binder, node: ast.NodeId) void {
+        b.bind_anonymous_declaration(node, sf.SYMBOL_FLAGS_OBJECT_LITERAL, sym.INTERNAL_SYMBOL_NAME_JSX_ATTRIBUTES)
+    }
+
+    fn bind_jsx_attribute(inout b: Binder, node: ast.NodeId, symbol_flags: sf.SymbolFlags, symbol_excludes: sf.SymbolFlags) void {
+        _ = b.declare_symbol_and_add_to_symbol_table(node, symbol_flags, symbol_excludes)
+    }
+
+    fn set_export_context_flag(inout b: Binder, node: ast.NodeId) void {
+        if (b.factory.flags(node) & nf.NODE_FLAGS_AMBIENT != 0 and !b.has_export_declarations(node)) {
+            b.factory.set_flags(node, b.factory.flags(node) | nf.NODE_FLAGS_EXPORT_CONTEXT)
+        } else {
+            b.factory.set_flags(node, b.factory.flags(node) & ~nf.NODE_FLAGS_EXPORT_CONTEXT)
+        }
+    }
+
+    fn has_export_declarations(b: Binder, node: ast.NodeId) bool {
+        var stmts_list = ast.NODE_LIST_ID_NONE
+        switch (b.factory.kind(node)) {
+            k.KIND_SOURCE_FILE => {
+                stmts_list = b.factory.source_file(node).statements
+            }
+            k.KIND_MODULE_DECLARATION => {
+                const body = hand.body(b.factory, node)
+                if (body != ast.NODE_ID_NONE and b.factory.is_module_block(body)) {
+                    stmts_list = b.factory.module_block(body).statements
+                }
+            }
+            else => {}
+        }
+        for (b.factory.node_list_nodes(stmts_list)) |s| {
+            if (b.factory.is_export_declaration(s) or b.factory.is_export_assignment(s)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    fn bind_function_expression(inout b: Binder, node: ast.NodeId) void {
+        if (!b.factory.source_file(b.file).is_declaration_file and b.factory.flags(node) & nf.NODE_FLAGS_AMBIENT == 0 and ast_util.is_async_function(b.factory, node)) {
+            b.emit_flags = b.emit_flags | nf.NODE_FLAGS_HAS_ASYNC_FUNCTIONS
+        }
+        b.factory.set_flow_node(node, b.current_flow)
+        var binding_name = sym.INTERNAL_SYMBOL_NAME_FUNCTION
+        if (b.factory.is_function_expression(node) and b.factory.function_expression(node).name != ast.NODE_ID_NONE) {
+            b.check_strict_mode_function_name(node)
+            binding_name = b.factory.identifier(b.factory.function_expression(node).name).text
+        }
+        b.bind_anonymous_declaration(node, sf.SYMBOL_FLAGS_FUNCTION, binding_name)
+    }
+
+    fn bind_call_expression(inout b: Binder, node: ast.NodeId) void {
+        if (b.factory.source_file(b.file).common_js_module_indicator == ast.NODE_ID_NONE and ast_util.is_require_call(b.factory, node, false)) {
+            _ = b.set_common_js_module_indicator(node)
+        }
+    }
+
+    fn set_common_js_module_indicator(inout b: Binder, node: ast.NodeId) bool {
+        const fi = b.factory.data_idx(b.file)
+        const ext_ind = b.factory.source_file_data[fi].external_module_indicator
+        if (ext_ind != ast.NODE_ID_NONE and ext_ind != b.file) {
+            return false
+        }
+        if (b.factory.source_file_data[fi].common_js_module_indicator == ast.NODE_ID_NONE) {
+            b.factory.source_file_data[fi].common_js_module_indicator = node
+            if (ext_ind == ast.NODE_ID_NONE) {
+                b.bind_source_file_as_external_module()
+            }
+        }
+        return true
+    }
+
+    fn bind_class_like_declaration(inout b: Binder, node: ast.NodeId) void {
+        const name = b.factory.name(node)
+        switch (b.factory.kind(node)) {
+            k.KIND_CLASS_DECLARATION => {
+                b.bind_block_scoped_declaration(node, sf.SYMBOL_FLAGS_CLASS, sf.SYMBOL_FLAGS_CLASS_EXCLUDES)
+            }
+            k.KIND_CLASS_EXPRESSION => {
+                var name_text = sym.INTERNAL_SYMBOL_NAME_CLASS
+                if (name != ast.NODE_ID_NONE) {
+                    name_text = hand.text(b.factory, b.a, name)
+                }
+                b.bind_anonymous_declaration(node, sf.SYMBOL_FLAGS_CLASS, name_text)
+            }
+            else => {}
+        }
+        const symbol = b.factory.symbol(node)
+        const prototype_symbol = b.new_symbol(sf.SYMBOL_FLAGS_PROPERTY | sf.SYMBOL_FLAGS_PROTOTYPE, "prototype")
+        const exports = b.get_exports(symbol)
+        const symbol_export = b.symbols.table_get(exports, "prototype")
+        if (symbol_export != sym.SYMBOL_ID_NONE) {
+            const first_decl = b.symbols.declarations(symbol_export)[0]
+            const sn = sym.symbol_name(b.factory, b.a, b.symbols, prototype_symbol)
+            b.error_on_node(first_decl, m.DUPLICATE_IDENTIFIER_0, [_]str{ sn }[0..])
+        }
+        b.symbols.table_set(b.a, exports, "prototype", prototype_symbol)
+        b.symbols.set_parent(prototype_symbol, symbol)
+    }
+
+    fn bind_property_or_method_or_accessor(inout b: Binder, node: ast.NodeId, symbol_flags: sf.SymbolFlags, symbol_excludes: sf.SymbolFlags) void {
+        if (!b.factory.source_file(b.file).is_declaration_file and b.factory.flags(node) & nf.NODE_FLAGS_AMBIENT == 0 and ast_util.is_async_function(b.factory, node)) {
+            b.emit_flags = b.emit_flags | nf.NODE_FLAGS_HAS_ASYNC_FUNCTIONS
+        }
+        if (b.current_flow != fl.FLOW_NODE_ID_NONE and ast_util.is_object_literal_or_class_expression_method_or_accessor(b.factory, node)) {
+            b.factory.set_flow_node(node, b.current_flow)
+        }
+        if (ast_util.has_dynamic_name(b.factory, b.a, node)) {
+            b.bind_anonymous_declaration(node, symbol_flags, sym.INTERNAL_SYMBOL_NAME_COMPUTED)
+        } else {
+            _ = b.declare_symbol_and_add_to_symbol_table(node, symbol_flags, symbol_excludes)
+        }
+    }
+
+    fn bind_function_or_constructor_type(inout b: Binder, node: ast.NodeId) void {
+        const dn = b.get_declaration_name(node)
+        const symbol = b.new_symbol(sf.SYMBOL_FLAGS_SIGNATURE, dn)
+        b.add_declaration_to_symbol(symbol, node, sf.SYMBOL_FLAGS_SIGNATURE)
+        const type_literal_symbol = b.new_symbol(sf.SYMBOL_FLAGS_TYPE_LITERAL, sym.INTERNAL_SYMBOL_NAME_TYPE)
+        b.add_declaration_to_symbol(type_literal_symbol, node, sf.SYMBOL_FLAGS_TYPE_LITERAL)
+        const members = b.symbols.new_symbol_table(b.a)
+        b.symbols.set_members(type_literal_symbol, members)
+        b.symbols.table_set(b.a, members, dn, symbol)
+    }
+
+    fn add_late_bound_assignment_declaration_to_symbol(inout b: Binder, node: ast.NodeId, symbol: ast.SymbolId) void {
+        const exports = b.get_exports(symbol)
+        var assignment_symbol = b.symbols.table_get(exports, sym.INTERNAL_SYMBOL_NAME_ASSIGNMENT_DECLARATION)
+        if (assignment_symbol == sym.SYMBOL_ID_NONE) {
+            assignment_symbol = b.new_symbol(sf.SYMBOL_FLAGS_NONE, sym.INTERNAL_SYMBOL_NAME_ASSIGNMENT_DECLARATION)
+            b.symbols.table_set(b.a, exports, sym.INTERNAL_SYMBOL_NAME_ASSIGNMENT_DECLARATION, assignment_symbol)
+        }
+        b.symbols.add_declaration(b.a, assignment_symbol, node)
+    }
+
+    fn bind_module_exports_assignment(inout b: Binder, node: ast.NodeId) void {
+        if (b.set_common_js_module_indicator(node)) {
+            const csym = b.factory.symbol(b.file)
+            const flags = if (ast_util.expression_is_alias(b.factory, b.a, b.factory.binary_expression(node).right)) sf.SYMBOL_FLAGS_ALIAS else sf.SYMBOL_FLAGS_PROPERTY
+            const exports = b.get_exports(csym)
+            const symbol = b.declare_symbol(exports, csym, node, flags, sf.SYMBOL_FLAGS_NONE)
+            set_value_declaration(b.factory, &b.symbols, symbol, node)
+        }
+    }
+
+    fn bind_expando_property_assignment(inout b: Binder, node: ast.NodeId) void {
+        b.a.push(&b.expando_assignments, ExpandoAssignmentInfo{
+            .node = node,
+            .container = b.container,
+            .block_scope_container = b.block_scope_container,
+        })
+    }
+
+    fn bind_deferred_expando_assignments(inout b: Binder) void {
+        var i: i64 = 0
+        while (i < @len(b.expando_assignments)) {
+            const info = b.expando_assignments[i]
+            b.container = info.container
+            b.block_scope_container = info.block_scope_container
+            b.bind_deferred_expando_assignment(info.node)
+            i = i + 1
+        }
+    }
+
+    fn bind_common_js_type_exports(inout b: Binder, module_symbol: ast.SymbolId) void {
+        if (module_symbol == sym.SYMBOL_ID_NONE) {
+            return
+        }
+        const module_exports = b.symbols.exports(module_symbol)
+        if (module_exports == sym.SYMBOL_TABLE_ID_NONE) {
+            return
+        }
+        const export_equals = b.symbols.table_get(module_exports, sym.INTERNAL_SYMBOL_NAME_EXPORT_EQUALS)
+        if (export_equals != sym.SYMBOL_ID_NONE) {
+            var to_promote: Buf(ast.SymbolId) = .empty
+            defer b.a.free(to_promote)
+            const idx = @as(i64, @as(u32, module_exports))
+            for (b.symbols.tables[idx].entries) |e| {
+                const s = e.val
+                if (b.symbols.name(s) != sym.INTERNAL_SYMBOL_NAME_EXPORT_EQUALS and b.symbols.flags(s) & (sf.SYMBOL_FLAGS_TYPE | sf.SYMBOL_FLAGS_NAMESPACE) != 0) {
+                    b.a.push(&to_promote, s)
+                }
+            }
+            for (to_promote) |s| {
+                const eq_exports = b.get_exports(export_equals)
+                const sname = b.symbols.name(s)
+                b.symbols.table_set(b.a, eq_exports, sname, s)
+                b.symbols.set_flags(export_equals, b.symbols.flags(export_equals) | sf.SYMBOL_FLAGS_NAMESPACE_MODULE)
+            }
+        }
+    }
+
+    fn bind_deferred_expando_assignment(inout b: Binder, node: ast.NodeId) void {
+        const parent = get_parent_of_property_assignment(b.factory, b.a, node)
+        var symbol = b.lookup_entity(parent, b.block_scope_container)
+        if (symbol == sym.SYMBOL_ID_NONE) {
+            symbol = b.lookup_entity(parent, b.container)
+        }
+        symbol = get_initializer_symbol(b.factory, b.symbols, symbol)
+        if (symbol != sym.SYMBOL_ID_NONE) {
+            if (ast_util.has_dynamic_name(b.factory, b.a, node)) {
+                b.bind_anonymous_declaration(node, sf.SYMBOL_FLAGS_PROPERTY | sf.SYMBOL_FLAGS_ASSIGNMENT, sym.INTERNAL_SYMBOL_NAME_COMPUTED)
+                b.add_late_bound_assignment_declaration_to_symbol(node, symbol)
+            } else {
+                const exports = b.get_exports(symbol)
+                const dn = b.get_declaration_name(node)
+                const existing = b.symbols.table_get(exports, dn)
+                if (existing == sym.SYMBOL_ID_NONE or b.symbols.flags(existing) & sf.SYMBOL_FLAGS_ASSIGNMENT != 0) {
+                    _ = b.declare_symbol(exports, symbol, node, sf.SYMBOL_FLAGS_PROPERTY | sf.SYMBOL_FLAGS_ASSIGNMENT, sf.SYMBOL_FLAGS_PROPERTY_EXCLUDES)
+                }
+            }
+        }
+    }
+
+    fn bind_exports_or_object_define_property(inout b: Binder, node: ast.NodeId) void {
+        if (b.set_common_js_module_indicator(node)) {
+            const csym = b.factory.symbol(b.file)
+            const flags = if (b.factory.is_binary_expression(node) and ast_util.expression_is_alias(b.factory, b.a, b.factory.binary_expression(node).right)) sf.SYMBOL_FLAGS_ALIAS else sf.SYMBOL_FLAGS_FUNCTION_SCOPED_VARIABLE
+            const exports = b.get_exports(csym)
+            _ = b.declare_symbol(exports, csym, node, flags, sf.SYMBOL_FLAGS_FUNCTION_SCOPED_VARIABLE_EXCLUDES)
+        }
+    }
+
+    fn bind_this_property_assignment(inout b: Binder, node: ast.NodeId) void {
+        if (!ast_util.is_in_js_file(b.factory, node)) {
+            return
+        }
+        const bin = b.factory.binary_expression(node)
+        if ((b.factory.is_property_access_expression(bin.left) and b.factory.is_private_identifier(b.factory.property_access_expression(bin.left).name)) or b.this_container == ast.NODE_ID_NONE) {
+            return
+        }
+        const res = b.get_this_class_and_symbol_table()
+        if (res.symbol_table != sym.SYMBOL_TABLE_ID_NONE) {
+            if (ast_util.has_dynamic_name(b.factory, b.a, node)) {
+                _ = b.declare_symbol_ex(res.symbol_table, res.class_symbol, node, sf.SYMBOL_FLAGS_PROPERTY, sf.SYMBOL_FLAGS_NONE, true, true)
+                b.add_late_bound_assignment_declaration_to_symbol(node, res.class_symbol)
+            } else {
+                _ = b.declare_symbol_ex(res.symbol_table, res.class_symbol, node, sf.SYMBOL_FLAGS_PROPERTY | sf.SYMBOL_FLAGS_ASSIGNMENT, sf.SYMBOL_FLAGS_NONE, true, false)
+            }
+        } else if (b.factory.kind(b.this_container) != k.KIND_FUNCTION_DECLARATION and b.factory.kind(b.this_container) != k.KIND_FUNCTION_EXPRESSION) {
+            @panic("Unhandled case in bindThisPropertyAssignment")
+        }
+    }
+
+    fn get_this_class_and_symbol_table(inout b: Binder) ThisClassTable {
+        if (b.this_container == ast.NODE_ID_NONE) {
+            return ThisClassTable{ .class_symbol = sym.SYMBOL_ID_NONE, .symbol_table = sym.SYMBOL_TABLE_ID_NONE }
+        }
+        switch (b.factory.kind(b.this_container)) {
+            k.KIND_FUNCTION_DECLARATION, k.KIND_FUNCTION_EXPRESSION => {}
+            k.KIND_CONSTRUCTOR, k.KIND_PROPERTY_DECLARATION, k.KIND_METHOD_DECLARATION, k.KIND_GET_ACCESSOR, k.KIND_SET_ACCESSOR, k.KIND_CLASS_STATIC_BLOCK_DECLARATION => {
+                const class_symbol = b.factory.symbol(b.factory.parent(b.this_container))
+                const tbl = if (ast_util.is_static(b.factory, b.this_container)) b.get_exports(class_symbol) else b.get_members(class_symbol)
+                return ThisClassTable{ .class_symbol = class_symbol, .symbol_table = tbl }
+            }
+            else => {}
+        }
+        return ThisClassTable{ .class_symbol = sym.SYMBOL_ID_NONE, .symbol_table = sym.SYMBOL_TABLE_ID_NONE }
+    }
+
+    fn bind_enum_declaration(inout b: Binder, node: ast.NodeId) void {
+        if (ast_util.is_enum_const(b.factory, node)) {
+            b.bind_block_scoped_declaration(node, sf.SYMBOL_FLAGS_CONST_ENUM, sf.SYMBOL_FLAGS_CONST_ENUM_EXCLUDES)
+        } else {
+            b.bind_block_scoped_declaration(node, sf.SYMBOL_FLAGS_REGULAR_ENUM, sf.SYMBOL_FLAGS_REGULAR_ENUM_EXCLUDES)
+        }
+    }
+
+    fn bind_variable_declaration_or_binding_element(inout b: Binder, node: ast.NodeId) void {
+        const name = b.factory.name(node)
+        b.check_strict_mode_eval_or_arguments(node, name)
+        if (name != ast.NODE_ID_NONE and !ast_util.is_binding_pattern(b.factory, name)) {
+            if (ast_util.is_variable_declaration_initialized_to_require(b.factory, node)) {
+                _ = b.declare_symbol_and_add_to_symbol_table(node, sf.SYMBOL_FLAGS_ALIAS, sf.SYMBOL_FLAGS_ALIAS_EXCLUDES)
+            } else if (ast_util.is_block_or_catch_scoped(b.factory, node)) {
+                b.bind_block_scoped_declaration(node, sf.SYMBOL_FLAGS_BLOCK_SCOPED_VARIABLE, sf.SYMBOL_FLAGS_BLOCK_SCOPED_VARIABLE_EXCLUDES)
+            } else if (ast_util.is_part_of_parameter_declaration(b.factory, node)) {
+                _ = b.declare_symbol_and_add_to_symbol_table(node, sf.SYMBOL_FLAGS_FUNCTION_SCOPED_VARIABLE, sf.SYMBOL_FLAGS_PARAMETER_EXCLUDES)
+            } else {
+                _ = b.declare_symbol_and_add_to_symbol_table(node, sf.SYMBOL_FLAGS_FUNCTION_SCOPED_VARIABLE, sf.SYMBOL_FLAGS_FUNCTION_SCOPED_VARIABLE_EXCLUDES)
+            }
+        }
+    }
+
+    fn bind_parameter(inout b: Binder, node: ast.NodeId) void {
+        const decl = b.factory.parameter_declaration(node)
+        if (b.factory.flags(node) & nf.NODE_FLAGS_AMBIENT == 0) {
+            b.check_strict_mode_eval_or_arguments(node, decl.name)
+        }
+        if (ast_util.is_binding_pattern(b.factory, decl.name)) {
+            const parent = b.factory.parent(node)
+            const params = hand.parameters(b.factory, parent)
+            var index: i64 = -1
+            var i: i64 = 0
+            while (i < @len(params)) {
+                if (params[i] == node) {
+                    index = i
+                    break
+                }
+                i = i + 1
+            }
+            var buf: Buf(u8) = .empty
+            b.a.append_str(&buf, "__")
+            b.a.append_int(&buf, index)
+            const s = b.a.leak(buf)
+            b.a.free(buf)
+            b.bind_anonymous_declaration(node, sf.SYMBOL_FLAGS_FUNCTION_SCOPED_VARIABLE, s)
+        } else {
+            _ = b.declare_symbol_and_add_to_symbol_table(node, sf.SYMBOL_FLAGS_FUNCTION_SCOPED_VARIABLE, sf.SYMBOL_FLAGS_PARAMETER_EXCLUDES)
+        }
+        const parent = b.factory.parent(node)
+        if (ast_util.is_parameter_property_declaration(b.factory, node, parent)) {
+            const class_decl = b.factory.parent(parent)
+            const csym = b.factory.symbol(class_decl)
+            const flags = sf.SYMBOL_FLAGS_PROPERTY | (if (decl.question_token != ast.NODE_ID_NONE) sf.SYMBOL_FLAGS_OPTIONAL else sf.SYMBOL_FLAGS_NONE)
+            const members = b.get_members(csym)
+            _ = b.declare_symbol(members, csym, node, flags, sf.SYMBOL_FLAGS_PROPERTY_EXCLUDES)
+        }
+    }
+
+    fn bind_function_declaration(inout b: Binder, node: ast.NodeId) void {
+        if (!b.factory.source_file(b.file).is_declaration_file and b.factory.flags(node) & nf.NODE_FLAGS_AMBIENT == 0 and ast_util.is_async_function(b.factory, node)) {
+            b.emit_flags = b.emit_flags | nf.NODE_FLAGS_HAS_ASYNC_FUNCTIONS
+        }
+        b.check_strict_mode_function_name(node)
+        b.bind_block_scoped_declaration(node, sf.SYMBOL_FLAGS_FUNCTION, sf.SYMBOL_FLAGS_FUNCTION_EXCLUDES)
+    }
+
+    fn get_infer_type_container(b: Binder, node: ast.NodeId) ast.NodeId {
+        const extends_type = ast_util.find_ancestor(b.factory, node, fn(n: ast.NodeId) bool {
+            const p = b.factory.parent(n)
+            return p != ast.NODE_ID_NONE and b.factory.is_conditional_type_node(p) and b.factory.conditional_type_node(p).extends_type == n
+        })
+        if (extends_type != ast.NODE_ID_NONE) {
+            return b.factory.parent(extends_type)
+        }
+        return ast.NODE_ID_NONE
+    }
+
+    fn bind_anonymous_declaration(inout b: Binder, node: ast.NodeId, symbol_flags: sf.SymbolFlags, name: str) void {
+        const symbol = b.new_symbol(symbol_flags, name)
+        if (symbol_flags & (sf.SYMBOL_FLAGS_ENUM_MEMBER | sf.SYMBOL_FLAGS_CLASS_MEMBER) != 0) {
+            b.symbols.set_parent(symbol, b.factory.symbol(b.container))
+        }
+        b.add_declaration_to_symbol(symbol, node, symbol_flags)
+    }
+
+    fn bind_block_scoped_declaration(inout b: Binder, node: ast.NodeId, symbol_flags: sf.SymbolFlags, symbol_excludes: sf.SymbolFlags) void {
+        switch (b.factory.kind(b.block_scope_container)) {
+            k.KIND_MODULE_DECLARATION => {
+                _ = b.declare_module_member(node, symbol_flags, symbol_excludes)
+            }
+            k.KIND_SOURCE_FILE => {
+                if (ast_util.is_external_or_common_js_module(b.factory, b.container)) {
+                    _ = b.declare_module_member(node, symbol_flags, symbol_excludes)
+                } else {
+                    const locals = b.get_locals(b.block_scope_container)
+                    _ = b.declare_symbol(locals, sym.SYMBOL_ID_NONE, node, symbol_flags, symbol_excludes)
+                }
+            }
+            else => {
+                const locals = b.get_locals(b.block_scope_container)
+                _ = b.declare_symbol(locals, sym.SYMBOL_ID_NONE, node, symbol_flags, symbol_excludes)
+            }
+        }
+    }
+
+    fn bind_type_parameter(inout b: Binder, node: ast.NodeId) void {
+        const parent = b.factory.parent(node)
+        if (parent != ast.NODE_ID_NONE and b.factory.kind(parent) == k.KIND_INFER_TYPE) {
+            const container = b.get_infer_type_container(parent)
+            if (container != ast.NODE_ID_NONE) {
+                const locals = b.get_locals(container)
+                _ = b.declare_symbol(locals, sym.SYMBOL_ID_NONE, node, sf.SYMBOL_FLAGS_TYPE_PARAMETER, sf.SYMBOL_FLAGS_TYPE_PARAMETER_EXCLUDES)
+            } else {
+                const dn = b.get_declaration_name(node)
+                b.bind_anonymous_declaration(node, sf.SYMBOL_FLAGS_TYPE_PARAMETER, dn)
+            }
+        } else {
+            _ = b.declare_symbol_and_add_to_symbol_table(node, sf.SYMBOL_FLAGS_TYPE_PARAMETER, sf.SYMBOL_FLAGS_TYPE_PARAMETER_EXCLUDES)
+        }
+    }
+
+    fn lookup_entity(inout b: Binder, node: ast.NodeId, container: ast.NodeId) ast.SymbolId {
+        if (b.factory.is_identifier(node)) {
+            return b.lookup_name(b.factory.identifier(node).text, container)
+        }
+        const expr = hand.expression(b.factory, b.a, node)
+        if (b.factory.kind(expr) == k.KIND_THIS_KEYWORD) {
+            const res = b.get_this_class_and_symbol_table()
+            if (res.symbol_table != sym.SYMBOL_TABLE_ID_NONE) {
+                const name = ast_util.get_element_or_property_access_name(b.factory, b.a, node)
+                if (name != ast.NODE_ID_NONE) {
+                    return b.symbols.table_get(res.symbol_table, hand.text(b.factory, b.a, name))
+                }
+            }
+            return sym.SYMBOL_ID_NONE
+        }
+        const base = b.lookup_entity(expr, container)
+        const symbol = get_initializer_symbol(b.factory, b.symbols, base)
+        if (symbol != sym.SYMBOL_ID_NONE and b.symbols.exports(symbol) != sym.SYMBOL_TABLE_ID_NONE) {
+            const name = ast_util.get_element_or_property_access_name(b.factory, b.a, node)
+            if (name != ast.NODE_ID_NONE) {
+                return b.symbols.table_get(b.symbols.exports(symbol), hand.text(b.factory, b.a, name))
+            }
+        }
+        return sym.SYMBOL_ID_NONE
+    }
+
+    fn lookup_name(b: Binder, name: []u8, container: ast.NodeId) ast.SymbolId {
+        if (container == ast.NODE_ID_NONE) {
+            return sym.SYMBOL_ID_NONE
+        }
+        if (b.factory.is_locals_container(container)) {
+            const local = b.symbols.table_get(b.factory.locals(container), name)
+            if (local != sym.SYMBOL_ID_NONE) {
+                const exp = b.symbols.export_symbol(local)
+                return if (exp != sym.SYMBOL_ID_NONE) exp else local
+            }
+        }
+        const csym = b.factory.symbol(container)
+        if (csym != sym.SYMBOL_ID_NONE) {
+            return b.symbols.table_get(b.symbols.exports(csym), name)
+        }
+        return sym.SYMBOL_ID_NONE
+    }
+
+    fn check_contextual_identifier(inout b: Binder, node: ast.NodeId) void {
+        if (b.factory.source_file(b.file).diagnostics.count == 0 and b.factory.flags(node) & nf.NODE_FLAGS_AMBIENT == 0 and b.factory.flags(node) & nf.NODE_FLAGS_JSDOC == 0 and !ast_util.is_identifier_name(b.factory, node)) {
+            const original_keyword_kind = tokens.get_identifier_token(b.factory.identifier(node).text)
+            if (original_keyword_kind == k.KIND_IDENTIFIER) {
+                return
+            }
+            if (original_keyword_kind >= k.KIND_FIRST_FUTURE_RESERVED_WORD and original_keyword_kind <= k.KIND_LAST_FUTURE_RESERVED_WORD) {
+                const dn = scanner_util.declaration_name_to_string(b.factory, b.a, b.file, node)
+                const msg = b.get_strict_mode_identifier_message(node)
+                b.error_on_node(node, msg, [_]str{ b.a.leak(dn) }[0..])
+                b.a.free(dn)
+            } else if (original_keyword_kind == k.KIND_AWAIT_KEYWORD) {
+                if (ast_util.is_external_module(b.factory, b.file) and ast_util.is_in_top_level_context(b.factory, node)) {
+                    const dn = scanner_util.declaration_name_to_string(b.factory, b.a, b.file, node)
+                    b.error_on_node(node, m.IDENTIFIER_EXPECTED_0_IS_A_RESERVED_WORD_AT_THE_TOP_LEVEL_OF_A_MODULE, [_]str{ b.a.leak(dn) }[0..])
+                    b.a.free(dn)
+                } else if (b.factory.flags(node) & nf.NODE_FLAGS_AWAIT_CONTEXT != 0) {
+                    const dn = scanner_util.declaration_name_to_string(b.factory, b.a, b.file, node)
+                    b.error_on_node(node, m.IDENTIFIER_EXPECTED_0_IS_A_RESERVED_WORD_THAT_CANNOT_BE_USED_HERE, [_]str{ b.a.leak(dn) }[0..])
+                    b.a.free(dn)
+                }
+            } else if (original_keyword_kind == k.KIND_YIELD_KEYWORD and b.factory.flags(node) & nf.NODE_FLAGS_YIELD_CONTEXT != 0) {
+                const dn = scanner_util.declaration_name_to_string(b.factory, b.a, b.file, node)
+                b.error_on_node(node, m.IDENTIFIER_EXPECTED_0_IS_A_RESERVED_WORD_THAT_CANNOT_BE_USED_HERE, [_]str{ b.a.leak(dn) }[0..])
+                b.a.free(dn)
+            }
+        }
+    }
+
+    fn check_private_identifier(inout b: Binder, node: ast.NodeId) void {
+        if (b.factory.private_identifier(node).text == "#constructor") {
+            if (b.factory.source_file(b.file).diagnostics.count == 0) {
+                const dn = scanner_util.declaration_name_to_string(b.factory, b.a, b.file, node)
+                b.error_on_node(node, m.X_CONSTRUCTOR_IS_A_RESERVED_WORD, [_]str{ b.a.leak(dn) }[0..])
+                b.a.free(dn)
+            }
+        }
+    }
+
+    fn get_strict_mode_identifier_message(b: Binder, node: ast.NodeId) msgs.Message {
+        if (ast_util.get_containing_class(b.factory, node) != ast.NODE_ID_NONE) {
+            return m.IDENTIFIER_EXPECTED_0_IS_A_RESERVED_WORD_IN_STRICT_MODE_CLASS_DEFINITIONS_ARE_AUTOMATICALLY_IN_STRICT_MODE
+        }
+        if (b.factory.source_file(b.file).external_module_indicator != ast.NODE_ID_NONE) {
+            return m.IDENTIFIER_EXPECTED_0_IS_A_RESERVED_WORD_IN_STRICT_MODE_MODULES_ARE_AUTOMATICALLY_IN_STRICT_MODE
+        }
+        return m.IDENTIFIER_EXPECTED_0_IS_A_RESERVED_WORD_IN_STRICT_MODE
+    }
+
+    fn check_strict_mode_function_name(inout b: Binder, node: ast.NodeId) void {
+        if (b.factory.flags(node) & nf.NODE_FLAGS_AMBIENT == 0) {
+            b.check_strict_mode_eval_or_arguments(node, b.factory.name(node))
+        }
+    }
+
+    fn check_strict_mode_binary_expression(inout b: Binder, node: ast.NodeId) void {
+        const expr = b.factory.binary_expression(node)
+        if (ast_util.is_left_hand_side_expression(b.factory, b.a, expr.left) and ast.is_assignment_operator(b.factory.kind(expr.operator_token))) {
+            b.check_strict_mode_eval_or_arguments(node, expr.left)
+        }
+    }
+
+    fn check_strict_mode_catch_clause(inout b: Binder, node: ast.NodeId) void {
+        const clause = b.factory.catch_clause(node)
+        if (clause.variable_declaration != ast.NODE_ID_NONE) {
+            b.check_strict_mode_eval_or_arguments(node, b.factory.variable_declaration(clause.variable_declaration).name)
+        }
+    }
+
+    fn check_strict_mode_delete_expression(inout b: Binder, node: ast.NodeId) void {
+        const expr = b.factory.delete_expression(node)
+        if (b.factory.kind(expr.expression) == k.KIND_IDENTIFIER) {
+            b.error_on_node(expr.expression, m.X_DELETE_CANNOT_BE_CALLED_ON_AN_IDENTIFIER_IN_STRICT_MODE, NO_ARGS[0..])
+        }
+    }
+
+    fn check_strict_mode_postfix_unary_expression(inout b: Binder, node: ast.NodeId) void {
+        b.check_strict_mode_eval_or_arguments(node, b.factory.postfix_unary_expression(node).operand)
+    }
+
+    fn check_strict_mode_prefix_unary_expression(inout b: Binder, node: ast.NodeId) void {
+        const expr = b.factory.prefix_unary_expression(node)
+        if (expr.operator == k.KIND_PLUS_PLUS_TOKEN or expr.operator == k.KIND_MINUS_MINUS_TOKEN) {
+            b.check_strict_mode_eval_or_arguments(node, expr.operand)
+        }
+    }
+
+    fn check_strict_mode_with_statement(inout b: Binder, node: ast.NodeId) void {
+        b.error_on_first_token(node, m.X_WITH_STATEMENTS_ARE_NOT_ALLOWED_IN_STRICT_MODE, NO_ARGS[0..])
+    }
+
+    fn check_strict_mode_labeled_statement(inout b: Binder, node: ast.NodeId) void {
+        const data = b.factory.labeled_statement(node)
+        if (ast_util.is_declaration_statement(b.factory, data.statement) or b.factory.is_variable_statement(data.statement)) {
+            b.error_on_first_token(data.label, m.A_LABEL_IS_NOT_ALLOWED_HERE, NO_ARGS[0..])
+        }
+    }
+
+    fn check_strict_mode_eval_or_arguments(inout b: Binder, context_node: ast.NodeId, name: ast.NodeId) void {
+        if (name != ast.NODE_ID_NONE and is_eval_or_arguments_identifier(b.factory, name)) {
+            const msg = b.get_strict_mode_eval_or_arguments_message(context_node)
+            b.error_on_node(name, msg, [_]str{ b.factory.identifier(name).text }[0..])
+        }
+    }
+
+    fn get_strict_mode_eval_or_arguments_message(b: Binder, node: ast.NodeId) msgs.Message {
+        if (ast_util.get_containing_class(b.factory, node) != ast.NODE_ID_NONE) {
+            return m.CODE_CONTAINED_IN_A_CLASS_IS_EVALUATED_IN_JAVASCRIPT_S_STRICT_MODE_WHICH_DOES_NOT_ALLOW_THIS_USE_OF_0_FOR_MORE_INFORMATION_SEE_HTTPS_COLON_SLASH_SLASHDEVELOPER_MOZILLA_ORG_SLASHEN_US_SLASHDOCS_SLASHWEB_SLASHJAVASCRIPT_SLASHREFERENCE_SLASHSTRICT_MODE
+        }
+        if (b.factory.source_file(b.file).external_module_indicator != ast.NODE_ID_NONE) {
+            return m.INVALID_USE_OF_0_MODULES_ARE_AUTOMATICALLY_IN_STRICT_MODE
+        }
+        return m.INVALID_USE_OF_0_IN_STRICT_MODE
+    }
+
+    fn bind_container(inout b: Binder, node: ast.NodeId, container_flags: ContainerFlags) void {
+        const save_container = b.container
+        const save_this_container = b.this_container
+        const saved_block_scope_container = b.block_scope_container
+        if (container_flags & CONTAINER_FLAGS_IS_CONTAINER != 0) {
+            b.container = node
+            b.block_scope_container = node
+            if (container_flags & CONTAINER_FLAGS_HAS_LOCALS != 0) {
+                b.add_to_container_chain(node)
+            }
+        } else if (container_flags & CONTAINER_FLAGS_IS_BLOCK_SCOPED_CONTAINER != 0) {
+            b.block_scope_container = node
+            b.add_to_container_chain(node)
+        }
+        if (container_flags & CONTAINER_FLAGS_IS_THIS_CONTAINER != 0) {
+            b.this_container = node
+        }
+        if (container_flags & CONTAINER_FLAGS_IS_CONTROL_FLOW_CONTAINER != 0) {
+            const save_current_flow = b.current_flow
+            const save_break_target = b.current_break_target
+            const save_continue_target = b.current_continue_target
+            const save_return_target = b.current_return_target
+            const save_exception_target = b.current_exception_target
+            const save_has_explicit_return = b.has_explicit_return
+            const save_seen_this_keyword = b.seen_this_keyword
+            const is_immediately_invoked = (container_flags & CONTAINER_FLAGS_IS_FUNCTION_EXPRESSION != 0 and
+                !ast_util.has_syntactic_modifier(b.factory, node, mf.MODIFIER_FLAGS_ASYNC) and
+                !is_generator_function_expression(b.factory, node) and
+                ast_util.get_immediately_invoked_function_expression(b.factory, b.a, node) != ast.NODE_ID_NONE) or b.factory.kind(node) == k.KIND_CLASS_STATIC_BLOCK_DECLARATION
+            if (!is_immediately_invoked) {
+                const flow_start = b.new_flow_node(fl.FLOW_FLAGS_START)
+                b.current_flow = flow_start
+                if (container_flags & (CONTAINER_FLAGS_IS_FUNCTION_EXPRESSION | CONTAINER_FLAGS_IS_OBJECT_LITERAL_OR_CLASS_EXPRESSION_METHOD_OR_ACCESSOR) != 0) {
+                    b.flows.nodes[@as(i64, @as(u32, flow_start))].node = node
+                }
+            }
+            if (is_immediately_invoked or b.factory.kind(node) == k.KIND_CONSTRUCTOR) {
+                b.current_return_target = b.new_flow_node(fl.FLOW_FLAGS_BRANCH_LABEL)
+            } else {
+                b.current_return_target = fl.FLOW_NODE_ID_NONE
+            }
+            b.current_exception_target = fl.FLOW_NODE_ID_NONE
+            b.current_break_target = fl.FLOW_NODE_ID_NONE
+            b.current_continue_target = fl.FLOW_NODE_ID_NONE
+            b.has_explicit_return = false
+            b.seen_this_keyword = false
+            b.bind_children(node)
+            b.factory.set_flags(node, b.factory.flags(node) & ~(nf.NODE_FLAGS_REACHABILITY_AND_EMIT_FLAGS | nf.NODE_FLAGS_CONTAINS_THIS))
+            if (b.flows.flags(b.current_flow) & fl.FLOW_FLAGS_UNREACHABLE == 0 and container_flags & CONTAINER_FLAGS_IS_FUNCTION_LIKE != 0) {
+                const body = hand.body(b.factory, node)
+                if (ast_util.node_is_present(b.factory, body)) {
+                    b.factory.set_flags(node, b.factory.flags(node) | nf.NODE_FLAGS_HAS_IMPLICIT_RETURN)
+                    if (b.has_explicit_return) {
+                        b.factory.set_flags(node, b.factory.flags(node) | nf.NODE_FLAGS_HAS_EXPLICIT_RETURN)
+                    }
+                    b.factory.set_end_flow_node(node, b.current_flow)
+                }
+            }
+            if (b.seen_this_keyword) {
+                b.factory.set_flags(node, b.factory.flags(node) | nf.NODE_FLAGS_CONTAINS_THIS)
+            }
+            if (b.factory.kind(node) == k.KIND_SOURCE_FILE) {
+                b.factory.set_flags(node, b.factory.flags(node) | b.emit_flags)
+            }
+            if (b.current_return_target != fl.FLOW_NODE_ID_NONE) {
+                b.add_antecedent(b.current_return_target, b.current_flow)
+                b.current_flow = b.finish_flow_label(b.current_return_target)
+                if (b.factory.kind(node) == k.KIND_CONSTRUCTOR or b.factory.kind(node) == k.KIND_CLASS_STATIC_BLOCK_DECLARATION) {
+                    b.factory.set_return_flow_node(node, b.current_flow)
+                }
+            }
+            if (!is_immediately_invoked) {
+                b.current_flow = save_current_flow
+            }
+            b.current_break_target = save_break_target
+            b.current_continue_target = save_continue_target
+            b.current_return_target = save_return_target
+            b.current_exception_target = save_exception_target
+            b.has_explicit_return = save_has_explicit_return
+            if (container_flags & CONTAINER_FLAGS_PROPAGATES_THIS_KEYWORD != 0) {
+                b.seen_this_keyword = save_seen_this_keyword or b.seen_this_keyword
+            } else {
+                b.seen_this_keyword = save_seen_this_keyword
+            }
+        } else if (container_flags & CONTAINER_FLAGS_IS_INTERFACE != 0) {
+            const save_seen_this_keyword = b.seen_this_keyword
+            b.seen_this_keyword = false
+            b.bind_children(node)
+            if (b.seen_this_keyword) {
+                b.factory.set_flags(node, b.factory.flags(node) | nf.NODE_FLAGS_CONTAINS_THIS)
+            } else {
+                b.factory.set_flags(node, b.factory.flags(node) & ~nf.NODE_FLAGS_CONTAINS_THIS)
+            }
+            b.seen_this_keyword = save_seen_this_keyword
+        } else {
+            b.bind_children(node)
+        }
+        if (b.factory.is_source_file(node) and ast_util.is_in_js_file(b.factory, node)) {
+            const stmts_list = b.factory.source_file(node).statements
+            const sn = b.factory.node_list_len(stmts_list)
+            var si: i64 = 0
+            while (si < sn) {
+                const stmt = b.factory.node_list_nodes(stmts_list)[si]
+                if (b.factory.is_js_type_alias_declaration(stmt)) {
+                    b.bind_block_scoped_declaration(stmt, sf.SYMBOL_FLAGS_TYPE_ALIAS, sf.SYMBOL_FLAGS_TYPE_ALIAS_EXCLUDES)
+                }
+                si = si + 1
+            }
+            if (b.factory.source_file(b.file).common_js_module_indicator != ast.NODE_ID_NONE) {
+                b.declare_common_js_variable("module")
+                b.declare_common_js_variable("exports")
+            }
+        }
+        if ((b.factory.is_source_file(node) and ast_util.is_external_or_common_js_module(b.factory, node)) or ast_util.is_ambient_module(b.factory, node)) {
+            b.bind_common_js_type_exports(b.factory.symbol(node))
+        }
+        b.container = save_container
+        b.this_container = save_this_container
+        b.block_scope_container = saved_block_scope_container
+    }
+
+    fn declare_common_js_variable(inout b: Binder, name: str) void {
+        const locals = b.get_locals(b.file)
+        if (b.symbols.table_get(locals, name) == sym.SYMBOL_ID_NONE) {
+            const symbol = b.new_symbol(sf.SYMBOL_FLAGS_FUNCTION_SCOPED_VARIABLE | sf.SYMBOL_FLAGS_MODULE_EXPORTS, name)
+            b.symbols.add_declaration(b.a, symbol, b.file)
+            b.symbols.set_value_declaration(symbol, b.file)
+            if (name == "module") {
+                const exports_prop = b.new_symbol(sf.SYMBOL_FLAGS_MODULE_EXPORTS | sf.SYMBOL_FLAGS_PROPERTY, "exports")
+                b.symbols.add_declaration(b.a, exports_prop, b.file)
+                b.symbols.set_value_declaration(exports_prop, b.file)
+                b.symbols.set_parent(exports_prop, symbol)
+                const members = b.symbols.new_symbol_table(b.a)
+                b.symbols.set_members(symbol, members)
+                b.symbols.table_set(b.a, members, "exports", exports_prop)
+            }
+            b.symbols.table_set(b.a, locals, name, symbol)
+        }
+    }
+
+    fn bind_children(inout b: Binder, node: ast.NodeId) void {
+        const save_in_assignment_pattern = b.in_assignment_pattern
+        b.in_assignment_pattern = false
+
+        if (b.current_flow == b.unreachable_flow) {
+            b.factory.set_flow_node(node, fl.FLOW_NODE_ID_NONE)
+            if (ast_util.is_potentially_executable_node(b.factory, node)) {
+                b.factory.set_flags(node, b.factory.flags(node) | nf.NODE_FLAGS_UNREACHABLE)
+            }
+            b.bind_each_child(node)
+            b.in_assignment_pattern = save_in_assignment_pattern
+            return
+        }
+
+        const nk = b.factory.kind(node)
+        if (k.KIND_FIRST_STATEMENT <= nk and nk <= k.KIND_LAST_STATEMENT) {
+            b.factory.set_flow_node(node, b.current_flow)
+        }
+
+        switch (nk) {
+            k.KIND_SOURCE_FILE => {
+                const sf_data = b.factory.source_file(node)
+                b.bind_each_statement_functions_first(sf_data.statements)
+                _ = b.bind(sf_data.end_of_file_token)
+            }
+            k.KIND_BLOCK, k.KIND_MODULE_BLOCK => {
+                b.bind_each_statement_functions_first(hand.statement_list(b.factory, b.a, node))
+            }
+            k.KIND_OBJECT_LITERAL_EXPRESSION, k.KIND_ARRAY_LITERAL_EXPRESSION, k.KIND_PROPERTY_ASSIGNMENT, k.KIND_SPREAD_ELEMENT => {
+                b.in_assignment_pattern = save_in_assignment_pattern
+                b.bind_each_child(node)
+            }
+            else => {
+                // Control-flow graph specialization (bindIfStatement, bindWhileStatement,
+                // bindSwitchStatement, bindBinaryExpressionFlow, etc.) comes in PR 3.
+                b.bind_each_child(node)
+            }
+        }
+        b.in_assignment_pattern = save_in_assignment_pattern
+    }
+
+    fn bind_each_child(inout b: Binder, node: ast.NodeId) void {
+        var kids: Buf(ast.NodeId) = .empty
+        defer b.a.free(kids)
+        _ = b.factory.for_each_child(node, fn(c: ast.NodeId) bool {
+            b.a.push(&kids, c)
+            return false
+        })
+        for (kids) |c| {
+            _ = b.bind(c)
+        }
+    }
+
+    fn bind_each_statement_functions_first(inout b: Binder, statements: ast.NodeListId) void {
+        const n = b.factory.node_list_len(statements)
+        var i: i64 = 0
+        while (i < n) {
+            const node = b.factory.node_list_nodes(statements)[i]
+            if (b.factory.kind(node) == k.KIND_FUNCTION_DECLARATION) {
+                _ = b.bind(node)
+            }
+            i = i + 1
+        }
+        i = 0
+        while (i < n) {
+            const node = b.factory.node_list_nodes(statements)[i]
+            if (b.factory.kind(node) != k.KIND_FUNCTION_DECLARATION) {
+                _ = b.bind(node)
+            }
+            i = i + 1
+        }
+    }
+
+    fn add_to_container_chain(inout b: Binder, next: ast.NodeId) void {
+        if (b.last_container != ast.NODE_ID_NONE) {
+            b.factory.set_next_container(b.last_container, next)
+        }
+        b.last_container = next
+    }
+
+    fn add_declaration_to_symbol(inout b: Binder, symbol: ast.SymbolId, node: ast.NodeId, symbol_flags: sf.SymbolFlags) void {
+        b.symbols.set_flags(symbol, b.symbols.flags(symbol) | symbol_flags)
+        b.factory.set_symbol(node, symbol)
+        var found = false
+        for (b.symbols.declarations(symbol)) |d| {
+            if (d == node) {
+                found = true
+                break
+            }
+        }
+        if (!found) {
+            b.symbols.add_declaration(b.a, symbol, node)
+        }
+        const cur_flags = b.symbols.flags(symbol)
+        if (cur_flags & sf.SYMBOL_FLAGS_CONST_ENUM_ONLY_MODULE != 0 and cur_flags & (sf.SYMBOL_FLAGS_FUNCTION | sf.SYMBOL_FLAGS_CLASS | sf.SYMBOL_FLAGS_REGULAR_ENUM) != 0) {
+            b.symbols.set_flags(symbol, cur_flags & ~sf.SYMBOL_FLAGS_CONST_ENUM_ONLY_MODULE)
+            b.not_const_enum_only_modules.put(b.a, symbol, true)
+        }
+        if (symbol_flags & sf.SYMBOL_FLAGS_VALUE != 0) {
+            set_value_declaration(b.factory, &b.symbols, symbol, node)
+        }
+    }
+
+    fn error_on_node(inout b: Binder, node: ast.NodeId, message: msgs.Message, args: []str) void {
+        const d = b.create_diagnostic_for_node(node, message, args)
+        b.add_diagnostic(d)
+    }
+
+    fn error_on_first_token(inout b: Binder, node: ast.NodeId, message: msgs.Message, args: []str) void {
+        const span = scanner_util.get_range_of_token_at_position(b.factory, b.a, b.file, b.factory.pos(node))
+        const d = diag.new_diagnostic(&b.diags, b.a, b.file, span, message, args)
+        b.add_diagnostic(d)
+    }
+
+    fn create_diagnostic_for_node(inout b: Binder, node: ast.NodeId, message: msgs.Message, args: []str) diag.DiagnosticId {
+        const span = scanner_util.get_error_range_for_node(b.factory, b.a, b.file, node)
+        return diag.new_diagnostic(&b.diags, b.a, b.file, span, message, args)
+    }
+
+    fn add_diagnostic(inout b: Binder, diagnostic: diag.DiagnosticId) void {
+        b.a.push(&b.bind_diagnostics, diagnostic)
+    }
+}
+
+const ThisClassTable = struct {
+    class_symbol: ast.SymbolId
+    symbol_table: ast.SymbolTableId
+}
+
+fn bind_source_file(a: Allocator, sink factory: ast.AstStore, sink symbols: sym.SymbolStore, sink flows: fl.FlowStore, sink diags: diag.DiagnosticStore, file: ast.NodeId) BindResult {
+    if (factory.source_file(file).is_bound) {
+        return BindResult{ .factory = factory, .symbols = symbols, .flows = flows, .diags = diags }
+    }
+    var b = Binder{
+        .a = a,
+        .factory = factory,
+        .symbols = symbols,
+        .flows = flows,
+        .diags = diags,
+        .file = file,
+        .unreachable_flow = fl.FLOW_NODE_ID_NONE,
+        .container = ast.NODE_ID_NONE,
+        .this_container = ast.NODE_ID_NONE,
+        .block_scope_container = ast.NODE_ID_NONE,
+        .last_container = ast.NODE_ID_NONE,
+        .current_flow = fl.FLOW_NODE_ID_NONE,
+        .current_break_target = fl.FLOW_NODE_ID_NONE,
+        .current_continue_target = fl.FLOW_NODE_ID_NONE,
+        .current_return_target = fl.FLOW_NODE_ID_NONE,
+        .current_true_target = fl.FLOW_NODE_ID_NONE,
+        .current_false_target = fl.FLOW_NODE_ID_NONE,
+        .current_exception_target = fl.FLOW_NODE_ID_NONE,
+        .pre_switch_case_flow = fl.FLOW_NODE_ID_NONE,
+        .emit_flags = nf.NODE_FLAGS_NONE,
+        .seen_this_keyword = false,
+        .has_explicit_return = false,
+        .has_flow_effects = false,
+        .in_assignment_pattern = false,
+        .seen_parse_error = false,
+        .symbol_count = 0,
+        .not_const_enum_only_modules = map.HashMap(ast.SymbolId, bool).init(),
+        .expando_assignments = .empty,
+        .bind_diagnostics = .empty,
+        .pattern_ambient_modules = .empty,
+    }
+    b.unreachable_flow = b.new_flow_node(fl.FLOW_FLAGS_UNREACHABLE)
+    _ = b.bind(file)
+    b.bind_deferred_expando_assignments()
+
+    const fi = b.factory.data_idx(file)
+    b.factory.source_file_data[fi].is_bound = true
+    b.factory.source_file_data[fi].symbol_count = b.symbol_count
+    if (@len(b.bind_diagnostics) > 0) {
+        const span = b.diags.new_ids(a, b.bind_diagnostics[0..])
+        hand.set_source_file_bind_diagnostics(&b.factory, file, span)
+    }
+    if (@len(b.pattern_ambient_modules) > 0) {
+        const start = @as(u32, @len(b.factory.pattern_ambient_modules))
+        for (b.pattern_ambient_modules) |pm| {
+            a.push(&b.factory.pattern_ambient_modules, pm)
+        }
+        b.factory.source_file_data[fi].pattern_ambient_modules = hand.ItemSpan{
+            .start = start,
+            .count = @as(u32, @len(b.pattern_ambient_modules)),
+        }
+    }
+    return b.finish()
+}
+
+fn get_symbol_name_for_private_identifier(a: Allocator, inout symbols: sym.SymbolStore, containing_class_symbol: ast.SymbolId, description: str) str {
+    var buf: Buf(u8) = .empty
+    a.append_str(&buf, sym.INTERNAL_SYMBOL_NAME_PREFIX)
+    a.append_str(&buf, "#")
+    a.append_int(&buf, @as(i64, symbols.get_symbol_id(containing_class_symbol)))
+    a.append_str(&buf, "@")
+    a.append_str(&buf, description)
+    const s = a.leak(buf)
+    a.free(buf)
+    return s
+}
+
+fn set_flow_node_referenced(inout flows: fl.FlowStore, flow: ast.FlowNodeId) void {
+    const f = flows.flags(flow)
+    if (f & fl.FLOW_FLAGS_REFERENCED == 0) {
+        flows.set_flags(flow, f | fl.FLOW_FLAGS_REFERENCED)
+    } else {
+        flows.set_flags(flow, f | fl.FLOW_FLAGS_SHARED)
+    }
+}
+
+fn get_parent_of_property_assignment(f: ast.AstStore, a: Allocator, node: ast.NodeId) ast.NodeId {
+    switch (f.kind(node)) {
+        k.KIND_BINARY_EXPRESSION => {
+            return hand.expression(f, a, f.binary_expression(node).left)
+        }
+        k.KIND_CALL_EXPRESSION => {
+            return hand.arguments(f, a, node)[0]
+        }
+        else => {}
+    }
+    @panic("Unhandled case in getParentOfPropertyAssignment")
+}
+
+fn get_initializer_symbol(f: ast.AstStore, symbols: sym.SymbolStore, symbol: ast.SymbolId) ast.SymbolId {
+    if (symbol == sym.SYMBOL_ID_NONE or symbols.value_declaration(symbol) == ast.NODE_ID_NONE) {
+        return sym.SYMBOL_ID_NONE
+    }
+    const declaration = symbols.value_declaration(symbol)
+    if (f.is_function_declaration(declaration) or (ast_util.is_in_js_file(f, declaration) and f.is_class_declaration(declaration))) {
+        return symbol
+    }
+    if (f.is_variable_declaration(declaration) and (f.flags(f.parent(declaration)) & nf.NODE_FLAGS_CONST != 0 or ast_util.is_in_js_file(f, declaration))) {
+        const init = hand.initializer(f, declaration)
+        if (ast_util.is_expando_initializer(f, declaration, init)) {
+            return f.symbol(init)
+        }
+    }
+    if (f.is_binary_expression(declaration) and ast_util.is_in_js_file(f, declaration)) {
+        const init = f.binary_expression(declaration).right
+        if (ast_util.is_expando_initializer(f, declaration, init)) {
+            return f.symbol(init)
+        }
+    }
+    return sym.SYMBOL_ID_NONE
+}
+
+fn is_eval_or_arguments_identifier(f: ast.AstStore, node: ast.NodeId) bool {
+    if (f.is_identifier(node)) {
+        const text = f.identifier(node).text
+        return text == "eval" or text == "arguments"
+    }
+    return false
+}
+
+fn is_generator_function_expression(f: ast.AstStore, node: ast.NodeId) bool {
+    return f.is_function_expression(node) and f.function_expression(node).asterisk_token != ast.NODE_ID_NONE
+}
+
+fn set_value_declaration(f: ast.AstStore, inout symbols: sym.SymbolStore, symbol: ast.SymbolId, node: ast.NodeId) void {
+    const vd = symbols.value_declaration(symbol)
+    if (vd == ast.NODE_ID_NONE or
+        (is_assignment_declaration(f, vd) and !is_assignment_declaration(f, node)) or
+        (f.kind(vd) != f.kind(node) and is_effective_module_declaration(f, vd))) {
+        symbols.set_value_declaration(symbol, node)
+    }
+}
+
+fn get_container_flags(f: ast.AstStore, node: ast.NodeId) ContainerFlags {
+    switch (f.kind(node)) {
+        k.KIND_CLASS_EXPRESSION, k.KIND_CLASS_DECLARATION, k.KIND_ENUM_DECLARATION, k.KIND_OBJECT_LITERAL_EXPRESSION, k.KIND_TYPE_LITERAL, k.KIND_JSX_ATTRIBUTES => {
+            return CONTAINER_FLAGS_IS_CONTAINER
+        }
+        k.KIND_INTERFACE_DECLARATION => {
+            return CONTAINER_FLAGS_IS_CONTAINER | CONTAINER_FLAGS_IS_INTERFACE
+        }
+        k.KIND_MODULE_DECLARATION, k.KIND_TYPE_ALIAS_DECLARATION, k.KIND_JS_TYPE_ALIAS_DECLARATION, k.KIND_MAPPED_TYPE, k.KIND_INDEX_SIGNATURE => {
+            return CONTAINER_FLAGS_IS_CONTAINER | CONTAINER_FLAGS_HAS_LOCALS
+        }
+        k.KIND_SOURCE_FILE => {
+            return CONTAINER_FLAGS_IS_CONTAINER | CONTAINER_FLAGS_IS_CONTROL_FLOW_CONTAINER | CONTAINER_FLAGS_HAS_LOCALS
+        }
+        k.KIND_GET_ACCESSOR, k.KIND_SET_ACCESSOR, k.KIND_METHOD_DECLARATION => {
+            if (ast_util.is_object_literal_or_class_expression_method_or_accessor(f, node)) {
+                return CONTAINER_FLAGS_IS_CONTAINER | CONTAINER_FLAGS_IS_CONTROL_FLOW_CONTAINER | CONTAINER_FLAGS_HAS_LOCALS | CONTAINER_FLAGS_IS_FUNCTION_LIKE | CONTAINER_FLAGS_IS_OBJECT_LITERAL_OR_CLASS_EXPRESSION_METHOD_OR_ACCESSOR | CONTAINER_FLAGS_IS_THIS_CONTAINER
+            }
+            return CONTAINER_FLAGS_IS_CONTAINER | CONTAINER_FLAGS_IS_CONTROL_FLOW_CONTAINER | CONTAINER_FLAGS_HAS_LOCALS | CONTAINER_FLAGS_IS_FUNCTION_LIKE | CONTAINER_FLAGS_IS_THIS_CONTAINER
+        }
+        k.KIND_CONSTRUCTOR, k.KIND_FUNCTION_DECLARATION, k.KIND_CLASS_STATIC_BLOCK_DECLARATION => {
+            return CONTAINER_FLAGS_IS_CONTAINER | CONTAINER_FLAGS_IS_CONTROL_FLOW_CONTAINER | CONTAINER_FLAGS_HAS_LOCALS | CONTAINER_FLAGS_IS_FUNCTION_LIKE | CONTAINER_FLAGS_IS_THIS_CONTAINER
+        }
+        k.KIND_METHOD_SIGNATURE, k.KIND_CALL_SIGNATURE, k.KIND_FUNCTION_TYPE, k.KIND_CONSTRUCT_SIGNATURE, k.KIND_CONSTRUCTOR_TYPE => {
+            return CONTAINER_FLAGS_IS_CONTAINER | CONTAINER_FLAGS_IS_CONTROL_FLOW_CONTAINER | CONTAINER_FLAGS_HAS_LOCALS | CONTAINER_FLAGS_IS_FUNCTION_LIKE | CONTAINER_FLAGS_PROPAGATES_THIS_KEYWORD
+        }
+        k.KIND_FUNCTION_EXPRESSION => {
+            return CONTAINER_FLAGS_IS_CONTAINER | CONTAINER_FLAGS_IS_CONTROL_FLOW_CONTAINER | CONTAINER_FLAGS_HAS_LOCALS | CONTAINER_FLAGS_IS_FUNCTION_LIKE | CONTAINER_FLAGS_IS_FUNCTION_EXPRESSION | CONTAINER_FLAGS_IS_THIS_CONTAINER
+        }
+        k.KIND_ARROW_FUNCTION => {
+            return CONTAINER_FLAGS_IS_CONTAINER | CONTAINER_FLAGS_IS_CONTROL_FLOW_CONTAINER | CONTAINER_FLAGS_HAS_LOCALS | CONTAINER_FLAGS_IS_FUNCTION_LIKE | CONTAINER_FLAGS_IS_FUNCTION_EXPRESSION | CONTAINER_FLAGS_PROPAGATES_THIS_KEYWORD
+        }
+        k.KIND_MODULE_BLOCK => {
+            return CONTAINER_FLAGS_IS_CONTROL_FLOW_CONTAINER
+        }
+        k.KIND_PROPERTY_DECLARATION => {
+            if (hand.initializer(f, node) != ast.NODE_ID_NONE) {
+                return CONTAINER_FLAGS_IS_CONTROL_FLOW_CONTAINER | CONTAINER_FLAGS_IS_THIS_CONTAINER
+            }
+            return CONTAINER_FLAGS_NONE
+        }
+        k.KIND_CATCH_CLAUSE, k.KIND_FOR_STATEMENT, k.KIND_FOR_IN_STATEMENT, k.KIND_FOR_OF_STATEMENT, k.KIND_CASE_BLOCK => {
+            return CONTAINER_FLAGS_IS_BLOCK_SCOPED_CONTAINER | CONTAINER_FLAGS_HAS_LOCALS
+        }
+        k.KIND_BLOCK => {
+            const p = f.parent(node)
+            if (ast_util.is_function_like(f, p) or f.is_class_static_block_declaration(p)) {
+                return CONTAINER_FLAGS_NONE
+            }
+            return CONTAINER_FLAGS_IS_BLOCK_SCOPED_CONTAINER | CONTAINER_FLAGS_HAS_LOCALS
+        }
+        else => {}
+    }
+    return CONTAINER_FLAGS_NONE
+}
+
+fn is_narrowable_reference(f: ast.AstStore, a: Allocator, node: ast.NodeId) bool {
+    switch (f.kind(node)) {
+        k.KIND_IDENTIFIER, k.KIND_THIS_KEYWORD, k.KIND_SUPER_KEYWORD, k.KIND_META_PROPERTY => {
+            return true
+        }
+        k.KIND_PROPERTY_ACCESS_EXPRESSION, k.KIND_PARENTHESIZED_EXPRESSION, k.KIND_NON_NULL_EXPRESSION => {
+            return is_narrowable_reference(f, a, hand.expression(f, a, node))
+        }
+        k.KIND_ELEMENT_ACCESS_EXPRESSION => {
+            const expr = f.element_access_expression(node)
+            return ast_util.is_string_or_numeric_literal_like(f, expr.argument_expression) or
+                (ast_util.is_entity_name_expression(f, a, expr.argument_expression) and is_narrowable_reference(f, a, expr.expression))
+        }
+        k.KIND_BINARY_EXPRESSION => {
+            const expr = f.binary_expression(node)
+            const op = f.kind(expr.operator_token)
+            return (op == k.KIND_COMMA_TOKEN and is_narrowable_reference(f, a, expr.right)) or
+                (ast.is_assignment_operator(op) and ast_util.is_left_hand_side_expression(f, a, expr.left))
+        }
+        else => {}
+    }
+    return false
+}
+
+fn get_optional_symbol_flag_for_node(f: ast.AstStore, node: ast.NodeId) sf.SymbolFlags {
+    const pt = hand.postfix_token(f, node)
+    return if (pt != ast.NODE_ID_NONE and f.kind(pt) == k.KIND_QUESTION_TOKEN) sf.SYMBOL_FLAGS_OPTIONAL else sf.SYMBOL_FLAGS_NONE
+}
+
+fn is_assignment_declaration(f: ast.AstStore, decl: ast.NodeId) bool {
+    return f.is_binary_expression(decl) or ast_util.is_access_expression(f, decl) or f.is_identifier(decl) or f.is_call_expression(decl)
+}
+
+fn is_effective_module_declaration(f: ast.AstStore, node: ast.NodeId) bool {
+    return f.is_module_declaration(node) or f.is_identifier(node)
+}

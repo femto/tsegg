@@ -1,0 +1,29 @@
+// Port of tsc/internal/core/pattern.go.
+
+const strings = @import("../go/strings.egg")
+
+const Pattern = struct {
+    text: str
+    star_index: i64 // -1 for exact match
+
+    fn is_valid(self: Pattern) bool {
+        return self.star_index == -1 or self.star_index < @len(self.text)
+    }
+
+    fn matches(self: Pattern, candidate: []u8) bool {
+        if (self.star_index == -1) {
+            return self.text == candidate
+        }
+        return @len(candidate) >= @len(self.text) - 1 and
+            strings.has_prefix(candidate, self.text[0..self.star_index]) and
+            strings.has_suffix(candidate, self.text[self.star_index + 1..])
+    }
+}
+
+fn try_parse_pattern(pattern: str) Pattern {
+    const star_index = strings.index(pattern, "*")
+    if (star_index == -1 or !strings.contains(pattern[star_index + 1..], "*")) {
+        return Pattern{ .text = pattern, .star_index = star_index }
+    }
+    return Pattern{ .text = "", .star_index = 0 }
+}

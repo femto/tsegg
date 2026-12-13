@@ -344,7 +344,8 @@ out << "    jsdoc_cache: map.HashMap(NodeId, NodeListId)\n"
 # Go slices kept on a SourceFile, which SourceFileData holds as spans of
 # these (hand.ItemSpan).
 HAND_STORES = { "comment_directives" => "hand.CommentDirective", "pragmas" => "hand.Pragma",
-                "pragma_arguments" => "hand.PragmaArgument", "file_references" => "hand.FileReference" }
+                "pragma_arguments" => "hand.PragmaArgument", "file_references" => "hand.FileReference",
+                "pattern_ambient_modules" => "hand.PatternAmbientModule" }
 HAND_STORES.each { |f, t| out << "    #{f}: Buf(#{t})\n" }
 stored.each do |n|
   t = n.hand_written ? "hand.#{n.data_type}" : n.data_type
@@ -755,6 +756,9 @@ dispatch_data(out, "fn next_container(self: AstStore, n: NodeId) NodeId", "next_
 end
 dispatch_data(out, "fn set_next_container(inout self: AstStore, n: NodeId, v: NodeId) void", "next_container", "                return\n", ["source_file"]) do |n|
   n.hand_written ? "                self.#{n.snake}_data[self.data_idx(n)].next_container = v\n" : "                self.set_#{n.snake}_next_container(n, v)\n"
+end
+dispatch_data(out, "fn is_locals_container(self: AstStore, n: NodeId) bool", "locals", "                return false\n", ["source_file"]) do |_|
+  "                return true\n"
 end
 
 # DeepCloneReparse / DeepCloneReparseModifiers (deepclone.go)

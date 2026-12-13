@@ -1,0 +1,249 @@
+// binder.BindSourceFile: test/binder.expected is what the Go code prints for
+// the same cases (tools/goref.sh binder).
+uses io, alloc
+
+const parser = @import("tsegg/parser/parser")
+const binder = @import("tsegg/binder/binder")
+const ast = @import("tsegg/ast/ast_generated")
+const hand = @import("tsegg/ast/ast")
+const sym = @import("tsegg/ast/symbol")
+const fl = @import("tsegg/ast/flow")
+const diag = @import("tsegg/ast/diagnostic")
+const k = @import("tsegg/ast/kind_generated")
+const parseoptions = @import("tsegg/ast/parseoptions")
+const scriptkind = @import("tsegg/core/scriptkind")
+const rooted_path = @import("tsegg/tspath/rooted_path")
+const strings = @import("tsegg/go/strings")
+
+fn sort_indices(keys: []Buf(u8), inout idxs: Buf(i64)) void {
+    var i: i64 = 1
+    while (i < @len(idxs)) {
+        const cur = idxs[i]
+        var j = i - 1
+        while (j >= 0 and strings.compare(keys[idxs[j]], keys[cur]) > 0) {
+            idxs[j + 1] = idxs[j]
+            j = j - 1
+        }
+        idxs[j + 1] = cur
+        i = i + 1
+    }
+}
+
+fn dump_table(io: Io, a: Allocator, f: ast.AstStore, ss: sym.SymbolStore, label: str, tbl: ast.SymbolTableId, depth: i64) void {
+    if (tbl == sym.SYMBOL_TABLE_ID_NONE or ss.table_len(tbl) == 0) {
+        return
+    }
+    const tidx = @as(i64, @as(u32, tbl))
+    const n = @len(ss.tables[tidx].entries)
+    var keys: Buf(Buf(u8)) = .empty
+    defer a.free(keys)
+    var idxs: Buf(i64) = .empty
+    defer a.free(idxs)
+    var i: i64 = 0
+    while (i < n) {
+        a.push(&keys, a.concat(ss.tables[tidx].entries[i].key, ""))
+        a.push(&idxs, i)
+        i = i + 1
+    }
+    sort_indices(keys[0..], &idxs)
+
+    var indent: Buf(u8) = .empty
+    defer a.free(indent)
+    var d: i64 = 0
+    while (d < depth) {
+        a.append_str(&indent, "  ")
+        d = d + 1
+    }
+    io.print(indent, label, ":")
+
+    for (idxs) |ei| {
+        const s = ss.tables[tidx].entries[ei].val
+        const esc = sym.escape_all_internal_symbol_names(a, keys[ei])
+        defer a.free(esc)
+
+        var line: Buf(u8) = .empty
+        defer a.free(line)
+        a.append_str(&line, indent)
+        a.append_str(&line, "  |")
+        a.append_str(&line, esc)
+        a.append_str(&line, "| flags=")
+        a.append_int(&line, @as(i64, @as(u32, ss.flags(s))))
+        a.append_str(&line, " decls=")
+        const decls = ss.declarations(s)
+        var di: i64 = 0
+        while (di < @len(decls)) {
+            if (di > 0) {
+                a.append_str(&line, ",")
+            }
+            const dn = decls[di]
+            a.append_str(&line, f.kind(dn).string(a))
+            a.append_str(&line, "[")
+            a.append_int(&line, f.pos(dn))
+            a.append_str(&line, ",")
+            a.append_int(&line, f.end(dn))
+            a.append_str(&line, "]")
+            di = di + 1
+        }
+        const exp = ss.export_symbol(s)
+        if (exp != sym.SYMBOL_ID_NONE) {
+            a.append_str(&line, " exportFlags=")
+            a.append_int(&line, @as(i64, @as(u32, ss.flags(exp))))
+        }
+        io.print(line)
+        dump_table(io, a, f, ss, "members", ss.members(s), depth + 2)
+        dump_table(io, a, f, ss, "exports", ss.exports(s), depth + 2)
+    }
+}
+
+fn dump_containers(io: Io, a: Allocator, f: ast.AstStore, ss: sym.SymbolStore, n: ast.NodeId, depth: i64) void {
+    const locals = f.locals(n)
+    if (locals != sym.SYMBOL_TABLE_ID_NONE and ss.table_len(locals) > 0) {
+        var hdr: Buf(u8) = .empty
+        defer a.free(hdr)
+        var d: i64 = 0
+        while (d < depth) {
+            a.append_str(&hdr, "  ")
+            d = d + 1
+        }
+        a.append_str(&hdr, "container ")
+        a.append_str(&hdr, f.kind(n).string(a))
+        a.append_str(&hdr, " [")
+        a.append_int(&hdr, f.pos(n))
+        a.append_str(&hdr, ",")
+        a.append_int(&hdr, f.end(n))
+        a.append_str(&hdr, "]")
+        io.print(hdr)
+        dump_table(io, a, f, ss, "locals", locals, depth + 1)
+    }
+    if (f.kind(n) == k.KIND_SOURCE_FILE and f.symbol(n) != sym.SYMBOL_ID_NONE) {
+        dump_table(io, a, f, ss, "file_exports", ss.exports(f.symbol(n)), depth + 1)
+    }
+    _ = f.for_each_child(n, fn(c: ast.NodeId) bool {
+        dump_containers(io, a, f, ss, c, depth + 1)
+        return false
+    })
+}
+
+const BindCase = struct {
+    name: str
+    file_name: str
+    script_kind: scriptkind.ScriptKind
+    text: str
+}
+
+fn main(io: Io, a: Allocator) void {
+    var factory = ast.new_ast_store(a)
+    var symbols = sym.new_symbol_store(a)
+    var flows = fl.new_flow_store(a)
+    var diags = diag.new_diagnostic_store(a)
+
+    const cases = [_]BindCase{
+        BindCase{
+            .name = "variables functions blocks and merging",
+            .file_name = "/vars.ts",
+            .script_kind = scriptkind.SCRIPT_KIND_TS,
+            .text = "var a = 1; var a = 2; let b = 3;\nfunction f(x: number): void;\nfunction f(x: string): void;\nfunction f(x: any) { let b = 4; { const c = x; } }\ninterface I { a: number; }\ninterface I { b: string; }\n",
+        },
+        BindCase{
+            .name = "class enum namespace merging",
+            .file_name = "/class_ns.ts",
+            .script_kind = scriptkind.SCRIPT_KIND_TS,
+            .text = "class C { static s = 1; p = 2; m() {} constructor(public q: number) {} }\nnamespace C { export const x = 3; }\nenum E { A, B }\nconst enum CE { X = 1 }\nnamespace CEOnly { export const enum K { V = 1 } }\n",
+        },
+        BindCase{
+            .name = "external module exports and imports",
+            .file_name = "/mod.ts",
+            .script_kind = scriptkind.SCRIPT_KIND_TS,
+            .text = "import def, { a as b } from \"./x\";\nimport * as ns from \"./y\";\nexport const v = 1;\nexport function g() {}\nexport default class D {}\nexport * from \"./z\";\n",
+        },
+        BindCase{
+            .name = "duplicate and strict mode diagnostics",
+            .file_name = "/errors.ts",
+            .script_kind = scriptkind.SCRIPT_KIND_TS,
+            .text = "export {};\nlet x = 1;\nlet x = 2;\nexport default 1;\nexport default 2;\nconst eval = 1;\ndelete x;\nwith ({}) {}\nlbl: const y = 1;\nclass K { #constructor() {} }\n",
+        },
+        BindCase{
+            .name = "js commonjs and expando",
+            .file_name = "/cjs.js",
+            .script_kind = scriptkind.SCRIPT_KIND_JS,
+            .text = "function fn() {}\nfn.extra = 1;\nexports.foo = fn;\nclass J { constructor() { this.a = 1; } m() {} }\n",
+        },
+        BindCase{
+            .name = "namespace re-export ancestor chain",
+            .file_name = "/ns_reexport.ts",
+            .script_kind = scriptkind.SCRIPT_KIND_TS,
+            .text = "type T = number;\nnamespace Outer {\n  namespace A { export { T }; }\n  namespace Scope {\n    const T = 1;\n    namespace N { export { A }; }\n  }\n}\n",
+        },
+    }
+
+    for (cases) |tc| {
+        io.print("=== ", tc.name)
+        const opts = parseoptions.SourceFileParseOptions{
+            .file_name = @as(rooted_path.RootedFilePath, tc.file_name),
+            .path_key = "",
+            .external_module_indicator_options = parseoptions.ExternalModuleIndicatorOptions{
+                .jsx = false,
+                .force = false,
+            },
+        }
+        const pr = parser.parse_source_file(a, factory, diags, opts, tc.text, tc.script_kind)
+        factory = pr.factory
+        diags = pr.diags
+        const file = pr.file
+
+        const br = binder.bind_source_file(a, factory, symbols, flows, diags, file)
+        factory = br.factory
+        symbols = br.symbols
+        flows = br.flows
+        diags = br.diags
+
+        dump_containers(io, a, factory, symbols, file, 0)
+        const sf_data = factory.source_file(file)
+        var sline: Buf(u8) = .empty
+        defer a.free(sline)
+        a.append_str(&sline, "symbolCount=")
+        a.append_int(&sline, sf_data.symbol_count)
+        io.print(sline)
+
+        const span = sf_data.bind_diagnostics
+        var j: i64 = 0
+        while (j < @as(i64, span.count)) {
+            const d = diags.ids[@as(i64, span.start) + j]
+            const msg = diags.localize(a, d)
+            defer a.free(msg)
+            var line: Buf(u8) = .empty
+            defer a.free(line)
+            a.append_str(&line, "bind_error ")
+            a.append_int(&line, diags.code(d))
+            a.append_str(&line, " [")
+            a.append_int(&line, diags.pos(d))
+            a.append_str(&line, ",")
+            a.append_int(&line, diags.end(d))
+            a.append_str(&line, ") ")
+            a.append_str(&line, msg)
+            io.print(line)
+
+            for (diags.related_information(d)) |rel| {
+                const rmsg = diags.localize(a, rel)
+                defer a.free(rmsg)
+                var rline: Buf(u8) = .empty
+                defer a.free(rline)
+                a.append_str(&rline, "  related ")
+                a.append_int(&rline, diags.code(rel))
+                a.append_str(&rline, " [")
+                a.append_int(&rline, diags.pos(rel))
+                a.append_str(&rline, ",")
+                a.append_int(&rline, diags.end(rel))
+                a.append_str(&rline, ") ")
+                a.append_str(&rline, rmsg)
+                io.print(rline)
+            }
+            j = j + 1
+        }
+    }
+
+    factory.free(a)
+    symbols.free(a)
+    flows.free(a)
+    diags.free(a)
+}

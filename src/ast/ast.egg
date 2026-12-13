@@ -16,6 +16,7 @@ const nf = @import("nodeflags.egg")
 const utilities = @import("utilities.egg")
 const comment = @import("comment.egg")
 const core_text = @import("../core/text.egg")
+const pattern = @import("../core/pattern.egg")
 const modulekind = @import("../core/modulekind.egg")
 
 // ModifierList: a NodeList with the flags of its modifiers.
@@ -67,6 +68,17 @@ const SourceFileData = struct {
     imports: g.NodeListId // []*LiteralLikeNode
     module_augmentations: g.NodeListId // []*ModuleName
     ambient_module_names: g.TextListId // []string
+
+    // Fields set by binder
+    is_bound: bool
+    symbol_count: i64
+    global_exports: g.SymbolTableId
+    pattern_ambient_modules: ItemSpan // []*PatternAmbientModule
+}
+
+const PatternAmbientModule = struct {
+    pattern: pattern.Pattern
+    symbol: g.SymbolId
 }
 
 // A Go slice kept on a SourceFile ([]CommentDirective, []Pragma,
@@ -127,6 +139,10 @@ fn new_source_file(inout f: g.AstStore, a: Allocator, opts: parseoptions.SourceF
         .imports = g.NODE_LIST_ID_NONE,
         .module_augmentations = g.NODE_LIST_ID_NONE,
         .ambient_module_names = @as(g.TextListId, 0),
+        .is_bound = false,
+        .symbol_count = 0,
+        .global_exports = @as(g.SymbolTableId, 0),
+        .pattern_ambient_modules = empty_item_span(),
     })
     return f.new_node(a, k.KIND_SOURCE_FILE, idx)
 }
@@ -1423,4 +1439,53 @@ fn set_heritage_clauses(inout f: g.AstStore, n: g.NodeId, v: g.NodeListId) void 
         }
         else => {}
     }
+}
+
+// n.PropertyName() (ast.go).
+fn property_name(f: g.AstStore, n: g.NodeId) g.NodeId {
+    switch (f.kind(n)) {
+        k.KIND_BINDING_ELEMENT => {
+            return f.binding_element(n).property_name
+        }
+        k.KIND_IMPORT_SPECIFIER => {
+            return f.import_specifier(n).property_name
+        }
+        k.KIND_EXPORT_SPECIFIER => {
+            return f.export_specifier(n).property_name
+        }
+        else => {}
+    }
+    return g.NODE_ID_NONE
+}
+
+// n.PropertyNameOrName() (ast.go).
+fn property_name_or_name(f: g.AstStore, n: g.NodeId) g.NodeId {
+    const pn = property_name(f, n)
+    if (pn != g.NODE_ID_NONE) {
+        return pn
+    }
+    return f.name(n)
+}
+
+// n.AsteriskToken() (ast.go).
+fn asterisk_token(f: g.AstStore, n: g.NodeId) g.NodeId {
+    switch (f.kind(n)) {
+        k.KIND_FUNCTION_DECLARATION => {
+            return f.function_declaration(n).asterisk_token
+        }
+        k.KIND_FUNCTION_EXPRESSION => {
+            return f.function_expression(n).asterisk_token
+        }
+        k.KIND_METHOD_DECLARATION => {
+            return f.method_declaration(n).asterisk_token
+        }
+        k.KIND_ARROW_FUNCTION => {
+            return f.arrow_function(n).asterisk_token
+        }
+        k.KIND_GET_ACCESSOR => {
+            return f.get_accessor_declaration(n).asterisk_token
+        }
+        else => {}
+    }
+    return g.NODE_ID_NONE
 }

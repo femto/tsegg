@@ -1,0 +1,37 @@
+=== evaluate (skip=0)
+  [0] +42 => val=num(42) str=false other=false ext=false
+  [1] -42 => val=num(-42) str=false other=false ext=false
+  [2] ~5 => val=num(-6) str=false other=false ext=false
+  [3] 1 + 2 * 3 - 4 / 2 => val=num(5) str=false other=false ext=false
+  [4] 10 % 3 => val=num(1) str=false other=false ext=false
+  [5] 2 ** 10 => val=num(1024) str=false other=false ext=false
+  [6] (-2) ** 3 => val=num(-8) str=false other=false ext=false
+  [7] 9 ** 0.5 => val=num(3) str=false other=false ext=false
+  [8] (1 | 2) & 3 ^ 5 => val=num(6) str=false other=false ext=false
+  [9] 1 << 4 => val=num(16) str=false other=false ext=false
+  [10] -16 >> 2 => val=num(-4) str=false other=false ext=false
+  [11] -1 >>> 0 => val=num(4294967295) str=false other=false ext=false
+  [12] "a" + "b" => val=str("ab") str=true other=false ext=false
+  [13] "n=" + 42 => val=str("n=42") str=true other=false ext=false
+  [14] 1 + 2 + "x" => val=str("3x") str=true other=false ext=false
+  [15] `hello ${A} and ${B} and ${flag} and ${big}` => val=str("hello 10 and world and true and 12345678901234567890") str=true other=true ext=true
+  [16] `bad ${unknown}` => val=nil str=true other=false ext=false
+  [17] (1 + 2) => val=num(3) str=false other=false ext=false
+  [18] "one" as any => val=nil str=false other=false ext=false
+  [19] A + E.X => val=num(15) str=false other=true ext=true
+  [20] E["Y"] + "!" => val=str("elem!") str=true other=false ext=true
+  [21] 1 / 0 => val=num(Infinity) str=false other=false ext=false
+  [22] (-1) ** (1 / 0) => val=num(NaN) str=false other=false ext=false
+  [23] 0 ** 0 => val=num(1) str=false other=false ext=false
+=== evaluate (skip=OEKTypeAssertions)
+  "one" as any => val=str("one") str=true
+=== AnyToString & IsTruthy
+  str("") -> str="" truthy=false
+  str("abc") -> str="abc" truthy=true
+  num(0) -> str="0" truthy=false
+  num(NaN) -> str="NaN" truthy=false
+  num(3.5) -> str="3.5" truthy=true
+  bool(false) -> str="false" truthy=false
+  bool(true) -> str="true" truthy=true
+  bigint(0) -> str="0" truthy=false
+  bigint(-42) -> str="-42" truthy=true

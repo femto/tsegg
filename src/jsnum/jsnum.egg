@@ -213,6 +213,166 @@ const Number = distinct f64 {
         }
         return @as(Number, f64_mod(@as(f64, self), @as(f64, d)))
     }
+
+    fn exponentiate(self: Number, exponent: Number) Number {
+        const b = @as(f64, self)
+        const e = @as(f64, exponent)
+        if (f64_is_nan(e)) {
+            return nan()
+        }
+        if (e == 0.0) {
+            return @as(Number, 1.0)
+        }
+        if (f64_is_nan(b)) {
+            return nan()
+        }
+        const ab = f64_abs(b)
+        const e_inf = f64_is_inf(e)
+        if (e_inf) {
+            if (ab == 1.0) {
+                return nan()
+            }
+            if (ab > 1.0) {
+                return if (e > 0.0) inf(1) else @as(Number, 0.0)
+            }
+            return if (e > 0.0) @as(Number, 0.0) else inf(1)
+        }
+        const is_odd_int = f64_is_odd_integer(e)
+        if (f64_is_inf(b)) {
+            if (b > 0.0) {
+                return if (e > 0.0) inf(1) else @as(Number, 0.0)
+            }
+            if (e > 0.0) {
+                return if (is_odd_int) inf(-1) else inf(1)
+            }
+            return if (is_odd_int) @as(Number, -0.0) else @as(Number, 0.0)
+        }
+        if (b == 0.0) {
+            const neg_zero = (@floatBits(b) & SIGN_BIT) != 0
+            if (e > 0.0) {
+                return if (neg_zero and is_odd_int) @as(Number, -0.0) else @as(Number, 0.0)
+            }
+            return if (neg_zero and is_odd_int) inf(-1) else inf(1)
+        }
+        const e_is_int = e == f64_trunc(e)
+        if (b < 0.0 and !e_is_int) {
+            return nan()
+        }
+        if (e_is_int and f64_abs(e) <= 1074.0) {
+            const neg_res = b < 0.0 and is_odd_int
+            var r = f64_pow_int(ab, @as(i64, f64_abs(e)))
+            if (e < 0.0) {
+                r = 1.0 / r
+            }
+            return @as(Number, if (neg_res) -r else r)
+        }
+        const res = f64_exp(e * f64_ln(ab))
+        if (b < 0.0 and is_odd_int) {
+            return @as(Number, -res)
+        }
+        return @as(Number, res)
+    }
+}
+
+fn f64_is_odd_integer(x: f64) bool {
+    if (f64_is_non_finite(x)) {
+        return false
+    }
+    if (x != f64_trunc(x)) {
+        return false
+    }
+    const ax = f64_abs(x)
+    if (ax >= 9007199254740992.0) {
+        return false
+    }
+    return (@as(i64, ax) & 1) == 1
+}
+
+fn f64_pow_int(base: f64, exp: i64) f64 {
+    var result: f64 = 1.0
+    var b = base
+    var e = exp
+    while (e > 0) {
+        if ((e & 1) != 0) {
+            result = result * b
+        }
+        e = e >> 1
+        if (e > 0) {
+            b = b * b
+        }
+    }
+    return result
+}
+
+const LN2: f64 = 0.693147180559945309417232121458176568
+const SQRT2: f64 = 1.414213562373095048801688724209698079
+
+// Natural logarithm for finite x > 0.
+fn f64_ln(x: f64) f64 {
+    const bits = @floatBits(x)
+    var k = @as(i64, (bits >> 52) & 0x7FF) - 1023
+    var mant_bits: u64 = bits & 0x000FFFFFFFFFFFFF
+    if (k == -1023) {
+        k = -1022
+        while (mant_bits < 0x0010000000000000) {
+            mant_bits = mant_bits << 1
+            k = k - 1
+        }
+    } else {
+        mant_bits = mant_bits | 0x0010000000000000
+    }
+    // m in [1, 2)
+    var m = @as(f64, mant_bits) * (1.0 / 4503599627370496.0)
+    if (m > SQRT2) {
+        m = m * 0.5
+        k = k + 1
+    }
+    // ln(m) = 2 * (u + u^3/3 + u^5/5 + ...), |u| <= (sqrt(2)-1)/(sqrt(2)+1) ~= 0.1716
+    const u = (m - 1.0) / (m + 1.0)
+    const u2 = u * u
+    var term = u
+    var sum = u
+    var denom: f64 = 3.0
+    var i: i64 = 0
+    while (i < 12) {
+        term = term * u2
+        sum = sum + term / denom
+        denom = denom + 2.0
+        i = i + 1
+    }
+    return @as(f64, k) * LN2 + 2.0 * sum
+}
+
+// Exponential e^x for finite x.
+fn f64_exp(x: f64) f64 {
+    if (x > 709.782712893384) {
+        return @as(f64, inf(1))
+    }
+    if (x < -745.1332191019412) {
+        return 0.0
+    }
+    const kf = f64_floor(x / LN2 + 0.5)
+    const k = @as(i64, kf)
+    const r = x - kf * LN2
+    var sum: f64 = 1.0
+    var term: f64 = 1.0
+    var i: i64 = 1
+    while (i <= 18) {
+        term = term * r / @as(f64, i)
+        sum = sum + term
+        i = i + 1
+    }
+    var res = sum
+    var shift = k
+    while (shift > 0) {
+        res = res * 2.0
+        shift = shift - 1
+    }
+    while (shift < 0) {
+        res = res * 0.5
+        shift = shift + 1
+    }
+    return res
 }
 
 fn nan() Number {

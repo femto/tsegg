@@ -1508,6 +1508,9 @@ fn question_dot_token(f: g.AstStore, n: g.NodeId) g.NodeId {
         k.KIND_CALL_EXPRESSION => {
             return f.call_expression(n).question_dot_token
         }
+        k.KIND_TAGGED_TEMPLATE_EXPRESSION => {
+            return f.tagged_template_expression(n).question_dot_token
+        }
         else => {}
     }
     return g.NODE_ID_NONE

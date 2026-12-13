@@ -9,8 +9,10 @@ const k = @import("kind_generated.egg")
 const mf = @import("modifierflags.egg")
 const nf = @import("nodeflags.egg")
 const core_text = @import("../core/text.egg")
+const scriptkind = @import("../core/scriptkind.egg")
 const builtin = @import("../go/builtin.egg")
 const strings = @import("../go/strings.egg")
+const map = @import("std/map")
 
 fn modifier_to_flag(token: k.Kind) mf.ModifierFlags {
     switch (token) {
@@ -778,4 +780,675 @@ fn get_assignment_declaration_kind(f: g.AstStore, a: Allocator, node: g.NodeId) 
         else => {}
     }
     return JS_DECLARATION_KIND_NONE
+}
+
+fn is_property_name_literal(f: g.AstStore, node: g.NodeId) bool {
+    if (node == g.NODE_ID_NONE) {
+        return false
+    }
+    switch (f.kind(node)) {
+        k.KIND_IDENTIFIER, k.KIND_STRING_LITERAL, k.KIND_NO_SUBSTITUTION_TEMPLATE_LITERAL, k.KIND_NUMERIC_LITERAL => {
+            return true
+        }
+        else => {}
+    }
+    return false
+}
+
+fn is_identifier_name(f: g.AstStore, node: g.NodeId) bool {
+    const parent = f.parent(node)
+    if (parent == g.NODE_ID_NONE) {
+        return false
+    }
+    switch (f.kind(parent)) {
+        k.KIND_PROPERTY_DECLARATION, k.KIND_PROPERTY_SIGNATURE, k.KIND_METHOD_DECLARATION, k.KIND_METHOD_SIGNATURE, k.KIND_GET_ACCESSOR, k.KIND_SET_ACCESSOR, k.KIND_ENUM_MEMBER, k.KIND_PROPERTY_ASSIGNMENT, k.KIND_PROPERTY_ACCESS_EXPRESSION => {
+            return f.name(parent) == node
+        }
+        k.KIND_QUALIFIED_NAME => {
+            return f.qualified_name(parent).right == node
+        }
+        k.KIND_BINDING_ELEMENT => {
+            return hand.property_name(f, parent) == node
+        }
+        k.KIND_IMPORT_SPECIFIER => {
+            return hand.property_name(f, parent) == node
+        }
+        k.KIND_EXPORT_SPECIFIER, k.KIND_JSX_ATTRIBUTE, k.KIND_JSX_SELF_CLOSING_ELEMENT, k.KIND_JSX_OPENING_ELEMENT, k.KIND_JSX_CLOSING_ELEMENT => {
+            return true
+        }
+        else => {}
+    }
+    return false
+}
+
+fn is_signed_numeric_literal(f: g.AstStore, node: g.NodeId) bool {
+    if (node != g.NODE_ID_NONE and f.kind(node) == k.KIND_PREFIX_UNARY_EXPRESSION) {
+        const d = f.prefix_unary_expression(node)
+        return (d.operator == k.KIND_PLUS_TOKEN or d.operator == k.KIND_MINUS_TOKEN) and f.is_numeric_literal(d.operand)
+    }
+    return false
+}
+
+fn is_class_like(f: g.AstStore, node: g.NodeId) bool {
+    if (node == g.NODE_ID_NONE) {
+        return false
+    }
+    const kind = f.kind(node)
+    return kind == k.KIND_CLASS_DECLARATION or kind == k.KIND_CLASS_EXPRESSION
+}
+
+fn is_class_element(f: g.AstStore, node: g.NodeId) bool {
+    if (node == g.NODE_ID_NONE) {
+        return false
+    }
+    switch (f.kind(node)) {
+        k.KIND_CONSTRUCTOR, k.KIND_PROPERTY_DECLARATION, k.KIND_METHOD_DECLARATION, k.KIND_GET_ACCESSOR, k.KIND_SET_ACCESSOR, k.KIND_INDEX_SIGNATURE, k.KIND_SEMICOLON_CLASS_ELEMENT, k.KIND_CLASS_STATIC_BLOCK_DECLARATION => {
+            return true
+        }
+        else => {}
+    }
+    return false
+}
+
+fn is_object_literal_or_class_expression_method_or_accessor(f: g.AstStore, node: g.NodeId) bool {
+    if (node == g.NODE_ID_NONE) {
+        return false
+    }
+    const kind = f.kind(node)
+    const parent = f.parent(node)
+    if (parent == g.NODE_ID_NONE) {
+        return false
+    }
+    const pk = f.kind(parent)
+    return (kind == k.KIND_METHOD_DECLARATION or kind == k.KIND_GET_ACCESSOR or kind == k.KIND_SET_ACCESSOR) and
+        (pk == k.KIND_OBJECT_LITERAL_EXPRESSION or pk == k.KIND_CLASS_EXPRESSION)
+}
+
+fn is_object_literal_method(f: g.AstStore, node: g.NodeId) bool {
+    return node != g.NODE_ID_NONE and f.kind(node) == k.KIND_METHOD_DECLARATION and f.parent(node) != g.NODE_ID_NONE and f.kind(f.parent(node)) == k.KIND_OBJECT_LITERAL_EXPRESSION
+}
+
+fn is_auto_accessor_property_declaration(f: g.AstStore, node: g.NodeId) bool {
+    return f.is_property_declaration(node) and has_syntactic_modifier(f, node, mf.MODIFIER_FLAGS_ACCESSOR)
+}
+
+fn is_parameter_property_declaration(f: g.AstStore, node: g.NodeId, parent: g.NodeId) bool {
+    return f.is_parameter_declaration(node) and has_syntactic_modifier(f, node, mf.MODIFIER_FLAGS_PARAMETER_PROPERTY_MODIFIER) and parent != g.NODE_ID_NONE and f.kind(parent) == k.KIND_CONSTRUCTOR
+}
+
+fn is_declaration_statement_kind(kind: k.Kind) bool {
+    switch (kind) {
+        k.KIND_FUNCTION_DECLARATION, k.KIND_MISSING_DECLARATION, k.KIND_CLASS_DECLARATION, k.KIND_INTERFACE_DECLARATION, k.KIND_TYPE_ALIAS_DECLARATION, k.KIND_JS_TYPE_ALIAS_DECLARATION, k.KIND_ENUM_DECLARATION, k.KIND_MODULE_DECLARATION, k.KIND_IMPORT_DECLARATION, k.KIND_JS_IMPORT_DECLARATION, k.KIND_IMPORT_EQUALS_DECLARATION, k.KIND_EXPORT_DECLARATION, k.KIND_EXPORT_ASSIGNMENT, k.KIND_NAMESPACE_EXPORT_DECLARATION => {
+            return true
+        }
+        else => {}
+    }
+    return false
+}
+
+fn is_declaration_statement(f: g.AstStore, node: g.NodeId) bool {
+    return node != g.NODE_ID_NONE and is_declaration_statement_kind(f.kind(node))
+}
+
+fn is_block_or_catch_scoped(f: g.AstStore, declaration: g.NodeId) bool {
+    return get_combined_node_flags(f, declaration) & nf.NODE_FLAGS_BLOCK_SCOPED != 0 or is_catch_clause_variable_declaration_or_binding_element(f, declaration)
+}
+
+fn is_catch_clause_variable_declaration_or_binding_element(f: g.AstStore, declaration: g.NodeId) bool {
+    const node = get_root_declaration(f, declaration)
+    return node != g.NODE_ID_NONE and f.kind(node) == k.KIND_VARIABLE_DECLARATION and f.parent(node) != g.NODE_ID_NONE and f.kind(f.parent(node)) == k.KIND_CATCH_CLAUSE
+}
+
+fn is_prologue_directive(f: g.AstStore, a: Allocator, node: g.NodeId) bool {
+    return node != g.NODE_ID_NONE and f.kind(node) == k.KIND_EXPRESSION_STATEMENT and f.kind(hand.expression(f, a, node)) == k.KIND_STRING_LITERAL
+}
+
+fn find_ancestor(f: g.AstStore, node_: g.NodeId, callback: fn(g.NodeId) bool) g.NodeId {
+    var node = node_
+    while (node != g.NODE_ID_NONE) {
+        if (callback(node)) {
+            return node
+        }
+        node = f.parent(node)
+    }
+    return g.NODE_ID_NONE
+}
+
+fn is_static(f: g.AstStore, node: g.NodeId) bool {
+    return (is_class_element(f, node) and has_syntactic_modifier(f, node, mf.MODIFIER_FLAGS_STATIC)) or f.is_class_static_block_declaration(node)
+}
+
+fn get_root_declaration(f: g.AstStore, node_: g.NodeId) g.NodeId {
+    var node = node_
+    while (node != g.NODE_ID_NONE and f.kind(node) == k.KIND_BINDING_ELEMENT) {
+        node = f.parent(f.parent(node))
+    }
+    return node
+}
+
+fn get_combined_modifier_flags(f: g.AstStore, node_: g.NodeId) mf.ModifierFlags {
+    var node = get_root_declaration(f, node_)
+    var flags = modifier_flags(f, node)
+    if (node != g.NODE_ID_NONE and f.kind(node) == k.KIND_VARIABLE_DECLARATION) {
+        node = f.parent(node)
+    }
+    if (node != g.NODE_ID_NONE and f.kind(node) == k.KIND_VARIABLE_DECLARATION_LIST) {
+        flags = flags | modifier_flags(f, node)
+        node = f.parent(node)
+    }
+    if (node != g.NODE_ID_NONE and f.kind(node) == k.KIND_VARIABLE_STATEMENT) {
+        flags = flags | modifier_flags(f, node)
+    }
+    return flags
+}
+
+fn get_combined_node_flags(f: g.AstStore, node_: g.NodeId) nf.NodeFlags {
+    var node = get_root_declaration(f, node_)
+    var flags = f.flags(node)
+    if (node != g.NODE_ID_NONE and f.kind(node) == k.KIND_VARIABLE_DECLARATION) {
+        node = f.parent(node)
+    }
+    if (node != g.NODE_ID_NONE and f.kind(node) == k.KIND_VARIABLE_DECLARATION_LIST) {
+        flags = flags | f.flags(node)
+        node = f.parent(node)
+    }
+    if (node != g.NODE_ID_NONE and f.kind(node) == k.KIND_VARIABLE_STATEMENT) {
+        flags = flags | f.flags(node)
+    }
+    return flags
+}
+
+fn get_name_of_declaration(f: g.AstStore, a: Allocator, declaration: g.NodeId) g.NodeId {
+    if (declaration == g.NODE_ID_NONE) {
+        return g.NODE_ID_NONE
+    }
+    const non_assigned = get_non_assigned_name_of_declaration(f, a, declaration)
+    if (non_assigned != g.NODE_ID_NONE) {
+        return non_assigned
+    }
+    if (f.is_function_expression(declaration) or f.is_arrow_function(declaration) or f.is_class_expression(declaration)) {
+        return get_assigned_name(f, a, declaration)
+    }
+    return g.NODE_ID_NONE
+}
+
+fn get_non_assigned_name_of_declaration(f: g.AstStore, a: Allocator, declaration: g.NodeId) g.NodeId {
+    switch (f.kind(declaration)) {
+        k.KIND_BINARY_EXPRESSION, k.KIND_CALL_EXPRESSION => {
+            switch (get_assignment_declaration_kind(f, a, declaration)) {
+                JS_DECLARATION_KIND_PROPERTY, JS_DECLARATION_KIND_THIS_PROPERTY, JS_DECLARATION_KIND_EXPORTS_PROPERTY => {
+                    const left = f.binary_expression(declaration).left
+                    const name = get_element_or_property_access_name(f, a, left)
+                    if (name != g.NODE_ID_NONE) {
+                        return name
+                    }
+                    return left
+                }
+                JS_DECLARATION_KIND_OBJECT_DEFINE_PROPERTY_VALUE, JS_DECLARATION_KIND_OBJECT_DEFINE_PROPERTY_EXPORTS => {
+                    return hand.arguments(f, a, declaration)[1]
+                }
+                else => {}
+            }
+            return g.NODE_ID_NONE
+        }
+        k.KIND_EXPORT_ASSIGNMENT => {
+            const expr = hand.expression(f, a, declaration)
+            if (f.is_identifier(expr)) {
+                return expr
+            }
+            return g.NODE_ID_NONE
+        }
+        else => {}
+    }
+    return f.name(declaration)
+}
+
+fn get_assigned_name(f: g.AstStore, a: Allocator, node: g.NodeId) g.NodeId {
+    const parent = f.parent(node)
+    if (parent != g.NODE_ID_NONE) {
+        switch (f.kind(parent)) {
+            k.KIND_PROPERTY_ASSIGNMENT => {
+                return f.property_assignment(parent).name
+            }
+            k.KIND_BINDING_ELEMENT => {
+                return f.binding_element(parent).name
+            }
+            k.KIND_BINARY_EXPRESSION => {
+                const bin = f.binary_expression(parent)
+                if (node == bin.right) {
+                    const left = bin.left
+                    switch (f.kind(left)) {
+                        k.KIND_IDENTIFIER => {
+                            return left
+                        }
+                        k.KIND_PROPERTY_ACCESS_EXPRESSION => {
+                            return f.property_access_expression(left).name
+                        }
+                        k.KIND_ELEMENT_ACCESS_EXPRESSION => {
+                            const arg = skip_parentheses(f, a, f.element_access_expression(left).argument_expression)
+                            if (is_string_or_numeric_literal_like(f, arg)) {
+                                return arg
+                            }
+                        }
+                        else => {}
+                    }
+                }
+            }
+            k.KIND_VARIABLE_DECLARATION => {
+                const name = f.variable_declaration(parent).name
+                if (f.is_identifier(name)) {
+                    return name
+                }
+            }
+            else => {}
+        }
+    }
+    return g.NODE_ID_NONE
+}
+
+fn has_dynamic_name(f: g.AstStore, a: Allocator, declaration: g.NodeId) bool {
+    const name = get_name_of_declaration(f, a, declaration)
+    return name != g.NODE_ID_NONE and is_dynamic_name(f, a, name)
+}
+
+fn is_dynamic_name(f: g.AstStore, a: Allocator, name: g.NodeId) bool {
+    var expr: g.NodeId = g.NODE_ID_NONE
+    switch (f.kind(name)) {
+        k.KIND_COMPUTED_PROPERTY_NAME => {
+            expr = f.computed_property_name(name).expression
+        }
+        k.KIND_ELEMENT_ACCESS_EXPRESSION => {
+            expr = skip_parentheses(f, a, f.element_access_expression(name).argument_expression)
+        }
+        else => {
+            return false
+        }
+    }
+    return !is_string_or_numeric_literal_like(f, expr) and !is_signed_numeric_literal(f, expr)
+}
+
+fn is_external_or_common_js_module(f: g.AstStore, file: g.NodeId) bool {
+    const sf = f.source_file(file)
+    return sf.external_module_indicator != g.NODE_ID_NONE or sf.common_js_module_indicator != g.NODE_ID_NONE
+}
+
+fn is_json_source_file(f: g.AstStore, file: g.NodeId) bool {
+    return f.source_file(file).script_kind == scriptkind.SCRIPT_KIND_JSON
+}
+
+fn is_module_augmentation_external(f: g.AstStore, node: g.NodeId) bool {
+    const parent = f.parent(node)
+    if (parent == g.NODE_ID_NONE) {
+        return false
+    }
+    switch (f.kind(parent)) {
+        k.KIND_SOURCE_FILE => {
+            return is_external_module(f, parent)
+        }
+        k.KIND_MODULE_BLOCK => {
+            const grand_parent = f.parent(parent)
+            return is_ambient_module(f, grand_parent) and f.is_source_file(f.parent(grand_parent)) and !is_external_module(f, f.parent(grand_parent))
+        }
+        else => {}
+    }
+    return false
+}
+
+fn get_containing_class(f: g.AstStore, node: g.NodeId) g.NodeId {
+    return find_ancestor(f, f.parent(node), fn(n: g.NodeId) bool {
+        return is_class_like(f, n)
+    })
+}
+
+fn is_part_of_type_query(f: g.AstStore, node_: g.NodeId) bool {
+    var node = node_
+    while (node != g.NODE_ID_NONE and (f.kind(node) == k.KIND_QUALIFIED_NAME or f.kind(node) == k.KIND_IDENTIFIER)) {
+        node = f.parent(node)
+    }
+    return node != g.NODE_ID_NONE and f.kind(node) == k.KIND_TYPE_QUERY
+}
+
+fn is_part_of_parameter_declaration(f: g.AstStore, node: g.NodeId) bool {
+    const root = get_root_declaration(f, node)
+    return root != g.NODE_ID_NONE and f.kind(root) == k.KIND_PARAMETER
+}
+
+fn is_in_top_level_context(f: g.AstStore, node_: g.NodeId) bool {
+    var node = node_
+    if (f.is_identifier(node)) {
+        const parent = f.parent(node)
+        if ((f.is_class_declaration(parent) or f.is_function_declaration(parent)) and f.name(parent) == node) {
+            node = parent
+        }
+    }
+    const container = get_this_container(f, node, true, false)
+    return f.is_source_file(container)
+}
+
+fn get_this_container(f: g.AstStore, node_: g.NodeId, include_arrow_functions: bool, include_class_computed_property_name: bool) g.NodeId {
+    var node = node_
+    while (true) {
+        node = f.parent(node)
+        if (node == g.NODE_ID_NONE) {
+            @panic("nil parent in getThisContainer")
+        }
+        switch (f.kind(node)) {
+            k.KIND_COMPUTED_PROPERTY_NAME => {
+                if (include_class_computed_property_name and is_class_like(f, f.parent(f.parent(node)))) {
+                    return node
+                }
+                node = f.parent(f.parent(node))
+            }
+            k.KIND_DECORATOR => {
+                const p = f.parent(node)
+                if (f.kind(p) == k.KIND_PARAMETER and is_class_element(f, f.parent(p))) {
+                    node = f.parent(p)
+                } else if (is_class_element(f, p)) {
+                    node = p
+                }
+            }
+            k.KIND_ARROW_FUNCTION => {
+                if (include_arrow_functions) {
+                    return node
+                }
+            }
+            k.KIND_FUNCTION_DECLARATION, k.KIND_FUNCTION_EXPRESSION, k.KIND_MODULE_DECLARATION, k.KIND_CLASS_STATIC_BLOCK_DECLARATION, k.KIND_PROPERTY_DECLARATION, k.KIND_PROPERTY_SIGNATURE, k.KIND_METHOD_DECLARATION, k.KIND_METHOD_SIGNATURE, k.KIND_CONSTRUCTOR, k.KIND_GET_ACCESSOR, k.KIND_SET_ACCESSOR, k.KIND_CALL_SIGNATURE, k.KIND_CONSTRUCT_SIGNATURE, k.KIND_INDEX_SIGNATURE, k.KIND_ENUM_DECLARATION, k.KIND_SOURCE_FILE => {
+                return node
+            }
+            else => {}
+        }
+    }
+    @panic("unreachable")
+}
+
+fn is_function_expression_or_arrow_function(f: g.AstStore, node: g.NodeId) bool {
+    return f.is_function_expression(node) or f.is_arrow_function(node)
+}
+
+fn get_immediately_invoked_function_expression(f: g.AstStore, a: Allocator, fn_node: g.NodeId) g.NodeId {
+    if (is_function_expression_or_arrow_function(f, fn_node)) {
+        var prev = fn_node
+        var parent = f.parent(fn_node)
+        while (parent != g.NODE_ID_NONE and f.is_parenthesized_expression(parent)) {
+            prev = parent
+            parent = f.parent(parent)
+        }
+        if (parent != g.NODE_ID_NONE and f.is_call_expression(parent) and hand.expression(f, a, parent) == prev) {
+            return parent
+        }
+    }
+    return g.NODE_ID_NONE
+}
+
+fn is_enum_const(f: g.AstStore, node: g.NodeId) bool {
+    return get_combined_modifier_flags(f, node) & mf.MODIFIER_FLAGS_CONST != 0
+}
+
+fn expression_is_alias(f: g.AstStore, a: Allocator, node: g.NodeId) bool {
+    return is_entity_name_expression(f, a, node) or f.is_class_expression(node)
+}
+
+const ModuleInstanceState = distinct i32
+
+const MODULE_INSTANCE_STATE_UNKNOWN: ModuleInstanceState = 0
+const MODULE_INSTANCE_STATE_NON_INSTANTIATED: ModuleInstanceState = 1
+const MODULE_INSTANCE_STATE_INSTANTIATED: ModuleInstanceState = 2
+const MODULE_INSTANCE_STATE_CONST_ENUM_ONLY: ModuleInstanceState = 3
+
+fn get_module_instance_state(f: g.AstStore, a: Allocator, node: g.NodeId) ModuleInstanceState {
+    var visited = map.HashMap(g.NodeId, ModuleInstanceState).init()
+    defer a.free(visited)
+    var ancestors: Buf(g.NodeId) = .empty
+    defer a.free(ancestors)
+    return get_module_instance_state_inner(f, a, node, &ancestors, &visited)
+}
+
+fn get_module_instance_state_inner(f: g.AstStore, a: Allocator, node: g.NodeId, inout ancestors: Buf(g.NodeId), inout visited: map.HashMap(g.NodeId, ModuleInstanceState)) ModuleInstanceState {
+    const body = f.module_declaration(node).body
+    if (body != g.NODE_ID_NONE) {
+        a.push(&ancestors, node)
+        const res = get_module_instance_state_cached(f, a, body, &ancestors, &visited)
+        _ = a.pop(&ancestors)
+        return res
+    }
+    return MODULE_INSTANCE_STATE_INSTANTIATED
+}
+
+fn get_module_instance_state_cached(f: g.AstStore, a: Allocator, node: g.NodeId, inout ancestors: Buf(g.NodeId), inout visited: map.HashMap(g.NodeId, ModuleInstanceState)) ModuleInstanceState {
+    if (visited.get(node)) |cached| {
+        if (cached != MODULE_INSTANCE_STATE_UNKNOWN) {
+            return cached
+        }
+        return MODULE_INSTANCE_STATE_NON_INSTANTIATED
+    }
+    visited.put(a, node, MODULE_INSTANCE_STATE_UNKNOWN)
+    const result = get_module_instance_state_worker(f, a, node, &ancestors, &visited)
+    visited.put(a, node, result)
+    return result
+}
+
+fn get_module_instance_state_worker(f: g.AstStore, a: Allocator, node: g.NodeId, inout ancestors: Buf(g.NodeId), inout visited: map.HashMap(g.NodeId, ModuleInstanceState)) ModuleInstanceState {
+    switch (f.kind(node)) {
+        k.KIND_INTERFACE_DECLARATION, k.KIND_TYPE_ALIAS_DECLARATION, k.KIND_JS_TYPE_ALIAS_DECLARATION => {
+            return MODULE_INSTANCE_STATE_NON_INSTANTIATED
+        }
+        k.KIND_ENUM_DECLARATION => {
+            if (is_enum_const(f, node)) {
+                return MODULE_INSTANCE_STATE_CONST_ENUM_ONLY
+            }
+        }
+        k.KIND_IMPORT_DECLARATION, k.KIND_JS_IMPORT_DECLARATION, k.KIND_IMPORT_EQUALS_DECLARATION => {
+            if (!has_syntactic_modifier(f, node, mf.MODIFIER_FLAGS_EXPORT)) {
+                return MODULE_INSTANCE_STATE_NON_INSTANTIATED
+            }
+        }
+        k.KIND_EXPORT_DECLARATION => {
+            const decl = f.export_declaration(node)
+            if (decl.module_specifier == g.NODE_ID_NONE and decl.export_clause != g.NODE_ID_NONE and f.kind(decl.export_clause) == k.KIND_NAMED_EXPORTS) {
+                var state = MODULE_INSTANCE_STATE_NON_INSTANTIATED
+                a.push(&ancestors, node)
+                a.push(&ancestors, decl.export_clause)
+                const elems = f.named_exports(decl.export_clause).elements
+                const n = f.node_list_len(elems)
+                var i: i64 = 0
+                while (i < n) {
+                    const spec = f.node_list_nodes(elems)[i]
+                    const spec_state = get_module_instance_state_for_alias_target(f, a, spec, &ancestors, &visited)
+                    if (@as(i32, spec_state) > @as(i32, state)) {
+                        state = spec_state
+                    }
+                    if (state == MODULE_INSTANCE_STATE_INSTANTIATED) {
+                        _ = a.pop(&ancestors)
+                        _ = a.pop(&ancestors)
+                        return state
+                    }
+                    i = i + 1
+                }
+                _ = a.pop(&ancestors)
+                _ = a.pop(&ancestors)
+                return state
+            }
+        }
+        k.KIND_MODULE_BLOCK => {
+            var state = MODULE_INSTANCE_STATE_NON_INSTANTIATED
+            a.push(&ancestors, node)
+            const stmts = f.module_block(node).statements
+            const n = f.node_list_len(stmts)
+            var i: i64 = 0
+            while (i < n) {
+                const stmt = f.node_list_nodes(stmts)[i]
+                const child_state = get_module_instance_state_cached(f, a, stmt, &ancestors, &visited)
+                if (child_state == MODULE_INSTANCE_STATE_CONST_ENUM_ONLY) {
+                    state = MODULE_INSTANCE_STATE_CONST_ENUM_ONLY
+                } else if (child_state == MODULE_INSTANCE_STATE_INSTANTIATED) {
+                    state = MODULE_INSTANCE_STATE_INSTANTIATED
+                    break
+                }
+                i = i + 1
+            }
+            _ = a.pop(&ancestors)
+            return state
+        }
+        k.KIND_MODULE_DECLARATION => {
+            return get_module_instance_state_inner(f, a, node, &ancestors, &visited)
+        }
+        else => {}
+    }
+    return MODULE_INSTANCE_STATE_INSTANTIATED
+}
+
+fn get_module_instance_state_for_alias_target(f: g.AstStore, a: Allocator, node: g.NodeId, inout ancestors: Buf(g.NodeId), inout visited: map.HashMap(g.NodeId, ModuleInstanceState)) ModuleInstanceState {
+    const name = hand.property_name_or_name(f, node)
+    if (name == g.NODE_ID_NONE or f.kind(name) != k.KIND_IDENTIFIER) {
+        return MODULE_INSTANCE_STATE_INSTANTIATED
+    }
+    var ai = @len(ancestors) - 1
+    var cur = node
+    while (true) {
+        var p: g.NodeId = g.NODE_ID_NONE
+        if (ai >= 0) {
+            p = ancestors[ai]
+            ai = ai - 1
+        } else {
+            p = f.parent(cur)
+        }
+        if (p == g.NODE_ID_NONE) {
+            break
+        }
+        cur = p
+        if (f.is_block(p) or f.is_module_block(p) or f.is_source_file(p)) {
+            var found = MODULE_INSTANCE_STATE_UNKNOWN
+            const stmts = hand.statement_list(f, a, p)
+            const sn = f.node_list_len(stmts)
+            var si: i64 = 0
+            while (si < sn) {
+                const stmt = f.node_list_nodes(stmts)[si]
+                if (node_has_name(f, stmt, name)) {
+                    const saved_len = @len(ancestors)
+                    a.push(&ancestors, p)
+                    const state = get_module_instance_state_cached(f, a, stmt, &ancestors, &visited)
+                    a.resize(&ancestors, saved_len, g.NODE_ID_NONE)
+                    if (found == MODULE_INSTANCE_STATE_UNKNOWN or @as(i32, state) > @as(i32, found)) {
+                        found = state
+                    }
+                    if (found == MODULE_INSTANCE_STATE_INSTANTIATED) {
+                        return found
+                    }
+                    if (f.kind(stmt) == k.KIND_IMPORT_EQUALS_DECLARATION) {
+                        found = MODULE_INSTANCE_STATE_INSTANTIATED
+                    }
+                }
+                si = si + 1
+            }
+            if (found != MODULE_INSTANCE_STATE_UNKNOWN) {
+                return found
+            }
+        }
+    }
+    return MODULE_INSTANCE_STATE_INSTANTIATED
+}
+
+fn node_has_name(f: g.AstStore, statement: g.NodeId, id: g.NodeId) bool {
+    const name = f.name(statement)
+    if (name != g.NODE_ID_NONE) {
+        return f.is_identifier(name) and f.identifier(name).text == f.identifier(id).text
+    }
+    if (f.is_variable_statement(statement)) {
+        const decls = f.node_list_nodes(f.variable_declaration_list(f.variable_statement(statement).declaration_list).declarations)
+        for (decls) |d| {
+            if (node_has_name(f, d, id)) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+fn module_export_name_is_default(f: g.AstStore, a: Allocator, node: g.NodeId) bool {
+    return hand.text(f, a, node) == "default"
+}
+
+fn is_variable_declaration_initialized_to_require(f: g.AstStore, node_: g.NodeId) bool {
+    var node = node_
+    if (node != g.NODE_ID_NONE and f.kind(node) == k.KIND_BINDING_ELEMENT) {
+        node = f.parent(f.parent(node))
+    }
+    if (!is_in_js_file(f, node)) {
+        return false
+    }
+    if (f.kind(node) != k.KIND_VARIABLE_DECLARATION) {
+        return false
+    }
+    const init = hand.initializer(f, node)
+    if (init == g.NODE_ID_NONE) {
+        return false
+    }
+    const gp = f.parent(f.parent(node))
+    return (gp == g.NODE_ID_NONE or modifier_flags(f, gp) & mf.MODIFIER_FLAGS_EXPORT == 0) and
+        hand.type_(f, node) == g.NODE_ID_NONE and
+        is_require_call(f, init, true)
+}
+
+fn is_expando_initializer(f: g.AstStore, declaration: g.NodeId, initializer: g.NodeId) bool {
+    if (initializer == g.NODE_ID_NONE) {
+        return false
+    }
+    if (is_function_expression_or_arrow_function(f, initializer)) {
+        return true
+    }
+    if (is_in_js_file(f, initializer)) {
+        return f.is_class_expression(initializer) or
+            (f.is_object_literal_expression(initializer) and f.node_list_len(f.object_literal_expression(initializer).properties) == 0 and hand.type_(f, declaration) == g.NODE_ID_NONE)
+    }
+    return false
+}
+
+fn is_implicitly_exported_jsdoc_declaration(f: g.AstStore, node: g.NodeId) bool {
+    const parent = f.parent(node)
+    if (parent == g.NODE_ID_NONE or !f.is_source_file(parent) or !is_external_or_common_js_module(f, parent)) {
+        return false
+    }
+    if (f.is_js_type_alias_declaration(node)) {
+        return true
+    }
+    return f.is_module_declaration(node) and f.flags(node) & nf.NODE_FLAGS_REPARSED != 0
+}
+
+fn is_potentially_executable_node(f: g.AstStore, node: g.NodeId) bool {
+    const kind = f.kind(node)
+    if (k.KIND_FIRST_STATEMENT <= kind and kind <= k.KIND_LAST_STATEMENT) {
+        if (f.is_variable_statement(node)) {
+            const decl_list = f.variable_statement(node).declaration_list
+            if (get_combined_node_flags(f, decl_list) & nf.NODE_FLAGS_BLOCK_SCOPED != 0) {
+                return true
+            }
+            const decls = f.node_list_nodes(f.variable_declaration_list(decl_list).declarations)
+            for (decls) |d| {
+                if (hand.initializer(f, d) != g.NODE_ID_NONE) {
+                    return true
+                }
+            }
+            return false
+        }
+        return true
+    }
+    return f.is_class_declaration(node) or f.is_enum_declaration(node) or f.is_module_declaration(node)
+}
+
+fn is_async_function(f: g.AstStore, node: g.NodeId) bool {
+    switch (f.kind(node)) {
+        k.KIND_FUNCTION_DECLARATION, k.KIND_FUNCTION_EXPRESSION, k.KIND_ARROW_FUNCTION, k.KIND_METHOD_DECLARATION => {
+            return hand.body(f, node) != g.NODE_ID_NONE and hand.asterisk_token(f, node) == g.NODE_ID_NONE and has_syntactic_modifier(f, node, mf.MODIFIER_FLAGS_ASYNC)
+        }
+        else => {}
+    }
+    return false
+}
+
+fn is_binding_pattern(f: g.AstStore, node: g.NodeId) bool {
+    if (node == g.NODE_ID_NONE) {
+        return false
+    }
+    const kind = f.kind(node)
+    return kind == k.KIND_OBJECT_BINDING_PATTERN or kind == k.KIND_ARRAY_BINDING_PATTERN
 }

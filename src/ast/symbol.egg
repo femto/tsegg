@@ -25,6 +25,7 @@ const SYMBOL_TABLE_ID_NONE: g.SymbolTableId = 0
 const Symbol = struct {
     flags: sf.SymbolFlags
     check_flags: cf.CheckFlags
+    id: u64
     data_idx: SymbolDataId
 }
 
@@ -42,6 +43,7 @@ const SymbolStore = struct {
     symbols: Buf(Symbol)
     data: Buf(SymbolData)
     tables: Buf(map.HashMap(Buf(u8), g.SymbolId))
+    next_symbol_id: u64
 
     fn free(sink self: SymbolStore, a: Allocator) void {
         a.free(self.symbols)
@@ -64,8 +66,21 @@ const SymbolStore = struct {
         a.push(&self.symbols, Symbol{
             .flags = flags_,
             .check_flags = cf.CHECK_FLAGS_NONE,
+            .id = 0,
             .data_idx = data_id,
         })
+        return id
+    }
+
+    // Port of ast.GetSymbolId: lazily assigns a 1-based monotonic id on first request.
+    fn get_symbol_id(inout self: SymbolStore, s: g.SymbolId) u64 {
+        const idx = @as(i64, @as(u32, s))
+        var id = self.symbols[idx].id
+        if (id == 0) {
+            self.next_symbol_id = self.next_symbol_id + 1
+            id = self.next_symbol_id
+            self.symbols[idx].id = id
+        }
         return id
     }
 
@@ -225,11 +240,13 @@ fn new_symbol_store(a: Allocator) SymbolStore {
         .symbols = .empty,
         .data = .empty,
         .tables = .empty,
+        .next_symbol_id = 0,
     }
     // Index 0 of symbols, data, and tables is nil.
     a.push(&ss.symbols, Symbol{
         .flags = sf.SYMBOL_FLAGS_NONE,
         .check_flags = cf.CHECK_FLAGS_NONE,
+        .id = 0,
         .data_idx = SYMBOL_DATA_ID_NONE,
     })
     a.push(&ss.data, SymbolData{

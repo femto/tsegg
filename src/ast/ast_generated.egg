@@ -1358,6 +1358,7 @@ const AstStore = struct {
     pragmas: Buf(hand.Pragma)
     pragma_arguments: Buf(hand.PragmaArgument)
     file_references: Buf(hand.FileReference)
+    pattern_ambient_modules: Buf(hand.PatternAmbientModule)
     identifier_data: Buf(IdentifierData)
     private_identifier_data: Buf(PrivateIdentifierData)
     qualified_name_data: Buf(QualifiedNameData)
@@ -1555,6 +1556,7 @@ const AstStore = struct {
         a.free(self.pragmas)
         a.free(self.pragma_arguments)
         a.free(self.file_references)
+        a.free(self.pattern_ambient_modules)
         a.free(self.identifier_data)
         a.free(self.private_identifier_data)
         a.free(self.qualified_name_data)
@@ -12531,6 +12533,95 @@ const AstStore = struct {
             }
         }
     }
+
+    fn is_locals_container(self: AstStore, n: NodeId) bool {
+        switch (self.kind(n)) {
+            kind_gen.KIND_FOR_STATEMENT => {
+                return true
+            }
+            kind_gen.KIND_FOR_IN_STATEMENT, kind_gen.KIND_FOR_OF_STATEMENT => {
+                return true
+            }
+            kind_gen.KIND_CASE_BLOCK => {
+                return true
+            }
+            kind_gen.KIND_CATCH_CLAUSE => {
+                return true
+            }
+            kind_gen.KIND_BLOCK => {
+                return true
+            }
+            kind_gen.KIND_FUNCTION_DECLARATION => {
+                return true
+            }
+            kind_gen.KIND_CLASS_DECLARATION => {
+                return true
+            }
+            kind_gen.KIND_CLASS_EXPRESSION => {
+                return true
+            }
+            kind_gen.KIND_TYPE_ALIAS_DECLARATION, kind_gen.KIND_JS_TYPE_ALIAS_DECLARATION => {
+                return true
+            }
+            kind_gen.KIND_CALL_SIGNATURE => {
+                return true
+            }
+            kind_gen.KIND_CONSTRUCT_SIGNATURE => {
+                return true
+            }
+            kind_gen.KIND_CONSTRUCTOR => {
+                return true
+            }
+            kind_gen.KIND_GET_ACCESSOR => {
+                return true
+            }
+            kind_gen.KIND_SET_ACCESSOR => {
+                return true
+            }
+            kind_gen.KIND_INDEX_SIGNATURE => {
+                return true
+            }
+            kind_gen.KIND_METHOD_SIGNATURE => {
+                return true
+            }
+            kind_gen.KIND_METHOD_DECLARATION => {
+                return true
+            }
+            kind_gen.KIND_CLASS_STATIC_BLOCK_DECLARATION => {
+                return true
+            }
+            kind_gen.KIND_ARROW_FUNCTION => {
+                return true
+            }
+            kind_gen.KIND_FUNCTION_EXPRESSION => {
+                return true
+            }
+            kind_gen.KIND_CONDITIONAL_TYPE => {
+                return true
+            }
+            kind_gen.KIND_MAPPED_TYPE => {
+                return true
+            }
+            kind_gen.KIND_FUNCTION_TYPE => {
+                return true
+            }
+            kind_gen.KIND_CONSTRUCTOR_TYPE => {
+                return true
+            }
+            kind_gen.KIND_JSDOC_SIGNATURE => {
+                return true
+            }
+            kind_gen.KIND_SOURCE_FILE => {
+                return true
+            }
+            kind_gen.KIND_MODULE_DECLARATION => {
+                return true
+            }
+            else => {
+                return false
+            }
+        }
+    }
     
     fn deep_clone_reparse(inout self: AstStore, a: Allocator, node: NodeId) NodeId {
         if (node == NODE_ID_NONE) {
@@ -14160,6 +14251,7 @@ fn new_ast_store(a: Allocator) AstStore {
         .pragmas = .empty,
         .pragma_arguments = .empty,
         .file_references = .empty,
+        .pattern_ambient_modules = .empty,
         .identifier_data = .empty,
         .private_identifier_data = .empty,
         .qualified_name_data = .empty,

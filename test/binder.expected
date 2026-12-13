@@ -1,0 +1,121 @@
+=== variables functions blocks and merging
+container KindSourceFile [0,196]
+  locals:
+    |I| flags=64 decls=KindInterfaceDeclaration[141,168],KindInterfaceDeclaration[168,195]
+      members:
+        |a| flags=4 decls=KindPropertySignature[155,166]
+        |b| flags=4 decls=KindPropertySignature[182,193]
+    |a| flags=1 decls=KindVariableDeclaration[3,9],KindVariableDeclaration[14,20]
+    |b| flags=2 decls=KindVariableDeclaration[25,31]
+    |f| flags=16 decls=KindFunctionDeclaration[32,61],KindFunctionDeclaration[61,90],KindFunctionDeclaration[90,141]
+  container KindFunctionDeclaration [32,61]
+    locals:
+      |x| flags=1 decls=KindParameter[44,53]
+  container KindFunctionDeclaration [61,90]
+    locals:
+      |x| flags=1 decls=KindParameter[73,82]
+  container KindFunctionDeclaration [90,141]
+    locals:
+      |b| flags=2 decls=KindVariableDeclaration[115,121]
+      |x| flags=1 decls=KindParameter[102,108]
+      container KindBlock [122,139]
+        locals:
+          |c| flags=2 decls=KindVariableDeclaration[130,136]
+symbolCount=11
+=== class enum namespace merging
+container KindSourceFile [0,200]
+  locals:
+    |C| flags=544 decls=KindClassDeclaration[0,72],KindModuleDeclaration[72,108]
+      members:
+        |m| flags=8192 decls=KindMethodDeclaration[30,37]
+        |p| flags=4 decls=KindPropertyDeclaration[23,30]
+        |q| flags=4 decls=KindParameter[50,66]
+        |__constructor| flags=16384 decls=KindConstructor[37,70]
+      exports:
+        |prototype| flags=4194308 decls=
+        |s| flags=4 decls=KindPropertyDeclaration[9,23]
+        |x| flags=2 decls=KindVariableDeclaration[99,105]
+    |CE| flags=128 decls=KindEnumDeclaration[124,148]
+      exports:
+        |X| flags=8 decls=KindEnumMember[140,146]
+    |CEOnly| flags=268435968 decls=KindModuleDeclaration[148,199]
+      exports:
+        |K| flags=128 decls=KindEnumDeclaration[167,197]
+          exports:
+            |V| flags=8 decls=KindEnumMember[189,195]
+    |E| flags=256 decls=KindEnumDeclaration[108,124]
+      exports:
+        |A| flags=8 decls=KindEnumMember[117,119]
+        |B| flags=8 decls=KindEnumMember[120,122]
+    container KindConstructor [37,70]
+      locals:
+        |q| flags=1 decls=KindParameter[50,66]
+  container KindModuleDeclaration [72,108]
+    locals:
+      |x| flags=1048576 decls=KindVariableDeclaration[99,105] exportFlags=2
+  container KindModuleDeclaration [148,199]
+    locals:
+      |K| flags=1048576 decls=KindEnumDeclaration[167,197] exportFlags=128
+symbolCount=19
+=== external module exports and imports
+container KindSourceFile [0,152]
+  locals:
+    |D| flags=1048576 decls=KindClassDeclaration[104,130] exportFlags=32
+    |b| flags=2097152 decls=KindImportSpecifier[13,20]
+    |def| flags=2097152 decls=KindImportClause[6,22]
+    |g| flags=1048576 decls=KindFunctionDeclaration[81,104] exportFlags=16
+    |ns| flags=2097152 decls=KindNamespaceImport[41,49]
+    |v| flags=1048576 decls=KindVariableDeclaration[74,80] exportFlags=2
+  file_exports:
+    |default| flags=32 decls=KindClassDeclaration[104,130]
+      exports:
+        |prototype| flags=4194308 decls=
+    |g| flags=16 decls=KindFunctionDeclaration[81,104]
+    |v| flags=2 decls=KindVariableDeclaration[74,80]
+    |__export| flags=8388608 decls=KindExportDeclaration[130,151]
+symbolCount=12
+=== duplicate and strict mode diagnostics
+container KindSourceFile [0,156]
+  locals:
+    |K| flags=32 decls=KindClassDeclaration[125,155]
+      members:
+        |__#1@#constructor| flags=8192 decls=KindMethodDeclaration[135,153]
+      exports:
+        |prototype| flags=4194308 decls=
+    |eval| flags=2 decls=KindVariableDeclaration[74,83]
+    |x| flags=2 decls=KindVariableDeclaration[14,20]
+    |y| flags=2 decls=KindVariableDeclaration[118,124]
+  file_exports:
+    |default| flags=4 decls=KindExportAssignment[32,50]
+symbolCount=11
+bind_error 2451 [15,16) Cannot redeclare block-scoped variable 'x'.
+bind_error 2451 [26,27) Cannot redeclare block-scoped variable 'x'.
+bind_error 2528 [33,50) A module cannot have multiple default exports.
+  related 2753 [51,68) Another export default is here.
+bind_error 2528 [51,68) A module cannot have multiple default exports.
+  related 2752 [33,50) The first export default is here.
+bind_error 1215 [75,79) Invalid use of 'eval'. Modules are automatically in strict mode.
+bind_error 1102 [92,93) 'delete' cannot be called on an identifier in strict mode.
+bind_error 1101 [95,99) 'with' statements are not allowed in strict mode.
+bind_error 1344 [108,111) A label is not allowed here.
+bind_error 18012 [136,148) '#constructor' is a reserved word.
+=== js commonjs and expando
+container KindSourceFile [0,98]
+  locals:
+    |J| flags=32 decls=KindClassDeclaration[48,97]
+      members:
+        |a| flags=603979780 decls=KindBinaryExpression[74,85]
+        |m| flags=8192 decls=KindMethodDeclaration[88,95]
+        |__constructor| flags=16384 decls=KindConstructor[58,88]
+      exports:
+        |prototype| flags=4194308 decls=
+    |exports| flags=134217729 decls=KindSourceFile[0,98]
+    |fn| flags=16 decls=KindFunctionDeclaration[0,16]
+      exports:
+        |extra| flags=67108868 decls=KindBinaryExpression[16,29]
+    |module| flags=134217729 decls=KindSourceFile[0,98]
+      members:
+        |exports| flags=134217732 decls=KindSourceFile[0,98]
+  file_exports:
+    |foo| flags=2097152 decls=KindBinaryExpression[30,47]
+symbolCount=12

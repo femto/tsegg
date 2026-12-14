@@ -1,0 +1,246 @@
+// Port of tsc/internal/packagejson/packagejson.go.
+uses alloc
+
+const jv = @import("jsonvalue.egg")
+const exp = @import("expected.egg")
+
+const HeaderFields = struct {
+    name: exp.ExpectedStr
+    version: exp.ExpectedStr
+    type_: exp.ExpectedStr
+
+    fn free(sink self: HeaderFields, a: Allocator) void {
+        self.name.free(a)
+        self.version.free(a)
+        self.type_.free(a)
+    }
+}
+
+const PathFields = struct {
+    tsconfig: exp.ExpectedStr
+    main: exp.ExpectedStr
+    types: exp.ExpectedStr
+    typings: exp.ExpectedStr
+    types_versions: jv.JsonValueId
+    imports: jv.JsonValueId
+    exports: jv.JsonValueId
+
+    fn free(sink self: PathFields, a: Allocator) void {
+        self.tsconfig.free(a)
+        self.main.free(a)
+        self.types.free(a)
+        self.typings.free(a)
+    }
+}
+
+const DependencyFields = struct {
+    dependencies: exp.ExpectedStrMap
+    dev_dependencies: exp.ExpectedStrMap
+    peer_dependencies: exp.ExpectedStrMap
+    optional_dependencies: exp.ExpectedStrMap
+
+    fn free(sink self: DependencyFields, a: Allocator) void {
+        self.dependencies.free(a)
+        self.dev_dependencies.free(a)
+        self.peer_dependencies.free(a)
+        self.optional_dependencies.free(a)
+    }
+
+    fn has_dependency(self: DependencyFields, name: []u8) bool {
+        if (self.dependencies.valid and self.dependencies.value.contains_text(name)) {
+            return true
+        }
+        if (self.dev_dependencies.valid and self.dev_dependencies.value.contains_text(name)) {
+            return true
+        }
+        if (self.peer_dependencies.valid and self.peer_dependencies.value.contains_text(name)) {
+            return true
+        }
+        if (self.optional_dependencies.valid and self.optional_dependencies.value.contains_text(name)) {
+            return true
+        }
+        return false
+    }
+}
+
+const ContentMapperFields = struct {
+    exec: exp.ExpectedStrList
+    compiler_options: exp.ExpectedStrList
+    dynamic_config: exp.ExpectedBool
+    output_extensions: exp.ExpectedStrMap
+
+    fn free(sink self: ContentMapperFields, a: Allocator) void {
+        self.exec.free(a)
+        self.compiler_options.free(a)
+        self.output_extensions.free(a)
+    }
+}
+
+const ExpectedContentMapper = struct {
+    actual_json_type: str
+    is_null: bool
+    valid: bool
+    value: ContentMapperFields
+
+    fn free(sink self: ExpectedContentMapper, a: Allocator) void {
+        self.value.free(a)
+    }
+
+    fn is_present(self: ExpectedContentMapper) bool {
+        return @len(self.actual_json_type) > 0
+    }
+
+    fn is_valid(self: ExpectedContentMapper) bool {
+        return self.valid
+    }
+}
+
+fn empty_content_mapper_fields() ContentMapperFields {
+    return ContentMapperFields{
+        .exec = exp.empty_expected_str_list(),
+        .compiler_options = exp.empty_expected_str_list(),
+        .dynamic_config = exp.empty_expected_bool(),
+        .output_extensions = exp.empty_expected_str_map(),
+    }
+}
+
+fn empty_expected_content_mapper() ExpectedContentMapper {
+    return ExpectedContentMapper{
+        .actual_json_type = "",
+        .is_null = false,
+        .valid = false,
+        .value = empty_content_mapper_fields(),
+    }
+}
+
+fn parse_expected_content_mapper(a: Allocator, store: jv.JsonStore, id: jv.JsonValueId) ExpectedContentMapper {
+    const k = store.kind(id)
+    if (k == .not_present) {
+        return empty_expected_content_mapper()
+    }
+    if (k == .null_) {
+        return ExpectedContentMapper{
+            .actual_json_type = "null",
+            .is_null = true,
+            .valid = false,
+            .value = empty_content_mapper_fields(),
+        }
+    }
+    if (k == .object) {
+        return ExpectedContentMapper{
+            .actual_json_type = "object",
+            .is_null = false,
+            .valid = true,
+            .value = ContentMapperFields{
+                .exec = exp.parse_expected_str_list(a, store, store.object_get(id, "exec")),
+                .compiler_options = exp.parse_expected_str_list(a, store, store.object_get(id, "compilerOptions")),
+                .dynamic_config = exp.parse_expected_bool(store, store.object_get(id, "dynamicConfig")),
+                .output_extensions = exp.parse_expected_str_map(a, store, store.object_get(id, "outputExtensions")),
+            },
+        }
+    }
+    return ExpectedContentMapper{
+        .actual_json_type = jv.json_value_type_string(k),
+        .is_null = false,
+        .valid = false,
+        .value = empty_content_mapper_fields(),
+    }
+}
+
+const Fields = struct {
+    store: jv.JsonStore
+    header: HeaderFields
+    paths: PathFields
+    deps: DependencyFields
+    content_mapper: ExpectedContentMapper
+
+    fn free(sink self: Fields, a: Allocator) void {
+        self.store.free(a)
+        self.header.free(a)
+        self.paths.free(a)
+        self.deps.free(a)
+        self.content_mapper.free(a)
+    }
+}
+
+const ParseFieldsResult = struct {
+    fields: Fields
+    ok: bool
+
+    fn free(sink self: ParseFieldsResult, a: Allocator) void {
+        self.fields.free(a)
+    }
+}
+
+fn empty_fields(a: Allocator) Fields {
+    return Fields{
+        .store = jv.new_json_store(a),
+        .header = HeaderFields{
+            .name = exp.empty_expected_str(),
+            .version = exp.empty_expected_str(),
+            .type_ = exp.empty_expected_str(),
+        },
+        .paths = PathFields{
+            .tsconfig = exp.empty_expected_str(),
+            .main = exp.empty_expected_str(),
+            .types = exp.empty_expected_str(),
+            .typings = exp.empty_expected_str(),
+            .types_versions = jv.JSON_VALUE_ID_NONE,
+            .imports = jv.JSON_VALUE_ID_NONE,
+            .exports = jv.JSON_VALUE_ID_NONE,
+        },
+        .deps = DependencyFields{
+            .dependencies = exp.empty_expected_str_map(),
+            .dev_dependencies = exp.empty_expected_str_map(),
+            .peer_dependencies = exp.empty_expected_str_map(),
+            .optional_dependencies = exp.empty_expected_str_map(),
+        },
+        .content_mapper = empty_expected_content_mapper(),
+    }
+}
+
+fn parse(a: Allocator, data: str) ParseFieldsResult {
+    var store = jv.new_json_store(a)
+    const pr = jv.parse_json(a, &store, data)
+    if (!pr.ok or store.kind(pr.root) != .object) {
+        store.free(a)
+        return ParseFieldsResult{ .fields = empty_fields(a), .ok = false }
+    }
+    const root = pr.root
+    const header = HeaderFields{
+        .name = exp.parse_expected_str(a, store, store.object_get(root, "name")),
+        .version = exp.parse_expected_str(a, store, store.object_get(root, "version")),
+        .type_ = exp.parse_expected_str(a, store, store.object_get(root, "type")),
+    }
+    const paths = PathFields{
+        .tsconfig = exp.parse_expected_str(a, store, store.object_get(root, "tsconfig")),
+        .main = exp.parse_expected_str(a, store, store.object_get(root, "main")),
+        .types = exp.parse_expected_str(a, store, store.object_get(root, "types")),
+        .typings = exp.parse_expected_str(a, store, store.object_get(root, "typings")),
+        .types_versions = store.object_get(root, "typesVersions"),
+        .imports = store.object_get(root, "imports"),
+        .exports = store.object_get(root, "exports"),
+    }
+    const deps = DependencyFields{
+        .dependencies = exp.parse_expected_str_map(a, store, store.object_get(root, "dependencies")),
+        .dev_dependencies = exp.parse_expected_str_map(a, store, store.object_get(root, "devDependencies")),
+        .peer_dependencies = exp.parse_expected_str_map(a, store, store.object_get(root, "peerDependencies")),
+        .optional_dependencies = exp.parse_expected_str_map(a, store, store.object_get(root, "optionalDependencies")),
+    }
+    const ts_id = store.object_get(root, "typescript")
+    const cm = if (store.kind(ts_id) == .object)
+        parse_expected_content_mapper(a, store, store.object_get(ts_id, "contentMapper"))
+    else
+        empty_expected_content_mapper()
+
+    return ParseFieldsResult{
+        .fields = Fields{
+            .store = store,
+            .header = header,
+            .paths = paths,
+            .deps = deps,
+            .content_mapper = cm,
+        },
+        .ok = true,
+    }
+}

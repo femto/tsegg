@@ -1,0 +1,12 @@
+// Port of tsc/internal/core/version.go.
+
+const VERSION: str = "7.1.0-beta"
+const VERSION_MAJOR_MINOR: str = "7.1"
+
+fn version() str {
+    return VERSION
+}
+
+fn version_major_minor() str {
+    return VERSION_MAJOR_MINOR
+}

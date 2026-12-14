@@ -1,0 +1,230 @@
+// packagejson & vfs: test/packagejson.expected is what the Go code prints for
+// the same cases (tools/goref.sh packagejson).
+uses io, alloc
+
+const jv = @import("tsegg/packagejson/jsonvalue")
+const exp = @import("tsegg/packagejson/expected")
+const ei = @import("tsegg/packagejson/exportsorimports")
+const cache = @import("tsegg/packagejson/cache")
+const vfs = @import("tsegg/vfs/vfs")
+const tspath = @import("tsegg/tspath/path")
+const rooted = @import("tsegg/tspath/rooted_path")
+const diag = @import("tsegg/ast/diagnostic")
+const ast = @import("tsegg/ast/ast_generated")
+const core_text = @import("tsegg/core/text")
+
+fn append_bool(a: Allocator, inout buf: Buf(u8), b: bool) void {
+    a.append_str(&buf, if (b) "true" else "false")
+}
+
+fn append_exp_str(a: Allocator, inout buf: Buf(u8), e: exp.ExpectedStr) void {
+    a.append_str(&buf, "present=")
+    append_bool(a, &buf, e.is_present())
+    a.append_str(&buf, " valid=")
+    append_bool(a, &buf, e.is_valid())
+    a.append_str(&buf, " null=")
+    append_bool(a, &buf, e.is_null)
+    a.append_str(&buf, " actual=")
+    a.append_str(&buf, e.actual_json_type)
+    a.append_str(&buf, " val=\"")
+    a.append_str(&buf, e.value)
+    a.append_str(&buf, "\"")
+}
+
+fn append_exports_kind(a: Allocator, inout buf: Buf(u8), store: jv.JsonStore, id: jv.JsonValueId) void {
+    if (!store.is_present(id)) {
+        a.append_str(&buf, "absent")
+        return
+    }
+    a.append_str(&buf, "type=")
+    a.append_str(&buf, jv.json_value_type_string(store.kind(id)))
+    a.append_str(&buf, " subpaths=")
+    append_bool(a, &buf, ei.is_subpaths(store, id))
+    a.append_str(&buf, " imports=")
+    append_bool(a, &buf, ei.is_imports(store, id))
+    a.append_str(&buf, " conditions=")
+    append_bool(a, &buf, ei.is_conditions(store, id))
+}
+
+const PkgCase = struct {
+    name: str
+    json: str
+}
+
+fn main(io: Io, a: Allocator) void {
+    // Also smoke-test MemFS symlinks & directory entries.
+    var fs = vfs.new_mem_fs(tspath.CASE_SENSITIVE)
+    defer fs.free(a)
+    fs.add_file(a, "/proj/packages/a/package.json", "{\"name\":\"a\"}")
+    fs.add_symlink(a, "/proj/node_modules/a", "/proj/packages/a")
+    if (!fs.file_exists(a, @as(rooted.RootedFilePath, "/proj/node_modules/a/package.json"))) {
+        @panic("MemFS symlink file_exists failed")
+    }
+    if (!fs.directory_exists(a, @as(rooted.RootedDirectoryPath, "/proj/node_modules/a"))) {
+        @panic("MemFS symlink directory_exists failed")
+    }
+    const entries = fs.get_accessible_entries(a, @as(rooted.RootedDirectoryPath, "/proj/packages/a"))
+    defer entries.free(a)
+    if (@len(entries.files) != 1) {
+        @panic("MemFS get_accessible_entries failed")
+    }
+
+    var diags = diag.new_diagnostic_store(a)
+    defer diags.free(a)
+
+    const cases = [_]PkgCase{
+        PkgCase{
+            .name = "full valid package.json",
+            .json = "{\"name\":\"my-pkg\",\"version\":\"1.2.3\",\"type\":\"module\",\"main\":\"./dist/index.js\",\"types\":\"./dist/index.d.ts\",\"dependencies\":{\"a\":\"^1.0.0\"},\"devDependencies\":{\"b\":\"2.0.0\"},\"exports\":{\".\":{\"import\":\"./esm.js\",\"default\":\"./cjs.js\"}},\"imports\":{\"#internal/*\":\"./src/*.js\"},\"typesVersions\":{\"bad-range\":{\"*\":[\"bad/*\"]},\">=5.0\":{\"*\":[\"ts5/*\",\"fallback/*\"]}},\"typescript\":{\"contentMapper\":{\"exec\":[\"node\",\"map.js\"],\"dynamicConfig\":true}}}",
+        },
+        PkgCase{
+            .name = "wrong types and null",
+            .json = "{\"name\":123,\"version\":null,\"main\":true,\"dependencies\":{\"a\":1},\"exports\":{\".\":\"./a.js\",\"default\":\"./b.js\"},\"typesVersions\":[]}",
+        },
+        PkgCase{
+            .name = "duplicate keys and empty conditions",
+            .json = "{\"name\":\"first\",\"name\":\"second\",\"exports\":{},\"typesVersions\":{\"<3.0\":{\"*\":[\"old/*\"]}}}",
+        },
+        PkgCase{
+            .name = "matching typesVersions non-object",
+            .json = "{\"name\":\"tv-bad\",\"typesVersions\":{\">=4.0\":\"not-an-object\"}}",
+        },
+        PkgCase{
+            .name = "invalid json",
+            .json = "{bad",
+        },
+    }
+
+    for (cases) |tc| {
+        io.print("=== ", tc.name)
+        var pj = cache.parse_package_json(a, tc.json)
+        defer pj.free(a)
+        if (!pj.parseable) {
+            io.print("  parseable=false")
+            continue
+        }
+        io.print("  parseable=true")
+
+        var l: Buf(u8) = .empty
+        defer a.free(l)
+
+        a.resize(&l, 0, 0)
+        a.append_str(&l, "  name: ")
+        append_exp_str(a, &l, pj.fields.header.name)
+        io.print(l)
+
+        a.resize(&l, 0, 0)
+        a.append_str(&l, "  version: ")
+        append_exp_str(a, &l, pj.fields.header.version)
+        io.print(l)
+
+        a.resize(&l, 0, 0)
+        a.append_str(&l, "  type: ")
+        append_exp_str(a, &l, pj.fields.header.type_)
+        io.print(l)
+
+        a.resize(&l, 0, 0)
+        a.append_str(&l, "  main: ")
+        append_exp_str(a, &l, pj.fields.paths.main)
+        io.print(l)
+
+        a.resize(&l, 0, 0)
+        a.append_str(&l, "  types: ")
+        append_exp_str(a, &l, pj.fields.paths.types)
+        io.print(l)
+
+        a.resize(&l, 0, 0)
+        a.append_str(&l, "  depsValid=")
+        append_bool(a, &l, pj.fields.deps.dependencies.is_valid())
+        a.append_str(&l, " hasA=")
+        append_bool(a, &l, pj.fields.deps.has_dependency("a"))
+        a.append_str(&l, " hasB=")
+        append_bool(a, &l, pj.fields.deps.has_dependency("b"))
+        a.append_str(&l, " hasC=")
+        append_bool(a, &l, pj.fields.deps.has_dependency("c"))
+        io.print(l)
+
+        a.resize(&l, 0, 0)
+        a.append_str(&l, "  exports: ")
+        append_exports_kind(a, &l, pj.fields.store, pj.fields.paths.exports)
+        io.print(l)
+
+        a.resize(&l, 0, 0)
+        a.append_str(&l, "  imports: ")
+        append_exports_kind(a, &l, pj.fields.store, pj.fields.paths.imports)
+        io.print(l)
+
+        a.resize(&l, 0, 0)
+        a.append_str(&l, "  contentMapperValid=")
+        append_bool(a, &l, pj.fields.content_mapper.is_valid())
+        io.print(l)
+
+        if (pj.fields.content_mapper.is_valid()) {
+            a.resize(&l, 0, 0)
+            a.append_str(&l, "  cm.exec=")
+            var ei_i: i64 = 0
+            while (ei_i < @len(pj.fields.content_mapper.value.exec.value)) {
+                if (ei_i > 0) {
+                    a.append_str(&l, ",")
+                }
+                a.append_str(&l, pj.fields.content_mapper.value.exec.value[ei_i])
+                ei_i = ei_i + 1
+            }
+            a.append_str(&l, " cm.dynamic=")
+            append_bool(a, &l, pj.fields.content_mapper.value.dynamic_config.value)
+            io.print(l)
+        }
+
+        pj.compute_version_paths(a)
+        var ti: i64 = 0
+        while (ti < @len(pj.version_traces)) {
+            var arg_strs: Buf(str) = .empty
+            defer a.free(arg_strs)
+            var ai: i64 = 0
+            while (ai < @len(pj.version_traces[ti].args)) {
+                a.push(&arg_strs, a.leak(pj.version_traces[ti].args[ai]))
+                ai = ai + 1
+            }
+            const msg_id = pj.version_traces[ti].message
+            const d = diag.new_diagnostic(&diags, a, ast.NODE_ID_NONE, core_text.new_text_range(0, 0), msg_id, arg_strs[0..])
+            const localized = diags.localize(a, d)
+            defer a.free(localized)
+            a.resize(&l, 0, 0)
+            a.append_str(&l, "  trace ")
+            a.append_int(&l, @as(i64, msg_id.code()))
+            a.append_str(&l, ": ")
+            a.append_str(&l, localized)
+            io.print(l)
+            ti = ti + 1
+        }
+
+        a.resize(&l, 0, 0)
+        a.append_str(&l, "  versionPaths exists=")
+        append_bool(a, &l, pj.version_paths.exists())
+        a.append_str(&l, " ver=\"")
+        a.append_str(&l, pj.version_paths.version)
+        a.append_str(&l, "\"")
+        io.print(l)
+
+        if (pj.version_paths.exists()) {
+            var pi: i64 = 0
+            while (pi < @len(pj.version_paths.paths)) {
+                a.resize(&l, 0, 0)
+                a.append_str(&l, "    \"")
+                a.append_str(&l, pj.version_paths.paths[pi].key)
+                a.append_str(&l, "\" -> [")
+                var vi: i64 = 0
+                while (vi < @len(pj.version_paths.paths[pi].paths)) {
+                    if (vi > 0) {
+                        a.append_str(&l, ",")
+                    }
+                    a.append_str(&l, pj.version_paths.paths[pi].paths[vi])
+                    vi = vi + 1
+                }
+                a.append_str(&l, "]")
+                io.print(l)
+                pi = pi + 1
+            }
+        }
+    }
+}

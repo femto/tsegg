@@ -1,0 +1,193 @@
+// Port of tsc/internal/packagejson/expected.go.
+uses alloc
+
+const map = @import("std/map")
+const jv = @import("jsonvalue.egg")
+
+const ExpectedStr = struct {
+    actual_json_type: str
+    is_null: bool
+    valid: bool
+    value: Buf(u8)
+
+    fn free(sink self: ExpectedStr, a: Allocator) void {
+        a.free(self.value)
+    }
+
+    fn is_present(self: ExpectedStr) bool {
+        return @len(self.actual_json_type) > 0
+    }
+
+    fn is_valid(self: ExpectedStr) bool {
+        return self.valid
+    }
+}
+
+fn empty_expected_str() ExpectedStr {
+    return ExpectedStr{
+        .actual_json_type = "",
+        .is_null = false,
+        .valid = false,
+        .value = .empty,
+    }
+}
+
+fn parse_expected_str(a: Allocator, store: jv.JsonStore, id: jv.JsonValueId) ExpectedStr {
+    const k = store.kind(id)
+    if (k == .not_present) {
+        return empty_expected_str()
+    }
+    if (k == .null_) {
+        return ExpectedStr{ .actual_json_type = "null", .is_null = true, .valid = false, .value = .empty }
+    }
+    if (k == .string) {
+        return ExpectedStr{ .actual_json_type = "string", .is_null = false, .valid = true, .value = a.concat(store.as_string(id), "") }
+    }
+    return ExpectedStr{ .actual_json_type = jv.json_value_type_string(k), .is_null = false, .valid = false, .value = .empty }
+}
+
+const ExpectedBool = struct {
+    actual_json_type: str
+    is_null: bool
+    valid: bool
+    value: bool
+
+    fn is_present(self: ExpectedBool) bool {
+        return @len(self.actual_json_type) > 0
+    }
+
+    fn is_valid(self: ExpectedBool) bool {
+        return self.valid
+    }
+}
+
+fn empty_expected_bool() ExpectedBool {
+    return ExpectedBool{
+        .actual_json_type = "",
+        .is_null = false,
+        .valid = false,
+        .value = false,
+    }
+}
+
+fn parse_expected_bool(store: jv.JsonStore, id: jv.JsonValueId) ExpectedBool {
+    const k = store.kind(id)
+    if (k == .not_present) {
+        return empty_expected_bool()
+    }
+    if (k == .null_) {
+        return ExpectedBool{ .actual_json_type = "null", .is_null = true, .valid = false, .value = false }
+    }
+    if (k == .boolean) {
+        return ExpectedBool{ .actual_json_type = "boolean", .is_null = false, .valid = true, .value = store.as_bool(id) }
+    }
+    return ExpectedBool{ .actual_json_type = jv.json_value_type_string(k), .is_null = false, .valid = false, .value = false }
+}
+
+const ExpectedStrList = struct {
+    actual_json_type: str
+    is_null: bool
+    valid: bool
+    value: Buf(Buf(u8))
+
+    fn free(sink self: ExpectedStrList, a: Allocator) void {
+        a.free(self.value)
+    }
+
+    fn is_present(self: ExpectedStrList) bool {
+        return @len(self.actual_json_type) > 0
+    }
+
+    fn is_valid(self: ExpectedStrList) bool {
+        return self.valid
+    }
+}
+
+fn empty_expected_str_list() ExpectedStrList {
+    return ExpectedStrList{
+        .actual_json_type = "",
+        .is_null = false,
+        .valid = false,
+        .value = .empty,
+    }
+}
+
+fn parse_expected_str_list(a: Allocator, store: jv.JsonStore, id: jv.JsonValueId) ExpectedStrList {
+    const k = store.kind(id)
+    if (k == .not_present) {
+        return empty_expected_str_list()
+    }
+    if (k == .null_) {
+        return ExpectedStrList{ .actual_json_type = "null", .is_null = true, .valid = false, .value = .empty }
+    }
+    if (k == .array) {
+        var out: Buf(Buf(u8)) = .empty
+        const n = store.array_len(id)
+        var i: i64 = 0
+        while (i < n) {
+            const elem = store.array_at(id, i)
+            if (store.kind(elem) != .string) {
+                a.free(out)
+                return ExpectedStrList{ .actual_json_type = "array", .is_null = false, .valid = false, .value = .empty }
+            }
+            a.push(&out, a.concat(store.as_string(elem), ""))
+            i = i + 1
+        }
+        return ExpectedStrList{ .actual_json_type = "array", .is_null = false, .valid = true, .value = out }
+    }
+    return ExpectedStrList{ .actual_json_type = jv.json_value_type_string(k), .is_null = false, .valid = false, .value = .empty }
+}
+
+const ExpectedStrMap = struct {
+    actual_json_type: str
+    is_null: bool
+    valid: bool
+    value: map.HashMap(Buf(u8), Buf(u8))
+
+    fn free(sink self: ExpectedStrMap, a: Allocator) void {
+        a.free(self.value)
+    }
+
+    fn is_present(self: ExpectedStrMap) bool {
+        return @len(self.actual_json_type) > 0
+    }
+
+    fn is_valid(self: ExpectedStrMap) bool {
+        return self.valid
+    }
+}
+
+fn empty_expected_str_map() ExpectedStrMap {
+    return ExpectedStrMap{
+        .actual_json_type = "",
+        .is_null = false,
+        .valid = false,
+        .value = map.HashMap(Buf(u8), Buf(u8)).init(),
+    }
+}
+
+fn parse_expected_str_map(a: Allocator, store: jv.JsonStore, id: jv.JsonValueId) ExpectedStrMap {
+    const k = store.kind(id)
+    if (k == .not_present) {
+        return empty_expected_str_map()
+    }
+    if (k == .null_) {
+        return ExpectedStrMap{ .actual_json_type = "null", .is_null = true, .valid = false, .value = map.HashMap(Buf(u8), Buf(u8)).init() }
+    }
+    if (k == .object) {
+        var out = map.HashMap(Buf(u8), Buf(u8)).init()
+        const n = store.object_len(id)
+        var i: i64 = 0
+        while (i < n) {
+            const val_id = store.object_val_at(id, i)
+            if (store.kind(val_id) != .string) {
+                a.free(out)
+                return ExpectedStrMap{ .actual_json_type = "object", .is_null = false, .valid = false, .value = map.HashMap(Buf(u8), Buf(u8)).init() }
+            }
+            out.put_text(a, store.object_key_at(id, i), a.concat(store.as_string(val_id), ""))
+            i = i + 1
+        }
+        return ExpectedStrMap{ .actual_json_type = "object", .is_null = false, .valid = true, .value = out }
+    }
+    return ExpectedStrMap{ .actual_json_type = jv.json_value_type_string(k), .is_null = false, .valid = false, .value = map.HashMap(Buf(u8), Buf(u8)).init() }
+}

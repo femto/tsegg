@@ -1,0 +1,285 @@
+// Port of tsc/internal/module/cache.go (plus ParsedPatterns / TryParsePatterns /
+// MatchPatternOrExact from resolver.go).
+uses alloc
+
+const map = @import("std/map")
+const mk = @import("../core/modulekind.egg")
+const strings = @import("../go/strings.egg")
+const pkgcache = @import("../packagejson/cache.egg")
+const tspath = @import("../tspath/path.egg")
+const types = @import("types.egg")
+
+fn append_len_prefixed(a: Allocator, inout b: Buf(u8), s: []u8) void {
+    a.append_int(&b, @len(s))
+    a.append_str(&b, ":")
+    a.append_str(&b, s)
+    a.append_str(&b, ";")
+}
+
+fn make_module_cache_key(a: Allocator, containing_dir: []u8, module_name: []u8, mode: mk.ResolutionMode, redirect_config: []u8) Buf(u8) {
+    var b: Buf(u8) = .empty
+    append_len_prefixed(a, &b, containing_dir)
+    append_len_prefixed(a, &b, module_name)
+    a.append_int(&b, @as(i64, @as(i32, mode)))
+    a.append_str(&b, ";")
+    append_len_prefixed(a, &b, redirect_config)
+    return b
+}
+
+const ModuleCacheSlot = struct {
+    has_value: bool
+    value: types.ResolvedModule
+
+    fn free(sink self: ModuleCacheSlot, a: Allocator) void {
+        self.value.free(a)
+    }
+}
+
+const CacheLookup = struct {
+    found: bool
+    has_value: bool
+    index: i64
+}
+
+const ModuleResolutionCache = struct {
+    index_by_key: map.HashMap(Buf(u8), i64)
+    slots: Buf(ModuleCacheSlot)
+
+    fn free(sink self: ModuleResolutionCache, a: Allocator) void {
+        a.free(self.index_by_key)
+        a.free(self.slots)
+    }
+
+    fn get(self: ModuleResolutionCache, a: Allocator, containing_dir: []u8, module_name: []u8, mode: mk.ResolutionMode, redirect_config: []u8) CacheLookup {
+        const key = make_module_cache_key(a, containing_dir, module_name, mode, redirect_config)
+        defer a.free(key)
+        if (self.index_by_key.find_text(key)) |idx| {
+            const slot_idx = self.index_by_key.entries[idx].val
+            return CacheLookup{
+                .found = true,
+                .has_value = self.slots[slot_idx].has_value,
+                .index = slot_idx,
+            }
+        }
+        return CacheLookup{ .found = false, .has_value = false, .index = -1 }
+    }
+
+    // Matches Go's c.cache.LoadOrStore(key, value): does not overwrite existing entry.
+    fn set(inout self: ModuleResolutionCache, a: Allocator, containing_dir: []u8, module_name: []u8, mode: mk.ResolutionMode, redirect_config: []u8, has_value: bool, sink value: types.ResolvedModule) void {
+        const key = make_module_cache_key(a, containing_dir, module_name, mode, redirect_config)
+        defer a.free(key)
+        if (self.index_by_key.contains_text(key)) {
+            value.free(a)
+            return
+        }
+        const slot_idx = @len(self.slots)
+        a.push(&self.slots, ModuleCacheSlot{ .has_value = has_value, .value = value })
+        self.index_by_key.put_text(a, key, slot_idx)
+    }
+}
+
+fn new_module_resolution_cache() ModuleResolutionCache {
+    return ModuleResolutionCache{
+        .index_by_key = map.HashMap(Buf(u8), i64).init(),
+        .slots = .empty,
+    }
+}
+
+fn make_typeref_cache_key(a: Allocator, containing_dir: []u8, type_ref_name: []u8, mode: mk.ResolutionMode, redirect_config: []u8, from_inferred: bool) Buf(u8) {
+    var b: Buf(u8) = .empty
+    append_len_prefixed(a, &b, containing_dir)
+    append_len_prefixed(a, &b, type_ref_name)
+    a.append_int(&b, @as(i64, @as(i32, mode)))
+    a.append_str(&b, ";")
+    append_len_prefixed(a, &b, redirect_config)
+    if (from_inferred) {
+        a.append_str(&b, "1")
+    } else {
+        a.append_str(&b, "0")
+    }
+    return b
+}
+
+const TypeRefCacheSlot = struct {
+    has_value: bool
+    value: types.ResolvedTypeReferenceDirective
+
+    fn free(sink self: TypeRefCacheSlot, a: Allocator) void {
+        self.value.free(a)
+    }
+}
+
+const TypeRefDirectiveResolutionCache = struct {
+    index_by_key: map.HashMap(Buf(u8), i64)
+    slots: Buf(TypeRefCacheSlot)
+
+    fn free(sink self: TypeRefDirectiveResolutionCache, a: Allocator) void {
+        a.free(self.index_by_key)
+        a.free(self.slots)
+    }
+
+    fn get(self: TypeRefDirectiveResolutionCache, a: Allocator, containing_dir: []u8, type_ref_name: []u8, mode: mk.ResolutionMode, redirect_config: []u8, from_inferred: bool) CacheLookup {
+        const key = make_typeref_cache_key(a, containing_dir, type_ref_name, mode, redirect_config, from_inferred)
+        defer a.free(key)
+        if (self.index_by_key.find_text(key)) |idx| {
+            const slot_idx = self.index_by_key.entries[idx].val
+            return CacheLookup{
+                .found = true,
+                .has_value = self.slots[slot_idx].has_value,
+                .index = slot_idx,
+            }
+        }
+        return CacheLookup{ .found = false, .has_value = false, .index = -1 }
+    }
+
+    // Matches Go's c.cache.Store(key, value): overwrites existing entry.
+    fn set(inout self: TypeRefDirectiveResolutionCache, a: Allocator, containing_dir: []u8, type_ref_name: []u8, mode: mk.ResolutionMode, redirect_config: []u8, from_inferred: bool, has_value: bool, sink value: types.ResolvedTypeReferenceDirective) void {
+        const key = make_typeref_cache_key(a, containing_dir, type_ref_name, mode, redirect_config, from_inferred)
+        defer a.free(key)
+        if (self.index_by_key.find_text(key)) |existing| {
+            const slot_idx = self.index_by_key.entries[existing].val
+            self.slots[slot_idx].has_value = has_value
+            const old = @replace(&self.slots[slot_idx].value, value)
+            old.free(a)
+            return
+        }
+        const slot_idx = @len(self.slots)
+        a.push(&self.slots, TypeRefCacheSlot{ .has_value = has_value, .value = value })
+        self.index_by_key.put_text(a, key, slot_idx)
+    }
+}
+
+fn new_type_ref_directive_resolution_cache() TypeRefDirectiveResolutionCache {
+    return TypeRefDirectiveResolutionCache{
+        .index_by_key = map.HashMap(Buf(u8), i64).init(),
+        .slots = .empty,
+    }
+}
+
+// Owned pattern (mirrors core.Pattern with heap-owned text for dynamic path mappings).
+const OwnedPattern = struct {
+    text: Buf(u8)
+    star_index: i64 // -1 for exact match; >= len(text) means invalid/empty
+
+    fn free(sink self: OwnedPattern, a: Allocator) void {
+        a.free(self.text)
+    }
+
+    fn is_valid(self: OwnedPattern) bool {
+        return self.star_index == -1 or self.star_index < @len(self.text)
+    }
+
+    fn matches(self: OwnedPattern, candidate: []u8) bool {
+        if (self.star_index == -1) {
+            return strings.compare(self.text, candidate) == 0
+        }
+        return @len(candidate) >= @len(self.text) - 1 and
+            strings.has_prefix(candidate, self.text[0..self.star_index]) and
+            strings.has_suffix(candidate, self.text[self.star_index + 1..])
+    }
+
+    fn matched_text(self: OwnedPattern, candidate: []u8) []u8 from candidate {
+        if (!self.matches(candidate)) {
+            @panic("candidate does not match pattern")
+        }
+        if (self.star_index == -1) {
+            return candidate[0..0]
+        }
+        return candidate[self.star_index..@len(candidate) - @len(self.text) + self.star_index + 1]
+    }
+}
+
+fn empty_owned_pattern() OwnedPattern {
+    return OwnedPattern{ .text = .empty, .star_index = 0 }
+}
+
+const ParsedPatterns = struct {
+    matchable_strings: map.HashMap(Buf(u8), bool)
+    patterns: Buf(OwnedPattern)
+
+    fn free(sink self: ParsedPatterns, a: Allocator) void {
+        a.free(self.matchable_strings)
+        a.free(self.patterns)
+    }
+}
+
+fn try_parse_patterns(a: Allocator, keys: []Buf(u8)) ParsedPatterns {
+    var exact = map.HashMap(Buf(u8), bool).init()
+    var patterns: Buf(OwnedPattern) = .empty
+    var i: i64 = 0
+    while (i < @len(keys)) {
+        const k = keys[i][0..]
+        const star = strings.index(k, "*")
+        if (star == -1) {
+            exact.put_text(a, k, true)
+        } else if (!strings.contains(k[star + 1..], "*")) {
+            a.push(&patterns, OwnedPattern{
+                .text = a.concat(k, ""),
+                .star_index = star,
+            })
+        }
+        i = i + 1
+    }
+    return ParsedPatterns{
+        .matchable_strings = exact,
+        .patterns = patterns,
+    }
+}
+
+fn match_pattern_or_exact(a: Allocator, parsed: ParsedPatterns, candidate: []u8) OwnedPattern {
+    if (parsed.matchable_strings.contains_text(candidate)) {
+        return OwnedPattern{
+            .text = a.concat(candidate, ""),
+            .star_index = -1,
+        }
+    }
+    if (@len(parsed.patterns) == 0) {
+        return empty_owned_pattern()
+    }
+    var best_idx: i64 = -1
+    var longest_prefix: i64 = -1
+    var i: i64 = 0
+    while (i < @len(parsed.patterns)) {
+        if ((parsed.patterns[i].star_index == -1 or parsed.patterns[i].star_index > longest_prefix) and parsed.patterns[i].matches(candidate)) {
+            best_idx = i
+            longest_prefix = parsed.patterns[i].star_index
+        }
+        i = i + 1
+    }
+    if (best_idx < 0) {
+        return empty_owned_pattern()
+    }
+    return OwnedPattern{
+        .text = a.concat(parsed.patterns[best_idx].text, ""),
+        .star_index = parsed.patterns[best_idx].star_index,
+    }
+}
+
+const ResolutionData = struct {
+    typings_location: Buf(u8)
+    project_name: Buf(u8)
+    extra_extensions: Buf(Buf(u8))
+    package_json_cache: pkgcache.InfoCache
+
+    fn free(sink self: ResolutionData, a: Allocator) void {
+        a.free(self.typings_location)
+        a.free(self.project_name)
+        a.free(self.extra_extensions)
+        self.package_json_cache.free(a)
+    }
+}
+
+fn new_resolution_data(a: Allocator, case_sensitivity: tspath.CaseSensitivity, typings_location: []u8, project_name: []u8, extra_extensions: []str) ResolutionData {
+    var exts: Buf(Buf(u8)) = .empty
+    var i: i64 = 0
+    while (i < @len(extra_extensions)) {
+        a.push(&exts, a.concat(extra_extensions[i], ""))
+        i = i + 1
+    }
+    return ResolutionData{
+        .typings_location = a.concat(typings_location, ""),
+        .project_name = a.concat(project_name, ""),
+        .extra_extensions = exts,
+        .package_json_cache = pkgcache.new_info_cache(a, case_sensitivity),
+    }
+}

@@ -26,3 +26,6 @@ const MODULE_KIND_NODE_NEXT: ModuleKind = 199
 const MODULE_KIND_PRESERVE: ModuleKind = 200
 
 const ResolutionMode = ModuleKind // ModuleKindNone | ModuleKindCommonJS | ModuleKindESNext
+const RESOLUTION_MODE_NONE: ResolutionMode = MODULE_KIND_NONE
+const RESOLUTION_MODE_COMMON_JS: ResolutionMode = MODULE_KIND_COMMON_JS
+const RESOLUTION_MODE_ESM: ResolutionMode = MODULE_KIND_ES_NEXT

@@ -1,16 +1,78 @@
-// Port of tsc/internal/core/compileroptions.go (subset needed by binder/resolvers;
+// Port of tsc/internal/core/compileroptions.go (subset needed by binder and module resolution;
 // will be extended as checker/compiler options are ported).
+uses alloc
 
 const st = @import("scripttarget.egg")
 const mk = @import("modulekind.egg")
 const ts = @import("tristate.egg")
+const strings = @import("../go/strings.egg")
+const tspath = @import("../tspath/path.egg")
+
+const ModuleResolutionKind = distinct i32 {
+    fn to_string(self: ModuleResolutionKind) str {
+        if (self == MODULE_RESOLUTION_KIND_UNKNOWN) {
+            @panic("should not use zero value of ModuleResolutionKind")
+        }
+        if (self == MODULE_RESOLUTION_KIND_CLASSIC) {
+            return "Classic"
+        }
+        if (self == MODULE_RESOLUTION_KIND_NODE10) {
+            return "Node10"
+        }
+        if (self == MODULE_RESOLUTION_KIND_NODE16) {
+            return "Node16"
+        }
+        if (self == MODULE_RESOLUTION_KIND_NODE_NEXT) {
+            return "NodeNext"
+        }
+        if (self == MODULE_RESOLUTION_KIND_BUNDLER) {
+            return "Bundler"
+        }
+        @panic("unhandled case in ModuleResolutionKind.to_string")
+    }
+}
+
+const MODULE_RESOLUTION_KIND_UNKNOWN: ModuleResolutionKind = 0
+const MODULE_RESOLUTION_KIND_CLASSIC: ModuleResolutionKind = 1
+const MODULE_RESOLUTION_KIND_NODE10: ModuleResolutionKind = 2
+const MODULE_RESOLUTION_KIND_NODE16: ModuleResolutionKind = 3
+const MODULE_RESOLUTION_KIND_NODE_NEXT: ModuleResolutionKind = 99
+const MODULE_RESOLUTION_KIND_BUNDLER: ModuleResolutionKind = 100
+
+const JsxEmit = distinct i32
+const JSX_EMIT_NONE: JsxEmit = 0
+const JSX_EMIT_PRESERVE: JsxEmit = 1
+const JSX_EMIT_REACT: JsxEmit = 2
+const JSX_EMIT_REACT_NATIVE: JsxEmit = 3
+const JSX_EMIT_REACT_JSX: JsxEmit = 4
+const JSX_EMIT_REACT_JSX_DEV: JsxEmit = 5
 
 const CompilerOptions = struct {
     target: st.ScriptTarget
     module: mk.ModuleKind
+    module_resolution: ModuleResolutionKind
+    jsx: JsxEmit
     isolated_modules: ts.Tristate
     verbatim_module_syntax: ts.Tristate
     use_define_for_class_fields: ts.Tristate
+    allow_js: ts.Tristate
+    check_js: ts.Tristate
+    strict: ts.Tristate
+    no_implicit_any: ts.Tristate
+    resolve_json_module: ts.Tristate
+    resolve_package_json_exports: ts.Tristate
+    resolve_package_json_imports: ts.Tristate
+    allow_arbitrary_extensions: ts.Tristate
+    allow_importing_ts_extensions: ts.Tristate
+    rewrite_relative_import_extensions: ts.Tristate
+    preserve_symlinks: ts.Tristate
+    no_dts_resolution: ts.Tristate
+    trace_resolution: ts.Tristate
+    config_file_path: str
+    paths_base_path: str
+    root_dir: str
+    out_dir: str
+    declaration_dir: str
 
     fn get_emit_script_target(self: CompilerOptions) st.ScriptTarget {
         if (self.target != st.SCRIPT_TARGET_NONE) {
@@ -39,6 +101,59 @@ const CompilerOptions = struct {
         return mk.MODULE_KIND_COMMON_JS
     }
 
+    fn get_module_resolution_kind(self: CompilerOptions) ModuleResolutionKind {
+        if (self.module_resolution == MODULE_RESOLUTION_KIND_UNKNOWN or
+            self.module_resolution == MODULE_RESOLUTION_KIND_CLASSIC or
+            self.module_resolution == MODULE_RESOLUTION_KIND_NODE10) {
+            const mod = self.get_emit_module_kind()
+            if (mod == mk.MODULE_KIND_NODE16 or mod == mk.MODULE_KIND_NODE18 or mod == mk.MODULE_KIND_NODE20) {
+                return MODULE_RESOLUTION_KIND_NODE16
+            }
+            if (mod == mk.MODULE_KIND_NODE_NEXT) {
+                return MODULE_RESOLUTION_KIND_NODE_NEXT
+            }
+            return MODULE_RESOLUTION_KIND_BUNDLER
+        }
+        return self.module_resolution
+    }
+
+    fn get_resolve_package_json_exports(self: CompilerOptions) bool {
+        return self.resolve_package_json_exports.is_true_or_unknown()
+    }
+
+    fn get_resolve_package_json_imports(self: CompilerOptions) bool {
+        return self.resolve_package_json_imports.is_true_or_unknown()
+    }
+
+    fn get_allow_importing_ts_extensions(self: CompilerOptions) bool {
+        return self.allow_importing_ts_extensions.is_true() or self.rewrite_relative_import_extensions.is_true()
+    }
+
+    fn get_resolve_json_module(self: CompilerOptions) bool {
+        if (self.resolve_json_module != ts.TS_UNKNOWN) {
+            return self.resolve_json_module == ts.TS_TRUE
+        }
+        const mod = self.get_emit_module_kind()
+        if (mod == mk.MODULE_KIND_NODE20 or mod == mk.MODULE_KIND_NODE_NEXT) {
+            return true
+        }
+        return self.get_module_resolution_kind() == MODULE_RESOLUTION_KIND_BUNDLER
+    }
+
+    fn get_allow_js(self: CompilerOptions) bool {
+        if (self.allow_js != ts.TS_UNKNOWN) {
+            return self.allow_js == ts.TS_TRUE
+        }
+        return self.check_js == ts.TS_TRUE
+    }
+
+    fn get_strict_option_value(self: CompilerOptions, value: ts.Tristate) bool {
+        if (value != ts.TS_UNKNOWN) {
+            return value == ts.TS_TRUE
+        }
+        return self.strict != ts.TS_FALSE
+    }
+
     fn get_isolated_modules(self: CompilerOptions) bool {
         return self.isolated_modules == ts.TS_TRUE or self.verbatim_module_syntax == ts.TS_TRUE
     }
@@ -59,8 +174,134 @@ fn empty_compiler_options() CompilerOptions {
     return CompilerOptions{
         .target = st.SCRIPT_TARGET_NONE,
         .module = mk.MODULE_KIND_NONE,
+        .module_resolution = MODULE_RESOLUTION_KIND_UNKNOWN,
+        .jsx = JSX_EMIT_NONE,
         .isolated_modules = ts.TS_UNKNOWN,
         .verbatim_module_syntax = ts.TS_UNKNOWN,
         .use_define_for_class_fields = ts.TS_UNKNOWN,
+        .allow_js = ts.TS_UNKNOWN,
+        .check_js = ts.TS_UNKNOWN,
+        .strict = ts.TS_UNKNOWN,
+        .no_implicit_any = ts.TS_UNKNOWN,
+        .resolve_json_module = ts.TS_UNKNOWN,
+        .resolve_package_json_exports = ts.TS_UNKNOWN,
+        .resolve_package_json_imports = ts.TS_UNKNOWN,
+        .allow_arbitrary_extensions = ts.TS_UNKNOWN,
+        .allow_importing_ts_extensions = ts.TS_UNKNOWN,
+        .rewrite_relative_import_extensions = ts.TS_UNKNOWN,
+        .preserve_symlinks = ts.TS_UNKNOWN,
+        .no_dts_resolution = ts.TS_UNKNOWN,
+        .trace_resolution = ts.TS_UNKNOWN,
+        .config_file_path = "",
+        .paths_base_path = "",
+        .root_dir = "",
+        .out_dir = "",
+        .declaration_dir = "",
+    }
+}
+
+// Companion owned container for slice/map CompilerOptions fields (paths, rootDirs,
+// typeRoots, types, customConditions, moduleSuffixes) so CompilerOptions stays copyable.
+const PathMappingEntry = struct {
+    pattern: Buf(u8)
+    substitutions: Buf(Buf(u8))
+}
+
+const EffectiveTypeRoots = struct {
+    roots: Buf(Buf(u8))
+    from_config: bool
+
+    fn free(sink self: EffectiveTypeRoots, a: Allocator) void {
+        a.free(self.roots)
+    }
+}
+
+const CompilerPathOptions = struct {
+    has_type_roots: bool
+    type_roots: Buf(Buf(u8))
+    has_types: bool
+    types: Buf(Buf(u8))
+    root_dirs: Buf(Buf(u8))
+    custom_conditions: Buf(Buf(u8))
+    module_suffixes: Buf(Buf(u8))
+    paths: Buf(PathMappingEntry)
+
+    fn free(sink self: CompilerPathOptions, a: Allocator) void {
+        a.free(self.type_roots)
+        a.free(self.types)
+        a.free(self.root_dirs)
+        a.free(self.custom_conditions)
+        a.free(self.module_suffixes)
+        a.free(self.paths)
+    }
+
+    fn uses_wildcard_types(self: CompilerPathOptions) bool {
+        var i: i64 = 0
+        while (i < @len(self.types)) {
+            if (strings.compare(self.types[i], "*") == 0) {
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+
+    fn get_paths_base_path(self: CompilerPathOptions, options: CompilerOptions, current_directory: str) str {
+        if (@len(self.paths) == 0) {
+            return ""
+        }
+        if (@len(options.paths_base_path) != 0) {
+            return options.paths_base_path
+        }
+        return current_directory
+    }
+
+    fn get_effective_type_roots(self: CompilerPathOptions, a: Allocator, options: CompilerOptions, current_directory: []u8) EffectiveTypeRoots {
+        if (self.has_type_roots) {
+            var out: Buf(Buf(u8)) = .empty
+            var i: i64 = 0
+            while (i < @len(self.type_roots)) {
+                a.push(&out, a.concat(self.type_roots[i], ""))
+                i = i + 1
+            }
+            return EffectiveTypeRoots{ .roots = out, .from_config = true }
+        }
+        var dir: Buf(u8) = if (@len(options.config_file_path) != 0)
+            a.concat(tspath.get_directory_path_from_normalized(options.config_file_path), "")
+        else
+            a.concat(current_directory, "")
+        defer a.free(dir)
+        if (@len(dir) == 0) {
+            @panic("cannot get effective type roots without a config file path or current directory")
+        }
+
+        var type_roots: Buf(Buf(u8)) = .empty
+        while (true) {
+            if (tspath.has_trailing_directory_separator(dir)) {
+                a.push(&type_roots, a.concat(dir, "node_modules/@types"))
+            } else {
+                a.push(&type_roots, a.concat(dir, "/node_modules/@types"))
+            }
+            const parent = tspath.get_directory_path_from_normalized(dir)
+            if (strings.compare(parent, dir) == 0) {
+                break
+            }
+            const next_dir = a.concat(parent, "")
+            a.free(@replace(&dir, next_dir))
+        }
+        return EffectiveTypeRoots{ .roots = type_roots, .from_config = false }
+    }
+}
+
+fn empty_compiler_path_options() CompilerPathOptions {
+    return CompilerPathOptions{
+        .has_type_roots = false,
+        .type_roots = .empty,
+        .has_types = false,
+        .types = .empty,
+        .root_dirs = .empty,
+        .custom_conditions = .empty,
+        .module_suffixes = .empty,
+        .paths = .empty,
     }
 }

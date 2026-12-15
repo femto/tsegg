@@ -1,0 +1,278 @@
+// Port of tsc/internal/module/types.go (plus DiagAndArgs from resolver.go).
+uses alloc
+
+const mk = @import("../core/modulekind.egg")
+const diagnostics = @import("../diagnostics/diagnostics.egg")
+const ext = @import("../tspath/extension.egg")
+
+const ModeAwareCacheKey = struct {
+    name: Buf(u8)
+    mode: mk.ResolutionMode
+
+    fn free(sink self: ModeAwareCacheKey, a: Allocator) void {
+        a.free(self.name)
+    }
+}
+
+const NodeResolutionFeatures = distinct i32
+
+const NODE_RESOLUTION_FEATURES_NONE: NodeResolutionFeatures = 0
+const NODE_RESOLUTION_FEATURES_IMPORTS: NodeResolutionFeatures = 1
+const NODE_RESOLUTION_FEATURES_SELF_NAME: NodeResolutionFeatures = 2
+const NODE_RESOLUTION_FEATURES_EXPORTS: NodeResolutionFeatures = 4
+const NODE_RESOLUTION_FEATURES_EXPORTS_PATTERN_TRAILERS: NodeResolutionFeatures = 8
+const NODE_RESOLUTION_FEATURES_IMPORTS_PATTERN_ROOT: NodeResolutionFeatures = 16
+const NODE_RESOLUTION_FEATURES_ALL: NodeResolutionFeatures = 31
+const NODE_RESOLUTION_FEATURES_NODE16_DEFAULT: NodeResolutionFeatures = 15
+const NODE_RESOLUTION_FEATURES_NODE_NEXT_DEFAULT: NodeResolutionFeatures = 31
+const NODE_RESOLUTION_FEATURES_BUNDLER_DEFAULT: NodeResolutionFeatures = 31
+
+fn node_resolution_features_has(f: NodeResolutionFeatures, flag: NodeResolutionFeatures) bool {
+    return (@as(i32, f) & @as(i32, flag)) != 0
+}
+
+const PackageId = struct {
+    name: Buf(u8)
+    sub_module_name: Buf(u8)
+    version: Buf(u8)
+    peer_dependencies: Buf(u8)
+
+    fn free(sink self: PackageId, a: Allocator) void {
+        a.free(self.name)
+        a.free(self.sub_module_name)
+        a.free(self.version)
+        a.free(self.peer_dependencies)
+    }
+
+    fn clone(self: PackageId, a: Allocator) PackageId {
+        return PackageId{
+            .name = a.concat(self.name, ""),
+            .sub_module_name = a.concat(self.sub_module_name, ""),
+            .version = a.concat(self.version, ""),
+            .peer_dependencies = a.concat(self.peer_dependencies, ""),
+        }
+    }
+
+    fn package_name(self: PackageId, a: Allocator) Buf(u8) {
+        if (@len(self.sub_module_name) != 0) {
+            return a.concat(self.name, "/", self.sub_module_name)
+        }
+        return a.concat(self.name, "")
+    }
+
+    fn to_string(self: PackageId, a: Allocator) Buf(u8) {
+        const pn = self.package_name(a)
+        defer a.free(pn)
+        return a.concat(pn, "@", self.version, self.peer_dependencies)
+    }
+}
+
+fn empty_package_id() PackageId {
+    return PackageId{
+        .name = .empty,
+        .sub_module_name = .empty,
+        .version = .empty,
+        .peer_dependencies = .empty,
+    }
+}
+
+const DiagAndArgs = struct {
+    message: diagnostics.Message
+    args: Buf(Buf(u8))
+
+    fn free(sink self: DiagAndArgs, a: Allocator) void {
+        a.free(self.args)
+    }
+
+    fn clone(self: DiagAndArgs, a: Allocator) DiagAndArgs {
+        var out: Buf(Buf(u8)) = .empty
+        var i: i64 = 0
+        while (i < @len(self.args)) {
+            a.push(&out, a.concat(self.args[i], ""))
+            i = i + 1
+        }
+        return DiagAndArgs{ .message = self.message, .args = out }
+    }
+}
+
+fn clone_diags(a: Allocator, diags: []DiagAndArgs) Buf(DiagAndArgs) {
+    var out: Buf(DiagAndArgs) = .empty
+    var i: i64 = 0
+    while (i < @len(diags)) {
+        a.push(&out, diags[i].clone(a))
+        i = i + 1
+    }
+    return out
+}
+
+const ResolvedModule = struct {
+    resolution_diagnostics: Buf(DiagAndArgs)
+    resolved_file_name: Buf(u8)
+    resolved_path: Buf(u8)
+    original_path: Buf(u8)
+    extension: Buf(u8)
+    resolved_using_ts_extension: bool
+    resolved_using_extra_extensions: bool
+    is_external_library_import: bool
+    is_custom_resolution: bool
+    package_id: PackageId
+    alternate_result: Buf(u8)
+
+    fn free(sink self: ResolvedModule, a: Allocator) void {
+        a.free(self.resolution_diagnostics)
+        a.free(self.resolved_file_name)
+        a.free(self.resolved_path)
+        a.free(self.original_path)
+        a.free(self.extension)
+        self.package_id.free(a)
+        a.free(self.alternate_result)
+    }
+
+    fn clone(self: ResolvedModule, a: Allocator) ResolvedModule {
+        return ResolvedModule{
+            .resolution_diagnostics = clone_diags(a, self.resolution_diagnostics[0..]),
+            .resolved_file_name = a.concat(self.resolved_file_name, ""),
+            .resolved_path = a.concat(self.resolved_path, ""),
+            .original_path = a.concat(self.original_path, ""),
+            .extension = a.concat(self.extension, ""),
+            .resolved_using_ts_extension = self.resolved_using_ts_extension,
+            .resolved_using_extra_extensions = self.resolved_using_extra_extensions,
+            .is_external_library_import = self.is_external_library_import,
+            .is_custom_resolution = self.is_custom_resolution,
+            .package_id = self.package_id.clone(a),
+            .alternate_result = a.concat(self.alternate_result, ""),
+        }
+    }
+
+    fn is_resolved(self: ResolvedModule) bool {
+        return @len(self.resolved_file_name) != 0
+    }
+}
+
+fn empty_resolved_module() ResolvedModule {
+    return ResolvedModule{
+        .resolution_diagnostics = .empty,
+        .resolved_file_name = .empty,
+        .resolved_path = .empty,
+        .original_path = .empty,
+        .extension = .empty,
+        .resolved_using_ts_extension = false,
+        .resolved_using_extra_extensions = false,
+        .is_external_library_import = false,
+        .is_custom_resolution = false,
+        .package_id = empty_package_id(),
+        .alternate_result = .empty,
+    }
+}
+
+const ResolvedTypeReferenceDirective = struct {
+    resolution_diagnostics: Buf(DiagAndArgs)
+    primary: bool
+    resolved_file_name: Buf(u8)
+    resolved_path: Buf(u8)
+    original_path: Buf(u8)
+    package_id: PackageId
+    is_external_library_import: bool
+
+    fn free(sink self: ResolvedTypeReferenceDirective, a: Allocator) void {
+        a.free(self.resolution_diagnostics)
+        a.free(self.resolved_file_name)
+        a.free(self.resolved_path)
+        a.free(self.original_path)
+        self.package_id.free(a)
+    }
+
+    fn clone(self: ResolvedTypeReferenceDirective, a: Allocator) ResolvedTypeReferenceDirective {
+        return ResolvedTypeReferenceDirective{
+            .resolution_diagnostics = clone_diags(a, self.resolution_diagnostics[0..]),
+            .primary = self.primary,
+            .resolved_file_name = a.concat(self.resolved_file_name, ""),
+            .resolved_path = a.concat(self.resolved_path, ""),
+            .original_path = a.concat(self.original_path, ""),
+            .package_id = self.package_id.clone(a),
+            .is_external_library_import = self.is_external_library_import,
+        }
+    }
+
+    fn is_resolved(self: ResolvedTypeReferenceDirective) bool {
+        return @len(self.resolved_file_name) != 0
+    }
+}
+
+fn empty_resolved_type_reference_directive() ResolvedTypeReferenceDirective {
+    return ResolvedTypeReferenceDirective{
+        .resolution_diagnostics = .empty,
+        .primary = false,
+        .resolved_file_name = .empty,
+        .resolved_path = .empty,
+        .original_path = .empty,
+        .package_id = empty_package_id(),
+        .is_external_library_import = false,
+    }
+}
+
+const Extensions = distinct i32
+
+const EXTENSIONS_NONE: Extensions = 0
+const EXTENSIONS_TYPE_SCRIPT: Extensions = 1
+const EXTENSIONS_JAVA_SCRIPT: Extensions = 2
+const EXTENSIONS_DECLARATION: Extensions = 4
+const EXTENSIONS_JSON: Extensions = 8
+const EXTENSIONS_IMPLEMENTATION_FILES: Extensions = 3 // TYPE_SCRIPT | JAVA_SCRIPT
+
+fn extensions_has(e: Extensions, flag: Extensions) bool {
+    return (@as(i32, e) & @as(i32, flag)) != 0
+}
+
+fn extensions_to_string(a: Allocator, e: Extensions) Buf(u8) {
+    var out: Buf(u8) = .empty
+    var first = true
+    if (extensions_has(e, EXTENSIONS_TYPE_SCRIPT)) {
+        a.append_str(&out, "TypeScript")
+        first = false
+    }
+    if (extensions_has(e, EXTENSIONS_JAVA_SCRIPT)) {
+        if (!first) {
+            a.append_str(&out, ", ")
+        }
+        a.append_str(&out, "JavaScript")
+        first = false
+    }
+    if (extensions_has(e, EXTENSIONS_DECLARATION)) {
+        if (!first) {
+            a.append_str(&out, ", ")
+        }
+        a.append_str(&out, "Declaration")
+        first = false
+    }
+    if (extensions_has(e, EXTENSIONS_JSON)) {
+        if (!first) {
+            a.append_str(&out, ", ")
+        }
+        a.append_str(&out, "JSON")
+    }
+    return out
+}
+
+fn extensions_array(a: Allocator, e: Extensions) Buf(str) {
+    var out: Buf(str) = .empty
+    if (extensions_has(e, EXTENSIONS_TYPE_SCRIPT)) {
+        for (ext.SUPPORTED_TS_IMPLEMENTATION_EXTENSIONS) |x| {
+            a.push(&out, x)
+        }
+    }
+    if (extensions_has(e, EXTENSIONS_JAVA_SCRIPT)) {
+        for (ext.SUPPORTED_JS_EXTENSIONS_FLAT) |x| {
+            a.push(&out, x)
+        }
+    }
+    if (extensions_has(e, EXTENSIONS_DECLARATION)) {
+        for (ext.SUPPORTED_DECLARATION_EXTENSIONS) |x| {
+            a.push(&out, x)
+        }
+    }
+    if (extensions_has(e, EXTENSIONS_JSON)) {
+        a.push(&out, ext.EXTENSION_JSON)
+    }
+    return out
+}

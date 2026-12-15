@@ -19,6 +19,7 @@
   dir  "/a/node_modules/pkg/sub" -> "/a/node_modules/pkg"
   dir  "/a/node_modules/@scope/pkg" -> "/a/node_modules/@scope/pkg"
   dir  "/a/node_modules/@scope/pkg/sub" -> "/a/node_modules/@scope/pkg"
+  dir  "/a/node_modules/@scope/pkg/" -> "/a/node_modules/@scope/pkg"
 === ParsePackageName & Mangle
   "pkg" -> pn="pkg" rest="" mangled="pkg" types="@types/pkg" back="pkg"
   "pkg/sub/file" -> pn="pkg" rest="sub/file" mangled="pkg" types="@types/pkg" back="pkg"
@@ -60,19 +61,23 @@
   a.jsx -> default=".jsx" preserve=".jsx"
   a.json -> default=".json" preserve=".json"
   a.mts -> default=".mjs" preserve=".mjs"
-  a.dmts -> default="" preserve=""
+  a.d.mts -> default=".mjs" preserve=".mjs"
   a.mjs -> default=".mjs" preserve=".mjs"
   a.cts -> default=".cjs" preserve=".cjs"
-  a.dcts -> default="" preserve=""
+  a.d.cts -> default=".cjs" preserve=".cjs"
   a.cjs -> default=".cjs" preserve=".cjs"
   a.css -> default="" preserve=""
 === CompilerOptions
-  default -> modRes=Bundler json=true allowJs=false
-  node16 -> modRes=Node16 json=false allowJs=false
-  nodenext -> modRes=NodeNext json=true allowJs=false
-  node20 -> modRes=Node16 json=true allowJs=false
-  explicit-bundler -> modRes=Bundler json=true allowJs=false
+  default -> modRes=Bundler json=true allowJs=false exports=true imports=true allowTsExt=false strictOpt=true
+  node16 -> modRes=Node16 json=false allowJs=false exports=true imports=true allowTsExt=false strictOpt=true
+  nodenext -> modRes=NodeNext json=true allowJs=false exports=true imports=true allowTsExt=false strictOpt=true
+  node20 -> modRes=Node16 json=true allowJs=false exports=true imports=true allowTsExt=false strictOpt=true
+  explicit-bundler -> modRes=Bundler json=true allowJs=false exports=true imports=true allowTsExt=false strictOpt=true
+  extra -> allowJs=true exports=false imports=false allowTsExt=true strictOpt(unk)=false strictOpt(true)=true
   typeRoots fromCfg=false [/a/b/c/node_modules/@types, /a/b/node_modules/@types, /a/node_modules/@types, /node_modules/@types]
+  typeRoots(cfg) fromCfg=false [/proj/node_modules/@types, /node_modules/@types]
+  typeRoots(explicit) fromCfg=true [/custom/types]
+  pathsBase empty="" cwd="/cwd" explicit="/base" wildcard=false/true
 === ParsedPatterns
   "exact" -> text="exact" star=-1 matched=""
   "@app/foo" -> text="@app/*" star=5 matched="foo"

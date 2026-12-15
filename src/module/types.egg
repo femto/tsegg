@@ -95,7 +95,18 @@ const DiagAndArgs = struct {
     }
 }
 
+fn clone_diags(a: Allocator, diags: []DiagAndArgs) Buf(DiagAndArgs) {
+    var out: Buf(DiagAndArgs) = .empty
+    var i: i64 = 0
+    while (i < @len(diags)) {
+        a.push(&out, diags[i].clone(a))
+        i = i + 1
+    }
+    return out
+}
+
 const ResolvedModule = struct {
+    resolution_diagnostics: Buf(DiagAndArgs)
     resolved_file_name: Buf(u8)
     resolved_path: Buf(u8)
     original_path: Buf(u8)
@@ -108,6 +119,7 @@ const ResolvedModule = struct {
     alternate_result: Buf(u8)
 
     fn free(sink self: ResolvedModule, a: Allocator) void {
+        a.free(self.resolution_diagnostics)
         a.free(self.resolved_file_name)
         a.free(self.resolved_path)
         a.free(self.original_path)
@@ -118,6 +130,7 @@ const ResolvedModule = struct {
 
     fn clone(self: ResolvedModule, a: Allocator) ResolvedModule {
         return ResolvedModule{
+            .resolution_diagnostics = clone_diags(a, self.resolution_diagnostics[0..]),
             .resolved_file_name = a.concat(self.resolved_file_name, ""),
             .resolved_path = a.concat(self.resolved_path, ""),
             .original_path = a.concat(self.original_path, ""),
@@ -138,6 +151,7 @@ const ResolvedModule = struct {
 
 fn empty_resolved_module() ResolvedModule {
     return ResolvedModule{
+        .resolution_diagnostics = .empty,
         .resolved_file_name = .empty,
         .resolved_path = .empty,
         .original_path = .empty,
@@ -152,6 +166,7 @@ fn empty_resolved_module() ResolvedModule {
 }
 
 const ResolvedTypeReferenceDirective = struct {
+    resolution_diagnostics: Buf(DiagAndArgs)
     primary: bool
     resolved_file_name: Buf(u8)
     resolved_path: Buf(u8)
@@ -160,6 +175,7 @@ const ResolvedTypeReferenceDirective = struct {
     is_external_library_import: bool
 
     fn free(sink self: ResolvedTypeReferenceDirective, a: Allocator) void {
+        a.free(self.resolution_diagnostics)
         a.free(self.resolved_file_name)
         a.free(self.resolved_path)
         a.free(self.original_path)
@@ -168,6 +184,7 @@ const ResolvedTypeReferenceDirective = struct {
 
     fn clone(self: ResolvedTypeReferenceDirective, a: Allocator) ResolvedTypeReferenceDirective {
         return ResolvedTypeReferenceDirective{
+            .resolution_diagnostics = clone_diags(a, self.resolution_diagnostics[0..]),
             .primary = self.primary,
             .resolved_file_name = a.concat(self.resolved_file_name, ""),
             .resolved_path = a.concat(self.resolved_path, ""),
@@ -184,6 +201,7 @@ const ResolvedTypeReferenceDirective = struct {
 
 fn empty_resolved_type_reference_directive() ResolvedTypeReferenceDirective {
     return ResolvedTypeReferenceDirective{
+        .resolution_diagnostics = .empty,
         .primary = false,
         .resolved_file_name = .empty,
         .resolved_path = .empty,

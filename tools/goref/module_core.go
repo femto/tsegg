@@ -43,6 +43,7 @@ func main() {
 		"/a/node_modules/pkg/sub",
 		"/a/node_modules/@scope/pkg",
 		"/a/node_modules/@scope/pkg/sub",
+		"/a/node_modules/@scope/pkg/",
 	}
 	for _, dp := range dirPaths {
 		fmt.Printf("  dir  %q -> %q\n", dp, module.NodeModulePackageRootForDirectory(dp))
@@ -108,7 +109,7 @@ func main() {
 	}
 
 	fmt.Println("=== TryGetJSExtensionForFile")
-	for _, fn := range []string{"a.ts", "a.d.ts", "a.tsx", "a.js", "a.jsx", "a.json", "a.mts", "a.dmts", "a.mjs", "a.cts", "a.dcts", "a.cjs", "a.css"} {
+	for _, fn := range []string{"a.ts", "a.d.ts", "a.tsx", "a.js", "a.jsx", "a.json", "a.mts", "a.d.mts", "a.mjs", "a.cts", "a.d.cts", "a.cjs", "a.css"} {
 		e1 := module.TryGetJSExtensionForFile(fn, &core.CompilerOptions{})
 		e2 := module.TryGetJSExtensionForFile(fn, &core.CompilerOptions{Jsx: core.JsxEmitPreserve})
 		fmt.Printf("  %s -> default=%q preserve=%q\n", fn, e1, e2)
@@ -126,15 +127,51 @@ func main() {
 		{"explicit-bundler", core.CompilerOptions{Module: core.ModuleKindNode16, ModuleResolution: core.ModuleResolutionKindBundler}},
 	}
 	for _, cc := range coCases {
-		fmt.Printf("  %s -> modRes=%s json=%v allowJs=%v\n",
-			cc.label, cc.opts.GetModuleResolutionKind().String(), cc.opts.GetResolveJsonModule(), cc.opts.GetAllowJS())
+		fmt.Printf("  %s -> modRes=%s json=%v allowJs=%v exports=%v imports=%v allowTsExt=%v strictOpt=%v\n",
+			cc.label, cc.opts.GetModuleResolutionKind().String(), cc.opts.GetResolveJsonModule(), cc.opts.GetAllowJS(),
+			cc.opts.GetResolvePackageJsonExports(), cc.opts.GetResolvePackageJsonImports(),
+			cc.opts.GetAllowImportingTsExtensions(), cc.opts.GetStrictOptionValue(core.TSUnknown))
 	}
+	coExtra := core.CompilerOptions{
+		ResolvePackageJsonExports:       core.TSFalse,
+		ResolvePackageJsonImports:       core.TSFalse,
+		RewriteRelativeImportExtensions: core.TSTrue,
+		Strict:                          core.TSFalse,
+		CheckJs:                         core.TSTrue,
+	}
+	fmt.Printf("  extra -> allowJs=%v exports=%v imports=%v allowTsExt=%v strictOpt(unk)=%v strictOpt(true)=%v\n",
+		coExtra.GetAllowJS(), coExtra.GetResolvePackageJsonExports(), coExtra.GetResolvePackageJsonImports(),
+		coExtra.GetAllowImportingTsExtensions(), coExtra.GetStrictOptionValue(core.TSUnknown), coExtra.GetStrictOptionValue(core.TSTrue))
+
 	roots, fromCfg := (&core.CompilerOptions{}).GetEffectiveTypeRoots("/a/b/c")
 	rootStrs := make([]string, len(roots))
 	for i, r := range roots {
 		rootStrs[i] = r.AsString()
 	}
 	fmt.Printf("  typeRoots fromCfg=%v [%s]\n", fromCfg, strings.Join(rootStrs, ", "))
+
+	rootsCfg, fromCfg2 := (&core.CompilerOptions{ConfigFilePath: "/proj/tsconfig.json"}).GetEffectiveTypeRoots("/other")
+	rootCfgStrs := make([]string, len(rootsCfg))
+	for i, r := range rootsCfg {
+		rootCfgStrs[i] = r.AsString()
+	}
+	fmt.Printf("  typeRoots(cfg) fromCfg=%v [%s]\n", fromCfg2, strings.Join(rootCfgStrs, ", "))
+
+	rootsExp, fromCfg3 := (&core.CompilerOptions{TypeRoots: []tspath.RootedDirectoryPath{"/custom/types"}}).GetEffectiveTypeRoots("/other")
+	rootExpStrs := make([]string, len(rootsExp))
+	for i, r := range rootsExp {
+		rootExpStrs[i] = r.AsString()
+	}
+	fmt.Printf("  typeRoots(explicit) fromCfg=%v [%s]\n", fromCfg3, strings.Join(rootExpStrs, ", "))
+
+	pathsMap := collections.NewOrderedMapWithSizeHint[string, []string](1)
+	pathsMap.Set("@/*", []string{"./src/*"})
+	fmt.Printf("  pathsBase empty=%q cwd=%q explicit=%q wildcard=%v/%v\n",
+		(&core.CompilerOptions{}).GetPathsBasePath("/cwd"),
+		(&core.CompilerOptions{Paths: pathsMap}).GetPathsBasePath("/cwd"),
+		(&core.CompilerOptions{Paths: pathsMap, PathsBasePath: "/base"}).GetPathsBasePath("/cwd"),
+		(&core.CompilerOptions{Types: []string{"node"}}).UsesWildcardTypes(),
+		(&core.CompilerOptions{Types: []string{"node", "*"}}).UsesWildcardTypes())
 
 	fmt.Println("=== ParsedPatterns")
 	om := collections.NewOrderedMapWithSizeHint[string, []string](4)

@@ -113,6 +113,7 @@ fn main(io: Io, a: Allocator) void {
         "/a/node_modules/pkg/sub",
         "/a/node_modules/@scope/pkg",
         "/a/node_modules/@scope/pkg/sub",
+        "/a/node_modules/@scope/pkg/",
     }
     for (dir_paths) |dp| {
         a.resize(&l, 0, 0)
@@ -247,7 +248,7 @@ fn main(io: Io, a: Allocator) void {
     io.print("=== TryGetJSExtensionForFile")
     var o_preserve = co.empty_compiler_options()
     o_preserve.jsx = co.JSX_EMIT_PRESERVE
-    const js_ext_files = [_]str{ "a.ts", "a.d.ts", "a.tsx", "a.js", "a.jsx", "a.json", "a.mts", "a.dmts", "a.mjs", "a.cts", "a.dcts", "a.cjs", "a.css" }
+    const js_ext_files = [_]str{ "a.ts", "a.d.ts", "a.tsx", "a.js", "a.jsx", "a.json", "a.mts", "a.d.mts", "a.mjs", "a.cts", "a.d.cts", "a.cjs", "a.css" }
     for (js_ext_files) |fn_s| {
         const e1 = mutil.try_get_js_extension_for_file(fn_s, co.empty_compiler_options())
         const e2 = mutil.try_get_js_extension_for_file(fn_s, o_preserve)
@@ -284,8 +285,37 @@ fn main(io: Io, a: Allocator) void {
         append_bool(a, &l, cc.opts.get_resolve_json_module())
         a.append_str(&l, " allowJs=")
         append_bool(a, &l, cc.opts.get_allow_js())
+        a.append_str(&l, " exports=")
+        append_bool(a, &l, cc.opts.get_resolve_package_json_exports())
+        a.append_str(&l, " imports=")
+        append_bool(a, &l, cc.opts.get_resolve_package_json_imports())
+        a.append_str(&l, " allowTsExt=")
+        append_bool(a, &l, cc.opts.get_allow_importing_ts_extensions())
+        a.append_str(&l, " strictOpt=")
+        append_bool(a, &l, cc.opts.get_strict_option_value(ts.TS_UNKNOWN))
         io.print(l)
     }
+    var co_extra = co.empty_compiler_options()
+    co_extra.resolve_package_json_exports = ts.TS_FALSE
+    co_extra.resolve_package_json_imports = ts.TS_FALSE
+    co_extra.rewrite_relative_import_extensions = ts.TS_TRUE
+    co_extra.strict = ts.TS_FALSE
+    co_extra.check_js = ts.TS_TRUE
+    a.resize(&l, 0, 0)
+    a.append_str(&l, "  extra -> allowJs=")
+    append_bool(a, &l, co_extra.get_allow_js())
+    a.append_str(&l, " exports=")
+    append_bool(a, &l, co_extra.get_resolve_package_json_exports())
+    a.append_str(&l, " imports=")
+    append_bool(a, &l, co_extra.get_resolve_package_json_imports())
+    a.append_str(&l, " allowTsExt=")
+    append_bool(a, &l, co_extra.get_allow_importing_ts_extensions())
+    a.append_str(&l, " strictOpt(unk)=")
+    append_bool(a, &l, co_extra.get_strict_option_value(ts.TS_UNKNOWN))
+    a.append_str(&l, " strictOpt(true)=")
+    append_bool(a, &l, co_extra.get_strict_option_value(ts.TS_TRUE))
+    io.print(l)
+
     const cpo = co.empty_compiler_path_options()
     defer cpo.free(a)
     const etr = cpo.get_effective_type_roots(a, co.empty_compiler_options(), "/a/b/c")
@@ -303,6 +333,70 @@ fn main(io: Io, a: Allocator) void {
         ri = ri + 1
     }
     a.append_str(&l, "]")
+    io.print(l)
+
+    var o_cfg = co.empty_compiler_options()
+    o_cfg.config_file_path = "/proj/tsconfig.json"
+    const etr_cfg = cpo.get_effective_type_roots(a, o_cfg, "/other")
+    defer etr_cfg.free(a)
+    a.resize(&l, 0, 0)
+    a.append_str(&l, "  typeRoots(cfg) fromCfg=")
+    append_bool(a, &l, etr_cfg.from_config)
+    a.append_str(&l, " [")
+    ri = 0
+    while (ri < @len(etr_cfg.roots)) {
+        if (ri > 0) {
+            a.append_str(&l, ", ")
+        }
+        a.append_str(&l, etr_cfg.roots[ri])
+        ri = ri + 1
+    }
+    a.append_str(&l, "]")
+    io.print(l)
+
+    var cpo_exp = co.empty_compiler_path_options()
+    defer cpo_exp.free(a)
+    cpo_exp.has_type_roots = true
+    a.push(&cpo_exp.type_roots, a.concat("/custom/types", ""))
+    const etr_exp = cpo_exp.get_effective_type_roots(a, co.empty_compiler_options(), "/other")
+    defer etr_exp.free(a)
+    a.resize(&l, 0, 0)
+    a.append_str(&l, "  typeRoots(explicit) fromCfg=")
+    append_bool(a, &l, etr_exp.from_config)
+    a.append_str(&l, " [")
+    ri = 0
+    while (ri < @len(etr_exp.roots)) {
+        if (ri > 0) {
+            a.append_str(&l, ", ")
+        }
+        a.append_str(&l, etr_exp.roots[ri])
+        ri = ri + 1
+    }
+    a.append_str(&l, "]")
+    io.print(l)
+
+    var cpo_paths = co.empty_compiler_path_options()
+    defer cpo_paths.free(a)
+    var subs: Buf(Buf(u8)) = .empty
+    a.push(&subs, a.concat("./src/*", ""))
+    a.push(&cpo_paths.paths, co.PathMappingEntry{ .pattern = a.concat("@/*", ""), .substitutions = subs })
+    a.push(&cpo_paths.types, a.concat("node", ""))
+    var o_base = co.empty_compiler_options()
+    o_base.paths_base_path = "/base"
+    const wc_no = cpo_paths.uses_wildcard_types()
+    a.push(&cpo_paths.types, a.concat("*", ""))
+    const wc_yes = cpo_paths.uses_wildcard_types()
+    a.resize(&l, 0, 0)
+    a.append_str(&l, "  pathsBase empty=")
+    append_quoted(a, &l, cpo.get_paths_base_path(co.empty_compiler_options(), "/cwd"))
+    a.append_str(&l, " cwd=")
+    append_quoted(a, &l, cpo_paths.get_paths_base_path(co.empty_compiler_options(), "/cwd"))
+    a.append_str(&l, " explicit=")
+    append_quoted(a, &l, cpo_paths.get_paths_base_path(o_base, "/cwd"))
+    a.append_str(&l, " wildcard=")
+    append_bool(a, &l, wc_no)
+    a.append_str(&l, "/")
+    append_bool(a, &l, wc_yes)
     io.print(l)
 
     io.print("=== ParsedPatterns")

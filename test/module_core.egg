@@ -592,4 +592,38 @@ fn main(io: Io, a: Allocator) void {
     if (@len(ext_arr) != 1 or ext_arr[0] != ".json") {
         @panic("extensions_array mismatch")
     }
+
+    // Exercise deep-copy and free of resolution_diagnostics on ResolvedModule & ResolvedTypeReferenceDirective.
+    var diag_rm = types.empty_resolved_module()
+    defer diag_rm.free(a)
+    var dargs: Buf(Buf(u8)) = .empty
+    a.push(&dargs, a.concat("mod", ""))
+    a.push(&dargs, a.concat("/a.js", ""))
+    a.push(&diag_rm.resolution_diagnostics, types.DiagAndArgs{
+        .message = diag_gen.MODULE_0_WAS_RESOLVED_TO_1_BUT_JSX_IS_NOT_SET,
+        .args = dargs,
+    })
+    const diag_rm_clone = diag_rm.clone(a)
+    defer diag_rm_clone.free(a)
+    if (@len(diag_rm_clone.resolution_diagnostics) != 1 or
+        @len(diag_rm_clone.resolution_diagnostics[0].args) != 2 or
+        diag_rm_clone.resolution_diagnostics[0].args[0][0..] != "mod" or
+        diag_rm_clone.resolution_diagnostics[0].args[1][0..] != "/a.js") {
+        @panic("ResolvedModule resolution_diagnostics clone failed")
+    }
+    var diag_tr = types.empty_resolved_type_reference_directive()
+    defer diag_tr.free(a)
+    var targs: Buf(Buf(u8)) = .empty
+    a.push(&targs, a.concat("node", ""))
+    a.push(&diag_tr.resolution_diagnostics, types.DiagAndArgs{
+        .message = diag_gen.MODULE_0_WAS_RESOLVED_TO_1_BUT_JSX_IS_NOT_SET,
+        .args = targs,
+    })
+    const diag_tr_clone = diag_tr.clone(a)
+    defer diag_tr_clone.free(a)
+    if (@len(diag_tr_clone.resolution_diagnostics) != 1 or
+        @len(diag_tr_clone.resolution_diagnostics[0].args) != 1 or
+        diag_tr_clone.resolution_diagnostics[0].args[0][0..] != "node") {
+        @panic("ResolvedTypeReferenceDirective resolution_diagnostics clone failed")
+    }
 }

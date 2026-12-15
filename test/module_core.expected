@@ -1,0 +1,90 @@
+=== PackageId
+  name="lodash" str="lodash@4.17.21"
+  name="@types/node/fs.d.ts" str="@types/node/fs.d.ts@20.0.0(peer@1.0.0)"
+=== IsApplicableVersionedTypesKey
+  "types" -> false
+  "types@>=3.0" -> true
+  "types@<3.0" -> false
+  "types@<=7.1" -> true
+  "types@not-semver" -> false
+  "types@*" -> true
+=== NodeModulePackageRoot
+  file "/a/b/index.ts" -> ""
+  file "/a/node_modules/pkg/dist/index.d.ts" -> "/a/node_modules/pkg"
+  file "/a/node_modules/@scope/pkg/dist/index.d.ts" -> "/a/node_modules/@scope/pkg"
+  file "/a/node_modules/outer/node_modules/@s/inner/index.js" -> "/a/node_modules/outer/node_modules/@s/inner"
+  file "/a/node_modules/file.d.ts" -> "/a/node_modules"
+  dir  "/a/b" -> ""
+  dir  "/a/node_modules/pkg" -> "/a/node_modules/pkg"
+  dir  "/a/node_modules/pkg/sub" -> "/a/node_modules/pkg"
+  dir  "/a/node_modules/@scope/pkg" -> "/a/node_modules/@scope/pkg"
+  dir  "/a/node_modules/@scope/pkg/sub" -> "/a/node_modules/@scope/pkg"
+=== ParsePackageName & Mangle
+  "pkg" -> pn="pkg" rest="" mangled="pkg" types="@types/pkg" back="pkg"
+  "pkg/sub/file" -> pn="pkg" rest="sub/file" mangled="pkg" types="@types/pkg" back="pkg"
+  "@scope/pkg" -> pn="@scope/pkg" rest="" mangled="scope__pkg" types="@types/scope__pkg" back="@scope/pkg"
+  "@scope/pkg/sub/file" -> pn="@scope/pkg" rest="sub/file" mangled="scope__pkg" types="@types/scope__pkg" back="@scope/pkg"
+  "@scope" -> pn="@scope" rest="" mangled="@scope" types="@types/@scope" back="@scope"
+  non-types back: "lodash"
+  unmangle plain: "lodash"
+=== ComparePatternKeys
+  cmp("./a", "./b") = 1
+  cmp("./a/*", "./b/*") = 0
+  cmp("./a/b/*", "./a/*") = -1
+  cmp("./a/*", "./a") = -1
+  cmp("./a/*.js", "./a/*") = -1
+  cmp("./a/*", "./a/*") = 0
+=== GetResolutionDiagnostic
+  ts -> 0
+  dts -> 0
+  extra-ext -> 0
+  tsx-no-jsx -> 6142
+  tsx-with-jsx -> 0
+  jsx-no-jsx -> 6142
+  jsx-strict-no-allowjs -> 7016
+  jsx-strict-allowjs -> 0
+  js-default -> 0
+  js-strict -> 7016
+  js-strict-noimp-false -> 0
+  json-node16 -> 7042
+  json-node20 -> 0
+  json-bundler -> 0
+  css-normal -> 6263
+  css-decl -> 0
+  css-arb -> 0
+=== TryGetJSExtensionForFile
+  a.ts -> default=".js" preserve=".js"
+  a.d.ts -> default=".js" preserve=".js"
+  a.tsx -> default=".js" preserve=".jsx"
+  a.js -> default=".js" preserve=".js"
+  a.jsx -> default=".jsx" preserve=".jsx"
+  a.json -> default=".json" preserve=".json"
+  a.mts -> default=".mjs" preserve=".mjs"
+  a.dmts -> default="" preserve=""
+  a.mjs -> default=".mjs" preserve=".mjs"
+  a.cts -> default=".cjs" preserve=".cjs"
+  a.dcts -> default="" preserve=""
+  a.cjs -> default=".cjs" preserve=".cjs"
+  a.css -> default="" preserve=""
+=== CompilerOptions
+  default -> modRes=Bundler json=true allowJs=false
+  node16 -> modRes=Node16 json=false allowJs=false
+  nodenext -> modRes=NodeNext json=true allowJs=false
+  node20 -> modRes=Node16 json=true allowJs=false
+  explicit-bundler -> modRes=Bundler json=true allowJs=false
+  typeRoots fromCfg=false [/a/b/c/node_modules/@types, /a/b/node_modules/@types, /a/node_modules/@types, /node_modules/@types]
+=== ParsedPatterns
+  "exact" -> text="exact" star=-1 matched=""
+  "@app/foo" -> text="@app/*" star=5 matched="foo"
+  "@app/ui/btn" -> text="@app/ui/*" star=8 matched="btn"
+  "bad/a/b" -> none
+  "other" -> none
+=== StaticResolutions
+  empty err=true
+  dup(insensitive) err=true
+  provided (/repo/src/index.ts, 99) -> "/directory-esm.d.ts"
+  provided (/repo/src/index.ts, 1) -> "/directory.d.ts"
+  provided (/repo/other/index.ts, 99) -> "/esm.d.ts"
+  provided (/repo/other/index.ts, 1) -> "/global.d.ts"
+  unresolved (/repo/src/index.ts, 99) -> nil
+  missing (/repo/src/index.ts, 99) -> nil

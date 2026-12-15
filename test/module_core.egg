@@ -1,0 +1,501 @@
+// Tests src/module/{types,util,cache,staticresolver}.egg and src/core/compileroptions.egg
+// against tools/goref/module_core.go (test/module_core.expected).
+uses io, alloc
+
+const co = @import("tsegg/core/compileroptions")
+const mk = @import("tsegg/core/modulekind")
+const ts = @import("tsegg/core/tristate")
+const diag_gen = @import("tsegg/diagnostics/diagnostics_generated")
+const tspath = @import("tsegg/tspath/path")
+const ext = @import("tsegg/tspath/extension")
+const types = @import("tsegg/module/types")
+const mutil = @import("tsegg/module/util")
+const mcache = @import("tsegg/module/cache")
+const sres = @import("tsegg/module/staticresolver")
+
+fn append_bool(a: Allocator, inout b: Buf(u8), v: bool) void {
+    if (v) {
+        a.append_str(&b, "true")
+    } else {
+        a.append_str(&b, "false")
+    }
+}
+
+fn append_quoted(a: Allocator, inout b: Buf(u8), s: []u8) void {
+    a.append_str(&b, "\"")
+    a.append_str(&b, s)
+    a.append_str(&b, "\"")
+}
+
+const Pair = struct { a: str, b: str }
+const DiagCase = struct {
+    label: str
+    opts: co.CompilerOptions
+    ext_str: str
+    extra: bool
+    is_decl: bool
+}
+const CoCase = struct { label: str, opts: co.CompilerOptions }
+const SrTest = struct { name: str, file: str, mode: mk.ResolutionMode }
+
+fn main(io: Io, a: Allocator) void {
+    var l: Buf(u8) = .empty
+    defer a.free(l)
+
+    io.print("=== PackageId")
+    const p1 = types.PackageId{
+        .name = a.concat("lodash", ""),
+        .sub_module_name = .empty,
+        .version = a.concat("4.17.21", ""),
+        .peer_dependencies = .empty,
+    }
+    defer p1.free(a)
+    const p2 = types.PackageId{
+        .name = a.concat("@types/node", ""),
+        .sub_module_name = a.concat("fs.d.ts", ""),
+        .version = a.concat("20.0.0", ""),
+        .peer_dependencies = a.concat("(peer@1.0.0)", ""),
+    }
+    defer p2.free(a)
+
+    const pn1 = p1.package_name(a)
+    defer a.free(pn1)
+    const ps1 = p1.to_string(a)
+    defer a.free(ps1)
+    a.resize(&l, 0, 0)
+    a.append_str(&l, "  name=")
+    append_quoted(a, &l, pn1)
+    a.append_str(&l, " str=")
+    append_quoted(a, &l, ps1)
+    io.print(l)
+
+    const pn2 = p2.package_name(a)
+    defer a.free(pn2)
+    const ps2 = p2.to_string(a)
+    defer a.free(ps2)
+    a.resize(&l, 0, 0)
+    a.append_str(&l, "  name=")
+    append_quoted(a, &l, pn2)
+    a.append_str(&l, " str=")
+    append_quoted(a, &l, ps2)
+    io.print(l)
+
+    io.print("=== IsApplicableVersionedTypesKey")
+    const vk_cases = [_]str{ "types", "types@>=3.0", "types@<3.0", "types@<=7.1", "types@not-semver", "types@*" }
+    for (vk_cases) |k| {
+        a.resize(&l, 0, 0)
+        a.append_str(&l, "  ")
+        append_quoted(a, &l, k)
+        a.append_str(&l, " -> ")
+        append_bool(a, &l, mutil.is_applicable_versioned_types_key(a, k))
+        io.print(l)
+    }
+
+    io.print("=== NodeModulePackageRoot")
+    const file_paths = [_]str{
+        "/a/b/index.ts",
+        "/a/node_modules/pkg/dist/index.d.ts",
+        "/a/node_modules/@scope/pkg/dist/index.d.ts",
+        "/a/node_modules/outer/node_modules/@s/inner/index.js",
+        "/a/node_modules/file.d.ts",
+    }
+    for (file_paths) |fp| {
+        a.resize(&l, 0, 0)
+        a.append_str(&l, "  file ")
+        append_quoted(a, &l, fp)
+        a.append_str(&l, " -> ")
+        append_quoted(a, &l, mutil.node_module_package_root_for_file(fp))
+        io.print(l)
+    }
+    const dir_paths = [_]str{
+        "/a/b",
+        "/a/node_modules/pkg",
+        "/a/node_modules/pkg/sub",
+        "/a/node_modules/@scope/pkg",
+        "/a/node_modules/@scope/pkg/sub",
+    }
+    for (dir_paths) |dp| {
+        a.resize(&l, 0, 0)
+        a.append_str(&l, "  dir  ")
+        append_quoted(a, &l, dp)
+        a.append_str(&l, " -> ")
+        append_quoted(a, &l, mutil.node_module_package_root_for_directory(dp))
+        io.print(l)
+    }
+
+    io.print("=== ParsePackageName & Mangle")
+    const pkg_names = [_]str{ "pkg", "pkg/sub/file", "@scope/pkg", "@scope/pkg/sub/file", "@scope" }
+    for (pkg_names) |mn| {
+        const parsed = mutil.parse_package_name(a, mn)
+        defer parsed.free(a)
+        const mangled = mutil.mangle_scoped_package_name(a, parsed.package_name)
+        defer a.free(mangled)
+        const types_pkg = mutil.get_types_package_name(a, parsed.package_name)
+        defer a.free(types_pkg)
+        const back = mutil.get_package_name_from_types_package_name(a, types_pkg)
+        defer a.free(back)
+        a.resize(&l, 0, 0)
+        a.append_str(&l, "  ")
+        append_quoted(a, &l, mn)
+        a.append_str(&l, " -> pn=")
+        append_quoted(a, &l, parsed.package_name)
+        a.append_str(&l, " rest=")
+        append_quoted(a, &l, parsed.rest)
+        a.append_str(&l, " mangled=")
+        append_quoted(a, &l, mangled)
+        a.append_str(&l, " types=")
+        append_quoted(a, &l, types_pkg)
+        a.append_str(&l, " back=")
+        append_quoted(a, &l, back)
+        io.print(l)
+    }
+    const non_types = mutil.get_package_name_from_types_package_name(a, "lodash")
+    defer a.free(non_types)
+    a.resize(&l, 0, 0)
+    a.append_str(&l, "  non-types back: ")
+    append_quoted(a, &l, non_types)
+    io.print(l)
+
+    const unm_plain = mutil.unmangle_scoped_package_name(a, "lodash")
+    defer a.free(unm_plain)
+    a.resize(&l, 0, 0)
+    a.append_str(&l, "  unmangle plain: ")
+    append_quoted(a, &l, unm_plain)
+    io.print(l)
+
+    io.print("=== ComparePatternKeys")
+    const pairs = [_]Pair{
+        Pair{ .a = "./a", .b = "./b" },
+        Pair{ .a = "./a/*", .b = "./b/*" },
+        Pair{ .a = "./a/b/*", .b = "./a/*" },
+        Pair{ .a = "./a/*", .b = "./a" },
+        Pair{ .a = "./a/*.js", .b = "./a/*" },
+        Pair{ .a = "./a/*", .b = "./a/*" },
+    }
+    for (pairs) |pr| {
+        a.resize(&l, 0, 0)
+        a.append_str(&l, "  cmp(")
+        append_quoted(a, &l, pr.a)
+        a.append_str(&l, ", ")
+        append_quoted(a, &l, pr.b)
+        a.append_str(&l, ") = ")
+        a.append_int(&l, mutil.compare_pattern_keys(pr.a, pr.b))
+        io.print(l)
+    }
+
+    io.print("=== GetResolutionDiagnostic")
+    var o_jsx = co.empty_compiler_options()
+    o_jsx.jsx = co.JSX_EMIT_REACT
+    var o_strict = co.empty_compiler_options()
+    o_strict.strict = ts.TS_TRUE
+    var o_jsx_strict = co.empty_compiler_options()
+    o_jsx_strict.jsx = co.JSX_EMIT_PRESERVE
+    o_jsx_strict.strict = ts.TS_TRUE
+    var o_jsx_strict_allowjs = co.empty_compiler_options()
+    o_jsx_strict_allowjs.jsx = co.JSX_EMIT_PRESERVE
+    o_jsx_strict_allowjs.strict = ts.TS_TRUE
+    o_jsx_strict_allowjs.allow_js = ts.TS_TRUE
+    var o_strict_noimp_false = co.empty_compiler_options()
+    o_strict_noimp_false.strict = ts.TS_TRUE
+    o_strict_noimp_false.no_implicit_any = ts.TS_FALSE
+    var o_node16 = co.empty_compiler_options()
+    o_node16.module = mk.MODULE_KIND_NODE16
+    var o_node20 = co.empty_compiler_options()
+    o_node20.module = mk.MODULE_KIND_NODE20
+    var o_bundler = co.empty_compiler_options()
+    o_bundler.module_resolution = co.MODULE_RESOLUTION_KIND_BUNDLER
+    var o_arb = co.empty_compiler_options()
+    o_arb.allow_arbitrary_extensions = ts.TS_TRUE
+
+    const diag_cases = [_]DiagCase{
+        DiagCase{ .label = "ts", .opts = co.empty_compiler_options(), .ext_str = ext.EXTENSION_TS, .extra = false, .is_decl = false },
+        DiagCase{ .label = "dts", .opts = co.empty_compiler_options(), .ext_str = ext.EXTENSION_DTS, .extra = false, .is_decl = false },
+        DiagCase{ .label = "extra-ext", .opts = co.empty_compiler_options(), .ext_str = ".vue", .extra = true, .is_decl = false },
+        DiagCase{ .label = "tsx-no-jsx", .opts = co.empty_compiler_options(), .ext_str = ext.EXTENSION_TSX, .extra = false, .is_decl = false },
+        DiagCase{ .label = "tsx-with-jsx", .opts = o_jsx, .ext_str = ext.EXTENSION_TSX, .extra = false, .is_decl = false },
+        DiagCase{ .label = "jsx-no-jsx", .opts = o_strict, .ext_str = ext.EXTENSION_JSX, .extra = false, .is_decl = false },
+        DiagCase{ .label = "jsx-strict-no-allowjs", .opts = o_jsx_strict, .ext_str = ext.EXTENSION_JSX, .extra = false, .is_decl = false },
+        DiagCase{ .label = "jsx-strict-allowjs", .opts = o_jsx_strict_allowjs, .ext_str = ext.EXTENSION_JSX, .extra = false, .is_decl = false },
+        DiagCase{ .label = "js-default", .opts = co.empty_compiler_options(), .ext_str = ext.EXTENSION_JS, .extra = false, .is_decl = false },
+        DiagCase{ .label = "js-strict", .opts = o_strict, .ext_str = ext.EXTENSION_JS, .extra = false, .is_decl = false },
+        DiagCase{ .label = "js-strict-noimp-false", .opts = o_strict_noimp_false, .ext_str = ext.EXTENSION_JS, .extra = false, .is_decl = false },
+        DiagCase{ .label = "json-node16", .opts = o_node16, .ext_str = ext.EXTENSION_JSON, .extra = false, .is_decl = false },
+        DiagCase{ .label = "json-node20", .opts = o_node20, .ext_str = ext.EXTENSION_JSON, .extra = false, .is_decl = false },
+        DiagCase{ .label = "json-bundler", .opts = o_bundler, .ext_str = ext.EXTENSION_JSON, .extra = false, .is_decl = false },
+        DiagCase{ .label = "css-normal", .opts = co.empty_compiler_options(), .ext_str = ".css", .extra = false, .is_decl = false },
+        DiagCase{ .label = "css-decl", .opts = co.empty_compiler_options(), .ext_str = ".css", .extra = false, .is_decl = true },
+        DiagCase{ .label = "css-arb", .opts = o_arb, .ext_str = ".css", .extra = false, .is_decl = false },
+    }
+    for (diag_cases) |dc| {
+        var rm = types.empty_resolved_module()
+        defer rm.free(a)
+        a.free(@replace(&rm.extension, a.concat(dc.ext_str, "")))
+        rm.resolved_using_extra_extensions = dc.extra
+        const msg = mutil.get_resolution_diagnostic(dc.opts, rm, dc.is_decl)
+        var code: i64 = 0
+        if (msg != mutil.NO_DIAGNOSTIC) {
+            code = @as(i64, diag_gen.ALL_MESSAGES[@as(i64, @as(u32, msg))].code)
+        }
+        a.resize(&l, 0, 0)
+        a.append_str(&l, "  ")
+        a.append_str(&l, dc.label)
+        a.append_str(&l, " -> ")
+        a.append_int(&l, code)
+        io.print(l)
+    }
+
+    io.print("=== TryGetJSExtensionForFile")
+    var o_preserve = co.empty_compiler_options()
+    o_preserve.jsx = co.JSX_EMIT_PRESERVE
+    const js_ext_files = [_]str{ "a.ts", "a.d.ts", "a.tsx", "a.js", "a.jsx", "a.json", "a.mts", "a.dmts", "a.mjs", "a.cts", "a.dcts", "a.cjs", "a.css" }
+    for (js_ext_files) |fn_s| {
+        const e1 = mutil.try_get_js_extension_for_file(fn_s, co.empty_compiler_options())
+        const e2 = mutil.try_get_js_extension_for_file(fn_s, o_preserve)
+        a.resize(&l, 0, 0)
+        a.append_str(&l, "  ")
+        a.append_str(&l, fn_s)
+        a.append_str(&l, " -> default=")
+        append_quoted(a, &l, e1)
+        a.append_str(&l, " preserve=")
+        append_quoted(a, &l, e2)
+        io.print(l)
+    }
+
+    io.print("=== CompilerOptions")
+    var o_nodenext = co.empty_compiler_options()
+    o_nodenext.module = mk.MODULE_KIND_NODE_NEXT
+    var o_exp_bundler = co.empty_compiler_options()
+    o_exp_bundler.module = mk.MODULE_KIND_NODE16
+    o_exp_bundler.module_resolution = co.MODULE_RESOLUTION_KIND_BUNDLER
+    const co_cases = [_]CoCase{
+        CoCase{ .label = "default", .opts = co.empty_compiler_options() },
+        CoCase{ .label = "node16", .opts = o_node16 },
+        CoCase{ .label = "nodenext", .opts = o_nodenext },
+        CoCase{ .label = "node20", .opts = o_node20 },
+        CoCase{ .label = "explicit-bundler", .opts = o_exp_bundler },
+    }
+    for (co_cases) |cc| {
+        a.resize(&l, 0, 0)
+        a.append_str(&l, "  ")
+        a.append_str(&l, cc.label)
+        a.append_str(&l, " -> modRes=")
+        a.append_str(&l, cc.opts.get_module_resolution_kind().to_string())
+        a.append_str(&l, " json=")
+        append_bool(a, &l, cc.opts.get_resolve_json_module())
+        a.append_str(&l, " allowJs=")
+        append_bool(a, &l, cc.opts.get_allow_js())
+        io.print(l)
+    }
+    const cpo = co.empty_compiler_path_options()
+    defer cpo.free(a)
+    const etr = cpo.get_effective_type_roots(a, co.empty_compiler_options(), "/a/b/c")
+    defer etr.free(a)
+    a.resize(&l, 0, 0)
+    a.append_str(&l, "  typeRoots fromCfg=")
+    append_bool(a, &l, etr.from_config)
+    a.append_str(&l, " [")
+    var ri: i64 = 0
+    while (ri < @len(etr.roots)) {
+        if (ri > 0) {
+            a.append_str(&l, ", ")
+        }
+        a.append_str(&l, etr.roots[ri])
+        ri = ri + 1
+    }
+    a.append_str(&l, "]")
+    io.print(l)
+
+    io.print("=== ParsedPatterns")
+    var pat_keys: Buf(Buf(u8)) = .empty
+    defer a.free(pat_keys)
+    a.push(&pat_keys, a.concat("exact", ""))
+    a.push(&pat_keys, a.concat("@app/*", ""))
+    a.push(&pat_keys, a.concat("@app/ui/*", ""))
+    a.push(&pat_keys, a.concat("bad/*/*", ""))
+    const pp = mcache.try_parse_patterns(a, pat_keys[0..])
+    defer pp.free(a)
+    const cands = [_]str{ "exact", "@app/foo", "@app/ui/btn", "bad/a/b", "other" }
+    for (cands) |cand| {
+        const m = mcache.match_pattern_or_exact(a, pp, cand)
+        defer m.free(a)
+        a.resize(&l, 0, 0)
+        a.append_str(&l, "  ")
+        append_quoted(a, &l, cand)
+        a.append_str(&l, " -> ")
+        if (m.is_valid()) {
+            a.append_str(&l, "text=")
+            append_quoted(a, &l, m.text)
+            a.append_str(&l, " star=")
+            a.append_int(&l, m.star_index)
+            a.append_str(&l, " matched=")
+            append_quoted(a, &l, m.matched_text(cand))
+        } else {
+            a.append_str(&l, "none")
+        }
+        io.print(l)
+    }
+
+    io.print("=== StaticResolutions")
+    var empty_entries: Buf(sres.StaticResolutionEntry) = .empty
+    defer a.free(empty_entries)
+    a.push(&empty_entries, sres.StaticResolutionEntry{
+        .module_name = .empty,
+        .containing_directory = .empty,
+        .has_resolution_mode = false,
+        .resolution_mode = mk.RESOLUTION_MODE_NONE,
+        .has_result = false,
+        .result = types.empty_resolved_module(),
+    })
+    const res_empty = sres.new_static_resolutions(a, empty_entries[0..], false, "/repo", tspath.CASE_SENSITIVE)
+    defer res_empty.free(a)
+    a.resize(&l, 0, 0)
+    a.append_str(&l, "  empty err=")
+    append_bool(a, &l, !res_empty.ok)
+    io.print(l)
+
+    var dup_entries: Buf(sres.StaticResolutionEntry) = .empty
+    defer a.free(dup_entries)
+    a.push(&dup_entries, sres.StaticResolutionEntry{
+        .module_name = a.concat("dup", ""),
+        .containing_directory = a.concat("/Repo/Src", ""),
+        .has_resolution_mode = false,
+        .resolution_mode = mk.RESOLUTION_MODE_NONE,
+        .has_result = false,
+        .result = types.empty_resolved_module(),
+    })
+    a.push(&dup_entries, sres.StaticResolutionEntry{
+        .module_name = a.concat("dup", ""),
+        .containing_directory = a.concat("/repo/src", ""),
+        .has_resolution_mode = false,
+        .resolution_mode = mk.RESOLUTION_MODE_NONE,
+        .has_result = false,
+        .result = types.empty_resolved_module(),
+    })
+    const res_dup = sres.new_static_resolutions(a, dup_entries[0..], false, "/repo", tspath.CASE_INSENSITIVE)
+    defer res_dup.free(a)
+    a.resize(&l, 0, 0)
+    a.append_str(&l, "  dup(insensitive) err=")
+    append_bool(a, &l, !res_dup.ok)
+    io.print(l)
+
+    var sr_entries: Buf(sres.StaticResolutionEntry) = .empty
+    defer a.free(sr_entries)
+    var rm1 = types.empty_resolved_module()
+    a.free(@replace(&rm1.resolved_file_name, a.concat("/global.d.ts", "")))
+    a.push(&sr_entries, sres.StaticResolutionEntry{
+        .module_name = a.concat("provided", ""),
+        .containing_directory = .empty,
+        .has_resolution_mode = false,
+        .resolution_mode = mk.RESOLUTION_MODE_NONE,
+        .has_result = true,
+        .result = rm1,
+    })
+    var rm2 = types.empty_resolved_module()
+    a.free(@replace(&rm2.resolved_file_name, a.concat("/directory.d.ts", "")))
+    a.push(&sr_entries, sres.StaticResolutionEntry{
+        .module_name = a.concat("provided", ""),
+        .containing_directory = a.concat("/repo/src", ""),
+        .has_resolution_mode = false,
+        .resolution_mode = mk.RESOLUTION_MODE_NONE,
+        .has_result = true,
+        .result = rm2,
+    })
+    var rm3 = types.empty_resolved_module()
+    a.free(@replace(&rm3.resolved_file_name, a.concat("/esm.d.ts", "")))
+    a.push(&sr_entries, sres.StaticResolutionEntry{
+        .module_name = a.concat("provided", ""),
+        .containing_directory = .empty,
+        .has_resolution_mode = true,
+        .resolution_mode = mk.RESOLUTION_MODE_ESM,
+        .has_result = true,
+        .result = rm3,
+    })
+    var rm4 = types.empty_resolved_module()
+    a.free(@replace(&rm4.resolved_file_name, a.concat("/directory-esm.d.ts", "")))
+    a.push(&sr_entries, sres.StaticResolutionEntry{
+        .module_name = a.concat("provided", ""),
+        .containing_directory = a.concat("/repo/src", ""),
+        .has_resolution_mode = true,
+        .resolution_mode = mk.RESOLUTION_MODE_ESM,
+        .has_result = true,
+        .result = rm4,
+    })
+    a.push(&sr_entries, sres.StaticResolutionEntry{
+        .module_name = a.concat("unresolved", ""),
+        .containing_directory = .empty,
+        .has_resolution_mode = false,
+        .resolution_mode = mk.RESOLUTION_MODE_NONE,
+        .has_result = false,
+        .result = types.empty_resolved_module(),
+    })
+
+    const sr_res = sres.new_static_resolutions(a, sr_entries[0..], false, "/repo", tspath.CASE_SENSITIVE)
+    defer sr_res.free(a)
+    if (!sr_res.ok) {
+        @panic("unexpected static resolutions error")
+    }
+
+    const sr_tests = [_]SrTest{
+        SrTest{ .name = "provided", .file = "/repo/src/index.ts", .mode = mk.RESOLUTION_MODE_ESM },
+        SrTest{ .name = "provided", .file = "/repo/src/index.ts", .mode = mk.RESOLUTION_MODE_COMMON_JS },
+        SrTest{ .name = "provided", .file = "/repo/other/index.ts", .mode = mk.RESOLUTION_MODE_ESM },
+        SrTest{ .name = "provided", .file = "/repo/other/index.ts", .mode = mk.RESOLUTION_MODE_COMMON_JS },
+        SrTest{ .name = "unresolved", .file = "/repo/src/index.ts", .mode = mk.RESOLUTION_MODE_ESM },
+        SrTest{ .name = "missing", .file = "/repo/src/index.ts", .mode = mk.RESOLUTION_MODE_ESM },
+    }
+    for (sr_tests) |st| {
+        const lk = sr_res.resolutions.lookup(a, st.name, tspath.get_directory_path_from_normalized(st.file), st.mode)
+        a.resize(&l, 0, 0)
+        a.append_str(&l, "  ")
+        a.append_str(&l, st.name)
+        a.append_str(&l, " (")
+        a.append_str(&l, st.file)
+        a.append_str(&l, ", ")
+        a.append_int(&l, @as(i64, @as(i32, st.mode)))
+        a.append_str(&l, ") -> ")
+        if (!lk.found or !lk.has_result) {
+            a.append_str(&l, "nil")
+        } else {
+            append_quoted(a, &l, sr_res.resolutions.slots[lk.index].result.resolved_file_name)
+        }
+        io.print(l)
+    }
+
+    // Exercise caches and Extensions helpers (asserting invariants silently so stdout matches Go ref).
+    var mc = mcache.new_module_resolution_cache()
+    defer mc.free(a)
+    var cached_rm = types.empty_resolved_module()
+    a.free(@replace(&cached_rm.resolved_file_name, a.concat("/a.ts", "")))
+    mc.set(a, "/repo", "a", mk.RESOLUTION_MODE_ESM, "", true, cached_rm)
+    var cached_rm2 = types.empty_resolved_module()
+    a.free(@replace(&cached_rm2.resolved_file_name, a.concat("/b.ts", "")))
+    mc.set(a, "/repo", "a", mk.RESOLUTION_MODE_ESM, "", true, cached_rm2)
+    const mc_lk = mc.get(a, "/repo", "a", mk.RESOLUTION_MODE_ESM, "")
+    if (!mc_lk.found or !mc_lk.has_value or mc.slots[mc_lk.index].value.resolved_file_name[0..] != "/a.ts") {
+        @panic("module cache LoadOrStore failed")
+    }
+
+    var tc = mcache.new_type_ref_directive_resolution_cache()
+    defer tc.free(a)
+    var tr1 = types.empty_resolved_type_reference_directive()
+    a.free(@replace(&tr1.resolved_file_name, a.concat("/types/a/index.d.ts", "")))
+    tc.set(a, "/repo", "a", mk.RESOLUTION_MODE_NONE, "", false, true, tr1)
+    var tr2 = types.empty_resolved_type_reference_directive()
+    a.free(@replace(&tr2.resolved_file_name, a.concat("/types/b/index.d.ts", "")))
+    tc.set(a, "/repo", "a", mk.RESOLUTION_MODE_NONE, "", false, true, tr2)
+    const tc_lk = tc.get(a, "/repo", "a", mk.RESOLUTION_MODE_NONE, "", false)
+    if (!tc_lk.found or !tc_lk.has_value or tc.slots[tc_lk.index].value.resolved_file_name[0..] != "/types/b/index.d.ts") {
+        @panic("typeref cache Store failed")
+    }
+
+    const ext_str = types.extensions_to_string(a, types.EXTENSIONS_IMPLEMENTATION_FILES)
+    defer a.free(ext_str)
+    if (ext_str[0..] != "TypeScript, JavaScript") {
+        @panic("extensions_to_string mismatch")
+    }
+    const ext_arr = types.extensions_array(a, types.EXTENSIONS_JSON)
+    defer a.free(ext_arr)
+    if (@len(ext_arr) != 1 or ext_arr[0] != ".json") {
+        @panic("extensions_array mismatch")
+    }
+}

@@ -1,0 +1,180 @@
+// Port of tsc/internal/module/staticresolver.go.
+uses alloc
+
+const map = @import("std/map")
+const mk = @import("../core/modulekind.egg")
+const tspath = @import("../tspath/path.egg")
+const types = @import("types.egg")
+
+const StaticResolutionEntry = struct {
+    module_name: Buf(u8)
+    containing_directory: Buf(u8)
+    has_resolution_mode: bool
+    resolution_mode: mk.ResolutionMode
+    has_result: bool
+    result: types.ResolvedModule
+
+    fn free(sink self: StaticResolutionEntry, a: Allocator) void {
+        a.free(self.module_name)
+        a.free(self.containing_directory)
+        self.result.free(a)
+    }
+}
+
+const StaticSlot = struct {
+    has_result: bool
+    result: types.ResolvedModule
+
+    fn free(sink self: StaticSlot, a: Allocator) void {
+        self.result.free(a)
+    }
+}
+
+const StaticLookupResult = struct {
+    found: bool
+    has_result: bool
+    index: i64
+}
+
+fn make_static_key(a: Allocator, module_name: []u8, canonical_dir: []u8, has_dir: bool, mode: mk.ResolutionMode, has_mode: bool) Buf(u8) {
+    var b: Buf(u8) = .empty
+    a.append_int(&b, @len(module_name))
+    a.append_str(&b, ":")
+    a.append_str(&b, module_name)
+    if (has_dir) {
+        a.append_str(&b, ";1:")
+        a.append_int(&b, @len(canonical_dir))
+        a.append_str(&b, ":")
+        a.append_str(&b, canonical_dir)
+    } else {
+        a.append_str(&b, ";0:")
+    }
+    if (has_mode) {
+        a.append_str(&b, ";1:")
+        a.append_int(&b, @as(i64, @as(i32, mode)))
+    } else {
+        a.append_str(&b, ";0:")
+    }
+    return b
+}
+
+const StaticResolutions = struct {
+    fallback_to_resolver: bool
+    index_by_key: map.HashMap(Buf(u8), i64)
+    slots: Buf(StaticSlot)
+    current_directory: Buf(u8)
+    case_sensitivity: tspath.CaseSensitivity
+
+    fn free(sink self: StaticResolutions, a: Allocator) void {
+        a.free(self.index_by_key)
+        a.free(self.slots)
+        a.free(self.current_directory)
+    }
+
+    fn lookup(self: StaticResolutions, a: Allocator, module_name: []u8, containing_directory: []u8, resolution_mode: mk.ResolutionMode) StaticLookupResult {
+        const canonical_dir = self.case_sensitivity.canonicalize(a, containing_directory)
+        defer a.free(canonical_dir)
+
+        // Priority order matches Go StaticResolutions.lookup:
+        // 1. (moduleName, directory, mode)
+        // 2. (moduleName, directory)
+        // 3. (moduleName, mode)
+        // 4. (moduleName)
+        const k1 = make_static_key(a, module_name, canonical_dir, true, resolution_mode, true)
+        defer a.free(k1)
+        if (self.index_by_key.find_text(k1)) |idx| {
+            const si = self.index_by_key.entries[idx].val
+            return StaticLookupResult{ .found = true, .has_result = self.slots[si].has_result, .index = si }
+        }
+
+        const k2 = make_static_key(a, module_name, canonical_dir, true, mk.RESOLUTION_MODE_NONE, false)
+        defer a.free(k2)
+        if (self.index_by_key.find_text(k2)) |idx| {
+            const si = self.index_by_key.entries[idx].val
+            return StaticLookupResult{ .found = true, .has_result = self.slots[si].has_result, .index = si }
+        }
+
+        const k3 = make_static_key(a, module_name, "", false, resolution_mode, true)
+        defer a.free(k3)
+        if (self.index_by_key.find_text(k3)) |idx| {
+            const si = self.index_by_key.entries[idx].val
+            return StaticLookupResult{ .found = true, .has_result = self.slots[si].has_result, .index = si }
+        }
+
+        const k4 = make_static_key(a, module_name, "", false, mk.RESOLUTION_MODE_NONE, false)
+        defer a.free(k4)
+        if (self.index_by_key.find_text(k4)) |idx| {
+            const si = self.index_by_key.entries[idx].val
+            return StaticLookupResult{ .found = true, .has_result = self.slots[si].has_result, .index = si }
+        }
+
+        return StaticLookupResult{ .found = false, .has_result = false, .index = -1 }
+    }
+}
+
+const NewStaticResolutionsResult = struct {
+    resolutions: StaticResolutions
+    ok: bool
+    err: Buf(u8)
+
+    fn free(sink self: NewStaticResolutionsResult, a: Allocator) void {
+        self.resolutions.free(a)
+        a.free(self.err)
+    }
+}
+
+fn empty_static_resolutions(a: Allocator, fallback_to_resolver: bool, current_directory: []u8, case_sensitivity: tspath.CaseSensitivity) StaticResolutions {
+    return StaticResolutions{
+        .fallback_to_resolver = fallback_to_resolver,
+        .index_by_key = map.HashMap(Buf(u8), i64).init(),
+        .slots = .empty,
+        .current_directory = a.concat(current_directory, ""),
+        .case_sensitivity = case_sensitivity,
+    }
+}
+
+fn new_static_resolutions(a: Allocator, entries: []StaticResolutionEntry, fallback_to_resolver: bool, current_directory: []u8, case_sensitivity: tspath.CaseSensitivity) NewStaticResolutionsResult {
+    var res = empty_static_resolutions(a, fallback_to_resolver, current_directory, case_sensitivity)
+    var i: i64 = 0
+    while (i < @len(entries)) {
+        if (@len(entries[i].module_name) == 0) {
+            res.free(a)
+            return NewStaticResolutionsResult{
+                .resolutions = empty_static_resolutions(a, false, "", case_sensitivity),
+                .ok = false,
+                .err = a.concat("module name is empty", ""),
+            }
+        }
+        const has_dir = @len(entries[i].containing_directory) != 0
+        var canonical_dir: Buf(u8) = .empty
+        defer a.free(canonical_dir)
+        if (has_dir) {
+            const c = case_sensitivity.canonicalize(a, entries[i].containing_directory)
+            a.free(@replace(&canonical_dir, c))
+        }
+        const mode = if (entries[i].has_resolution_mode) entries[i].resolution_mode else mk.RESOLUTION_MODE_NONE
+        const key = make_static_key(a, entries[i].module_name, canonical_dir, has_dir, mode, entries[i].has_resolution_mode)
+        defer a.free(key)
+        if (res.index_by_key.contains_text(key)) {
+            const err_msg = a.concat("duplicate static module resolution for \"", entries[i].module_name, "\"")
+            res.free(a)
+            return NewStaticResolutionsResult{
+                .resolutions = empty_static_resolutions(a, false, "", case_sensitivity),
+                .ok = false,
+                .err = err_msg,
+            }
+        }
+        const si = @len(res.slots)
+        a.push(&res.slots, StaticSlot{
+            .has_result = entries[i].has_result,
+            .result = entries[i].result.clone(a),
+        })
+        res.index_by_key.put_text(a, key, si)
+        i = i + 1
+    }
+    return NewStaticResolutionsResult{
+        .resolutions = res,
+        .ok = true,
+        .err = .empty,
+    }
+}

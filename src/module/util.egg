@@ -1,0 +1,246 @@
+// Port of tsc/internal/module/util.go (plus moveToNextDirectorySeparatorIfAvailable from resolver.go).
+uses alloc
+
+const co = @import("../core/compileroptions.egg")
+const ver = @import("../core/version.egg")
+const diagnostics = @import("../diagnostics/diagnostics.egg")
+const diag_gen = @import("../diagnostics/diagnostics_generated.egg")
+const strings = @import("../go/strings.egg")
+const semver_v = @import("../semver/version.egg")
+const semver_r = @import("../semver/version_range.egg")
+const tspath = @import("../tspath/path.egg")
+const ext = @import("../tspath/extension.egg")
+const types = @import("types.egg")
+
+const INFERRED_TYPES_CONTAINING_FILE: str = "__inferred type names__.ts"
+
+fn is_applicable_versioned_types_key(a: Allocator, key: str) bool {
+    if (!strings.has_prefix(key, "types@")) {
+        return false
+    }
+    const vr_res = semver_r.try_parse_version_range(a, key[6..])
+    defer vr_res.range.free(a)
+    if (!vr_res.ok) {
+        return false
+    }
+    const ts_ver = semver_v.must_parse(ver.VERSION)
+    return vr_res.range.test_version(ts_ver)
+}
+
+fn move_to_next_directory_separator_if_available(path: []u8, prev_separator_index: i64, is_folder: bool) i64 {
+    const offset = prev_separator_index + 1
+    var next_separator_index: i64 = -1
+    if (offset <= @len(path)) {
+        next_separator_index = strings.index(path[offset..], "/")
+    }
+    if (next_separator_index == -1) {
+        if (is_folder) {
+            return @len(path)
+        }
+        return prev_separator_index
+    }
+    return next_separator_index + offset
+}
+
+fn parse_node_module_package_root(path: []u8, is_directory: bool) []u8 from path {
+    const idx = strings.last_index(path, "/node_modules/")
+    if (idx == -1) {
+        return path[0..0]
+    }
+    const index_after_node_modules = idx + 14 // len("/node_modules/")
+    var index_after_package_name = move_to_next_directory_separator_if_available(path, index_after_node_modules, is_directory)
+    if (index_after_node_modules < @len(path) and path[index_after_node_modules] == '@') {
+        index_after_package_name = move_to_next_directory_separator_if_available(path, index_after_package_name, is_directory)
+    }
+    var end = index_after_package_name
+    const root_len = tspath.get_root_length(path)
+    if (end > root_len and path[end - 1] == '/') {
+        end = end - 1
+    }
+    return path[0..end]
+}
+
+fn node_module_package_root_for_file(resolved: []u8) []u8 from resolved {
+    return parse_node_module_package_root(resolved, false)
+}
+
+fn node_module_package_root_for_directory(resolved: []u8) []u8 from resolved {
+    return parse_node_module_package_root(resolved, true)
+}
+
+const ParsedPackageName = struct {
+    package_name: Buf(u8)
+    rest: Buf(u8)
+
+    fn free(sink self: ParsedPackageName, a: Allocator) void {
+        a.free(self.package_name)
+        a.free(self.rest)
+    }
+}
+
+fn parse_package_name(a: Allocator, module_name: []u8) ParsedPackageName {
+    var idx = strings.index(module_name, "/")
+    if (@len(module_name) > 0 and module_name[0] == '@') {
+        const offset = idx + 1
+        idx = strings.index(module_name[offset..], "/")
+        if (idx != -1) {
+            idx = idx + offset
+        }
+    }
+    if (idx == -1) {
+        return ParsedPackageName{
+            .package_name = a.concat(module_name, ""),
+            .rest = .empty,
+        }
+    }
+    return ParsedPackageName{
+        .package_name = a.concat(module_name[0..idx], ""),
+        .rest = a.concat(module_name[idx + 1..], ""),
+    }
+}
+
+fn mangle_scoped_package_name(a: Allocator, package_name: []u8) Buf(u8) {
+    if (@len(package_name) > 0 and package_name[0] == '@') {
+        const idx = strings.index(package_name, "/")
+        if (idx == -1) {
+            return a.concat(package_name, "")
+        }
+        return a.concat(package_name[1..idx], "__", package_name[idx + 1..])
+    }
+    return a.concat(package_name, "")
+}
+
+fn unmangle_scoped_package_name(a: Allocator, package_name: []u8) Buf(u8) {
+    const idx = strings.index(package_name, "__")
+    if (idx != -1) {
+        return a.concat("@", package_name[0..idx], "/", package_name[idx + 2..])
+    }
+    return a.concat(package_name, "")
+}
+
+fn get_types_package_name(a: Allocator, package_name: []u8) Buf(u8) {
+    const mangled = mangle_scoped_package_name(a, package_name)
+    defer a.free(mangled)
+    return a.concat("@types/", mangled)
+}
+
+fn get_package_name_from_types_package_name(a: Allocator, mangled_name: []u8) Buf(u8) {
+    if (strings.has_prefix(mangled_name, "@types/")) {
+        return unmangle_scoped_package_name(a, mangled_name[7..])
+    }
+    return a.concat(mangled_name, "")
+}
+
+fn compare_pattern_keys(a: []u8, b: []u8) i64 {
+    const a_pattern_index = strings.index(a, "*")
+    const b_pattern_index = strings.index(b, "*")
+    var base_len_a = @len(a)
+    if (a_pattern_index != -1) {
+        base_len_a = a_pattern_index + 1
+    }
+    var base_len_b = @len(b)
+    if (b_pattern_index != -1) {
+        base_len_b = b_pattern_index + 1
+    }
+
+    if (base_len_a > base_len_b) {
+        return -1
+    }
+    if (base_len_b > base_len_a) {
+        return 1
+    }
+    if (a_pattern_index == -1) {
+        return 1
+    }
+    if (b_pattern_index == -1) {
+        return -1
+    }
+    if (@len(a) > @len(b)) {
+        return -1
+    }
+    if (@len(b) > @len(a)) {
+        return 1
+    }
+    return 0
+}
+
+// Returns a diagnostic Message (or 0 if allowed) when a resolved module is rejected due to its extension.
+const NO_DIAGNOSTIC: diagnostics.Message = 0
+
+fn get_resolution_diagnostic(options: co.CompilerOptions, resolved_module: types.ResolvedModule, is_declaration_file: bool) diagnostics.Message {
+    if (resolved_module.resolved_using_extra_extensions) {
+        return NO_DIAGNOSTIC
+    }
+
+    const e = resolved_module.extension[0..]
+    if (strings.compare(e, ext.EXTENSION_TS) == 0 or
+        strings.compare(e, ext.EXTENSION_DTS) == 0 or
+        strings.compare(e, ext.EXTENSION_MTS) == 0 or
+        strings.compare(e, ext.EXTENSION_DMTS) == 0 or
+        strings.compare(e, ext.EXTENSION_CTS) == 0 or
+        strings.compare(e, ext.EXTENSION_DCTS) == 0) {
+        return NO_DIAGNOSTIC
+    }
+    if (strings.compare(e, ext.EXTENSION_TSX) == 0) {
+        if (options.jsx != co.JSX_EMIT_NONE) {
+            return NO_DIAGNOSTIC
+        }
+        return diag_gen.MODULE_0_WAS_RESOLVED_TO_1_BUT_JSX_IS_NOT_SET
+    }
+    if (strings.compare(e, ext.EXTENSION_JSX) == 0) {
+        if (options.jsx == co.JSX_EMIT_NONE) {
+            return diag_gen.MODULE_0_WAS_RESOLVED_TO_1_BUT_JSX_IS_NOT_SET
+        }
+        if (options.get_allow_js() or !options.no_implicit_any.default_if_unknown(options.strict).is_true()) {
+            return NO_DIAGNOSTIC
+        }
+        return diag_gen.COULD_NOT_FIND_A_DECLARATION_FILE_FOR_MODULE_0_1_IMPLICITLY_HAS_AN_ANY_TYPE
+    }
+    if (strings.compare(e, ext.EXTENSION_JS) == 0 or
+        strings.compare(e, ext.EXTENSION_MJS) == 0 or
+        strings.compare(e, ext.EXTENSION_CJS) == 0) {
+        if (options.get_allow_js() or !options.no_implicit_any.default_if_unknown(options.strict).is_true()) {
+            return NO_DIAGNOSTIC
+        }
+        return diag_gen.COULD_NOT_FIND_A_DECLARATION_FILE_FOR_MODULE_0_1_IMPLICITLY_HAS_AN_ANY_TYPE
+    }
+    if (strings.compare(e, ext.EXTENSION_JSON) == 0) {
+        if (options.get_resolve_json_module()) {
+            return NO_DIAGNOSTIC
+        }
+        return diag_gen.MODULE_0_WAS_RESOLVED_TO_1_BUT_RESOLVEJSONMODULE_IS_NOT_USED
+    }
+    if (is_declaration_file or options.allow_arbitrary_extensions.is_true()) {
+        return NO_DIAGNOSTIC
+    }
+    return diag_gen.MODULE_0_WAS_RESOLVED_TO_1_BUT_ALLOWARBITRARYEXTENSIONS_IS_NOT_SET
+}
+
+fn try_get_js_extension_for_file(file_name: []u8, options: co.CompilerOptions) str {
+    const e = ext.try_get_extension_from_path(file_name)
+    if (strings.compare(e, ext.EXTENSION_TS) == 0 or strings.compare(e, ext.EXTENSION_DTS) == 0) {
+        return ext.EXTENSION_JS
+    }
+    if (strings.compare(e, ext.EXTENSION_TSX) == 0) {
+        if (options.jsx == co.JSX_EMIT_PRESERVE) {
+            return ext.EXTENSION_JSX
+        }
+        return ext.EXTENSION_JS
+    }
+    if (strings.compare(e, ext.EXTENSION_JS) == 0 or
+        strings.compare(e, ext.EXTENSION_JSX) == 0 or
+        strings.compare(e, ext.EXTENSION_JSON) == 0) {
+        return e
+    }
+    if (strings.compare(e, ext.EXTENSION_DMTS) == 0 or
+        strings.compare(e, ext.EXTENSION_MTS) == 0 or
+        strings.compare(e, ext.EXTENSION_MJS) == 0) {
+        return ext.EXTENSION_MJS
+    }
+    if (strings.compare(e, ext.EXTENSION_DCTS) == 0 or
+        strings.compare(e, ext.EXTENSION_CTS) == 0 or
+        strings.compare(e, ext.EXTENSION_CJS) == 0) {
+        return ext.EXTENSION_CJS
+    }
+    return ""
+}

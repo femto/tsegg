@@ -1,0 +1,636 @@
+// Port of tsc/internal/packagejson/jsonvalue.go with a self-contained RFC 8259
+// JSON parser storing values in a flat JsonStore arena (ids, not pointers).
+uses alloc
+
+const jsnum_str = @import("../jsnum/string.egg")
+const su = @import("../stringutil/util.egg")
+const strings = @import("../go/strings.egg")
+
+const JsonValueId = distinct u32
+const JSON_VALUE_ID_NONE: JsonValueId = 0
+
+const JsonValueType = enum {
+    not_present
+    null_
+    string
+    number
+    boolean
+    array
+    object
+}
+
+fn json_value_type_string(t: JsonValueType) str {
+    switch (t) {
+        .not_present => { return "not_present" }
+        .null_ => { return "null" }
+        .string => { return "string" }
+        .number => { return "number" }
+        .boolean => { return "boolean" }
+        .array => { return "array" }
+        .object => { return "object" }
+    }
+}
+
+const JsonObjectEntry = struct {
+    key: Buf(u8)
+    val: JsonValueId
+    first_val: JsonValueId
+    before_first_dup: bool
+}
+
+const JsonNode = struct {
+    kind: JsonValueType
+    str_idx: u32 // index into JsonStore.strings
+    num_val: f64
+    bool_val: bool
+    has_any_duplicate_keys: bool
+    arr_idx: u32 // index into JsonStore.arrays
+    obj_idx: u32 // index into JsonStore.objects
+}
+
+const JsonStore = struct {
+    nodes: Buf(JsonNode)
+    strings: Buf(Buf(u8))
+    arrays: Buf(Buf(JsonValueId))
+    objects: Buf(Buf(JsonObjectEntry))
+    raw_root_entries: Buf(JsonObjectEntry)
+
+    fn free(sink self: JsonStore, a: Allocator) void {
+        a.free(self.nodes)
+        a.free(self.strings)
+        a.free(self.arrays)
+        a.free(self.objects)
+        a.free(self.raw_root_entries)
+    }
+
+    fn kind(self: JsonStore, id: JsonValueId) JsonValueType {
+        if (id == JSON_VALUE_ID_NONE) {
+            return .not_present
+        }
+        return self.nodes[@as(i64, @as(u32, id))].kind
+    }
+
+    fn is_present(self: JsonStore, id: JsonValueId) bool {
+        return self.kind(id) != .not_present
+    }
+
+    fn is_falsy(self: JsonStore, id: JsonValueId) bool {
+        if (id == JSON_VALUE_ID_NONE) {
+            return true
+        }
+        const n = self.nodes[@as(i64, @as(u32, id))]
+        switch (n.kind) {
+            .not_present, .null_ => { return true }
+            .string => { return @len(self.strings[@as(i64, n.str_idx)]) == 0 }
+            .number => { return n.num_val == 0.0 }
+            .boolean => { return !n.bool_val }
+            .array, .object => { return false }
+        }
+    }
+
+    fn as_string(self: JsonStore, id: JsonValueId) []u8 from self {
+        const n = self.nodes[@as(i64, @as(u32, id))]
+        if (n.kind != .string) {
+            @panic("expected JSON string")
+        }
+        return self.strings[@as(i64, n.str_idx)][0..]
+    }
+
+    fn as_number(self: JsonStore, id: JsonValueId) f64 {
+        const n = self.nodes[@as(i64, @as(u32, id))]
+        if (n.kind != .number) {
+            @panic("expected JSON number")
+        }
+        return n.num_val
+    }
+
+    fn as_bool(self: JsonStore, id: JsonValueId) bool {
+        const n = self.nodes[@as(i64, @as(u32, id))]
+        if (n.kind != .boolean) {
+            @panic("expected JSON boolean")
+        }
+        return n.bool_val
+    }
+
+    fn array_len(self: JsonStore, id: JsonValueId) i64 {
+        const n = self.nodes[@as(i64, @as(u32, id))]
+        if (n.kind != .array) {
+            @panic("expected JSON array")
+        }
+        return @len(self.arrays[@as(i64, n.arr_idx)])
+    }
+
+    fn array_at(self: JsonStore, id: JsonValueId, idx: i64) JsonValueId {
+        const n = self.nodes[@as(i64, @as(u32, id))]
+        if (n.kind != .array) {
+            @panic("expected JSON array")
+        }
+        return self.arrays[@as(i64, n.arr_idx)][idx]
+    }
+
+    fn object_len(self: JsonStore, id: JsonValueId) i64 {
+        const n = self.nodes[@as(i64, @as(u32, id))]
+        if (n.kind != .object) {
+            @panic("expected JSON object")
+        }
+        return @len(self.objects[@as(i64, n.obj_idx)])
+    }
+
+    fn object_key_at(self: JsonStore, id: JsonValueId, idx: i64) []u8 from self {
+        const n = self.nodes[@as(i64, @as(u32, id))]
+        if (n.kind != .object) {
+            @panic("expected JSON object")
+        }
+        return self.objects[@as(i64, n.obj_idx)][idx].key[0..]
+    }
+
+    fn object_val_at(self: JsonStore, id: JsonValueId, idx: i64) JsonValueId {
+        const n = self.nodes[@as(i64, @as(u32, id))]
+        if (n.kind != .object) {
+            @panic("expected JSON object")
+        }
+        return self.objects[@as(i64, n.obj_idx)][idx].val
+    }
+
+    fn object_get(self: JsonStore, id: JsonValueId, key: []u8) JsonValueId {
+        if (self.kind(id) != .object) {
+            return JSON_VALUE_ID_NONE
+        }
+        const n = self.nodes[@as(i64, @as(u32, id))]
+        const idx = @as(i64, n.obj_idx)
+        const len = @len(self.objects[idx])
+        var i: i64 = 0
+        while (i < len) {
+            if (strings.compare(self.objects[idx][i].key, key) == 0) {
+                return self.objects[idx][i].val
+            }
+            i = i + 1
+        }
+        return JSON_VALUE_ID_NONE
+    }
+
+    fn object_get_before_dup(self: JsonStore, id: JsonValueId, key: []u8) JsonValueId {
+        if (self.kind(id) != .object) {
+            return JSON_VALUE_ID_NONE
+        }
+        const n = self.nodes[@as(i64, @as(u32, id))]
+        const idx = @as(i64, n.obj_idx)
+        const len = @len(self.objects[idx])
+        var i: i64 = 0
+        while (i < len) {
+            if (strings.compare(self.objects[idx][i].key, key) == 0) {
+                if (self.objects[idx][i].before_first_dup) {
+                    return self.objects[idx][i].first_val
+                }
+                return JSON_VALUE_ID_NONE
+            }
+            i = i + 1
+        }
+        return JSON_VALUE_ID_NONE
+    }
+
+    fn has_any_duplicate_keys(self: JsonStore, id: JsonValueId) bool {
+        if (id == JSON_VALUE_ID_NONE) {
+            return false
+        }
+        return self.nodes[@as(i64, @as(u32, id))].has_any_duplicate_keys
+    }
+
+    fn raw_root_len(self: JsonStore) i64 {
+        return @len(self.raw_root_entries)
+    }
+
+    fn raw_root_key_at(self: JsonStore, idx: i64) []u8 from self {
+        return self.raw_root_entries[idx].key[0..]
+    }
+
+    fn raw_root_val_at(self: JsonStore, idx: i64) JsonValueId {
+        return self.raw_root_entries[idx].val
+    }
+
+    fn new_null(inout self: JsonStore, a: Allocator) JsonValueId {
+        const id = @as(JsonValueId, @as(u32, @len(self.nodes)))
+        a.push(&self.nodes, JsonNode{ .kind = .null_, .str_idx = 0, .num_val = 0.0, .bool_val = false, .has_any_duplicate_keys = false, .arr_idx = 0, .obj_idx = 0 })
+        return id
+    }
+
+    fn new_bool(inout self: JsonStore, a: Allocator, v: bool) JsonValueId {
+        const id = @as(JsonValueId, @as(u32, @len(self.nodes)))
+        a.push(&self.nodes, JsonNode{ .kind = .boolean, .str_idx = 0, .num_val = 0.0, .bool_val = v, .has_any_duplicate_keys = false, .arr_idx = 0, .obj_idx = 0 })
+        return id
+    }
+
+    fn new_number(inout self: JsonStore, a: Allocator, v: f64) JsonValueId {
+        const id = @as(JsonValueId, @as(u32, @len(self.nodes)))
+        a.push(&self.nodes, JsonNode{ .kind = .number, .str_idx = 0, .num_val = v, .bool_val = false, .has_any_duplicate_keys = false, .arr_idx = 0, .obj_idx = 0 })
+        return id
+    }
+
+    fn new_string(inout self: JsonStore, a: Allocator, sink s: Buf(u8)) JsonValueId {
+        const sidx = @as(u32, @len(self.strings))
+        a.push(&self.strings, s)
+        const id = @as(JsonValueId, @as(u32, @len(self.nodes)))
+        a.push(&self.nodes, JsonNode{ .kind = .string, .str_idx = sidx, .num_val = 0.0, .bool_val = false, .has_any_duplicate_keys = false, .arr_idx = 0, .obj_idx = 0 })
+        return id
+    }
+
+    fn new_array(inout self: JsonStore, a: Allocator, sink items: Buf(JsonValueId), has_any_dup: bool) JsonValueId {
+        const aidx = @as(u32, @len(self.arrays))
+        a.push(&self.arrays, items)
+        const id = @as(JsonValueId, @as(u32, @len(self.nodes)))
+        a.push(&self.nodes, JsonNode{ .kind = .array, .str_idx = 0, .num_val = 0.0, .bool_val = false, .has_any_duplicate_keys = has_any_dup, .arr_idx = aidx, .obj_idx = 0 })
+        return id
+    }
+
+    fn new_object(inout self: JsonStore, a: Allocator, sink entries: Buf(JsonObjectEntry), has_any_dup: bool) JsonValueId {
+        const oidx = @as(u32, @len(self.objects))
+        a.push(&self.objects, entries)
+        const id = @as(JsonValueId, @as(u32, @len(self.nodes)))
+        a.push(&self.nodes, JsonNode{ .kind = .object, .str_idx = 0, .num_val = 0.0, .bool_val = false, .has_any_duplicate_keys = has_any_dup, .arr_idx = 0, .obj_idx = oidx })
+        return id
+    }
+}
+
+fn new_json_store(a: Allocator) JsonStore {
+    var st = JsonStore{
+        .nodes = .empty,
+        .strings = .empty,
+        .arrays = .empty,
+        .objects = .empty,
+        .raw_root_entries = .empty,
+    }
+    // Index 0 is JSON_VALUE_ID_NONE (.not_present).
+    a.push(&st.nodes, JsonNode{ .kind = .not_present, .str_idx = 0, .num_val = 0.0, .bool_val = false, .has_any_duplicate_keys = false, .arr_idx = 0, .obj_idx = 0 })
+    return st
+}
+
+const JsonParseResult = struct {
+    root: JsonValueId
+    ok: bool
+}
+
+const JsonParser = struct {
+    a: Allocator
+    data: str
+    pos: i64
+    ok: bool
+
+    fn skip_ws(inout p: JsonParser) void {
+        const n = @len(p.data)
+        while (p.pos < n) {
+            const c = p.data[p.pos]
+            if (c == ' ' or c == '\t' or c == '\n' or c == '\r') {
+                p.pos = p.pos + 1
+            } else {
+                break
+            }
+        }
+    }
+
+    fn parse_value(inout p: JsonParser, inout store: JsonStore, is_root: bool) JsonValueId {
+        p.skip_ws()
+        if (p.pos >= @len(p.data)) {
+            p.ok = false
+            return JSON_VALUE_ID_NONE
+        }
+        const c = p.data[p.pos]
+        if (c == '"') {
+            const s = p.parse_string_buf()
+            if (!p.ok) {
+                p.a.free(s)
+                return JSON_VALUE_ID_NONE
+            }
+            return store.new_string(p.a, s)
+        }
+        if (c == '{') {
+            return p.parse_object(&store, is_root)
+        }
+        if (c == '[') {
+            return p.parse_array(&store)
+        }
+        if (c == 't') {
+            if (p.pos + 4 <= @len(p.data) and strings.compare(p.data[p.pos..p.pos + 4], "true") == 0) {
+                p.pos = p.pos + 4
+                return store.new_bool(p.a, true)
+            }
+            p.ok = false
+            return JSON_VALUE_ID_NONE
+        }
+        if (c == 'f') {
+            if (p.pos + 5 <= @len(p.data) and strings.compare(p.data[p.pos..p.pos + 5], "false") == 0) {
+                p.pos = p.pos + 5
+                return store.new_bool(p.a, false)
+            }
+            p.ok = false
+            return JSON_VALUE_ID_NONE
+        }
+        if (c == 'n') {
+            if (p.pos + 4 <= @len(p.data) and strings.compare(p.data[p.pos..p.pos + 4], "null") == 0) {
+                p.pos = p.pos + 4
+                return store.new_null(p.a)
+            }
+            p.ok = false
+            return JSON_VALUE_ID_NONE
+        }
+        if (c == '-' or (c >= '0' and c <= '9')) {
+            return p.parse_number(&store)
+        }
+        p.ok = false
+        return JSON_VALUE_ID_NONE
+    }
+
+    fn parse_hex4(inout p: JsonParser) i32 {
+        if (p.pos + 4 > @len(p.data)) {
+            p.ok = false
+            return -1
+        }
+        var acc: i32 = 0
+        var i: i64 = 0
+        while (i < 4) {
+            const c = p.data[p.pos + i]
+            var d: i32 = -1
+            if (c >= '0' and c <= '9') {
+                d = @as(i32, c - '0')
+            } else if (c >= 'a' and c <= 'f') {
+                d = @as(i32, c - 'a') + 10
+            } else if (c >= 'A' and c <= 'F') {
+                d = @as(i32, c - 'A') + 10
+            } else {
+                p.ok = false
+                return -1
+            }
+            acc = (acc << 4) | d
+            i = i + 1
+        }
+        p.pos = p.pos + 4
+        return acc
+    }
+
+    fn parse_string_buf(inout p: JsonParser) Buf(u8) {
+        var out: Buf(u8) = .empty
+        if (p.pos >= @len(p.data) or p.data[p.pos] != '"') {
+            p.ok = false
+            return out
+        }
+        p.pos = p.pos + 1
+        const n = @len(p.data)
+        while (p.pos < n) {
+            const c = p.data[p.pos]
+            if (c == '"') {
+                p.pos = p.pos + 1
+                return out
+            }
+            if (c < 0x20) {
+                p.ok = false
+                return out
+            }
+            if (c == '\\') {
+                p.pos = p.pos + 1
+                if (p.pos >= n) {
+                    p.ok = false
+                    return out
+                }
+                const esc = p.data[p.pos]
+                p.pos = p.pos + 1
+                if (esc == '"' or esc == '\\' or esc == '/') {
+                    p.a.push(&out, esc)
+                } else if (esc == 'b') {
+                    p.a.push(&out, 0x08)
+                } else if (esc == 'f') {
+                    p.a.push(&out, 0x0C)
+                } else if (esc == 'n') {
+                    p.a.push(&out, '\n')
+                } else if (esc == 'r') {
+                    p.a.push(&out, '\r')
+                } else if (esc == 't') {
+                    p.a.push(&out, '\t')
+                } else if (esc == 'u') {
+                    const u1 = p.parse_hex4()
+                    if (!p.ok) {
+                        return out
+                    }
+                    if (u1 >= 0xD800 and u1 <= 0xDBFF) {
+                        if (p.pos + 6 > n or p.data[p.pos] != '\\' or p.data[p.pos + 1] != 'u') {
+                            p.ok = false
+                            return out
+                        }
+                        p.pos = p.pos + 2
+                        const u2 = p.parse_hex4()
+                        if (!p.ok or u2 < 0xDC00 or u2 > 0xDFFF) {
+                            p.ok = false
+                            return out
+                        }
+                        const cp = 0x10000 + ((u1 - 0xD800) << 10) + (u2 - 0xDC00)
+                        su.append_utf8_rune(p.a, &out, cp)
+                    } else if (u1 >= 0xDC00 and u1 <= 0xDFFF) {
+                        p.ok = false
+                        return out
+                    } else {
+                        su.append_utf8_rune(p.a, &out, u1)
+                    }
+                } else {
+                    p.ok = false
+                    return out
+                }
+            } else if (c >= 0x80) {
+                const d = su.decode_rune(p.data[p.pos..])
+                if (d.size == 0 or (d.r == 0xFFFD and d.size == 1)) {
+                    p.ok = false
+                    return out
+                }
+                p.a.append_str(&out, p.data[p.pos..p.pos + d.size])
+                p.pos = p.pos + d.size
+            } else {
+                p.a.push(&out, c)
+                p.pos = p.pos + 1
+            }
+        }
+        p.ok = false
+        return out
+    }
+
+    fn parse_number(inout p: JsonParser, inout store: JsonStore) JsonValueId {
+        const start = p.pos
+        const n = @len(p.data)
+        if (p.pos < n and p.data[p.pos] == '-') {
+            p.pos = p.pos + 1
+        }
+        if (p.pos >= n) {
+            p.ok = false
+            return JSON_VALUE_ID_NONE
+        }
+        if (p.data[p.pos] == '0') {
+            p.pos = p.pos + 1
+        } else if (p.data[p.pos] >= '1' and p.data[p.pos] <= '9') {
+            p.pos = p.pos + 1
+            while (p.pos < n and p.data[p.pos] >= '0' and p.data[p.pos] <= '9') {
+                p.pos = p.pos + 1
+            }
+        } else {
+            p.ok = false
+            return JSON_VALUE_ID_NONE
+        }
+        if (p.pos < n and p.data[p.pos] == '.') {
+            p.pos = p.pos + 1
+            if (p.pos >= n or p.data[p.pos] < '0' or p.data[p.pos] > '9') {
+                p.ok = false
+                return JSON_VALUE_ID_NONE
+            }
+            while (p.pos < n and p.data[p.pos] >= '0' and p.data[p.pos] <= '9') {
+                p.pos = p.pos + 1
+            }
+        }
+        if (p.pos < n and (p.data[p.pos] == 'e' or p.data[p.pos] == 'E')) {
+            p.pos = p.pos + 1
+            if (p.pos < n and (p.data[p.pos] == '+' or p.data[p.pos] == '-')) {
+                p.pos = p.pos + 1
+            }
+            if (p.pos >= n or p.data[p.pos] < '0' or p.data[p.pos] > '9') {
+                p.ok = false
+                return JSON_VALUE_ID_NONE
+            }
+            while (p.pos < n and p.data[p.pos] >= '0' and p.data[p.pos] <= '9') {
+                p.pos = p.pos + 1
+            }
+        }
+        const num = jsnum_str.from_string(p.a, p.data[start..p.pos])
+        if (num.is_nan() or num.is_inf()) {
+            p.ok = false
+            return JSON_VALUE_ID_NONE
+        }
+        return store.new_number(p.a, @as(f64, num))
+    }
+
+    fn parse_array(inout p: JsonParser, inout store: JsonStore) JsonValueId {
+        p.pos = p.pos + 1 // skip '['
+        var items: Buf(JsonValueId) = .empty
+        var has_any_dup = false
+        p.skip_ws()
+        if (p.pos < @len(p.data) and p.data[p.pos] == ']') {
+            p.pos = p.pos + 1
+            return store.new_array(p.a, items, false)
+        }
+        while (true) {
+            const elem = p.parse_value(&store, false)
+            if (!p.ok) {
+                p.a.free(items)
+                return JSON_VALUE_ID_NONE
+            }
+            if (store.has_any_duplicate_keys(elem)) {
+                has_any_dup = true
+            }
+            p.a.push(&items, elem)
+            p.skip_ws()
+            if (p.pos >= @len(p.data)) {
+                p.a.free(items)
+                p.ok = false
+                return JSON_VALUE_ID_NONE
+            }
+            if (p.data[p.pos] == ']') {
+                p.pos = p.pos + 1
+                return store.new_array(p.a, items, has_any_dup)
+            }
+            if (p.data[p.pos] != ',') {
+                p.a.free(items)
+                p.ok = false
+                return JSON_VALUE_ID_NONE
+            }
+            p.pos = p.pos + 1
+        }
+        p.a.free(items)
+        return JSON_VALUE_ID_NONE
+    }
+
+    fn parse_object(inout p: JsonParser, inout store: JsonStore, is_root: bool) JsonValueId {
+        p.pos = p.pos + 1 // skip '{'
+        var entries: Buf(JsonObjectEntry) = .empty
+        var has_any_dup = false
+        p.skip_ws()
+        if (p.pos < @len(p.data) and p.data[p.pos] == '}') {
+            p.pos = p.pos + 1
+            return store.new_object(p.a, entries, false)
+        }
+        while (true) {
+            p.skip_ws()
+            const key = p.parse_string_buf()
+            if (!p.ok) {
+                p.a.free(key)
+                p.a.free(entries)
+                return JSON_VALUE_ID_NONE
+            }
+            p.skip_ws()
+            if (p.pos >= @len(p.data) or p.data[p.pos] != ':') {
+                p.a.free(key)
+                p.a.free(entries)
+                p.ok = false
+                return JSON_VALUE_ID_NONE
+            }
+            p.pos = p.pos + 1
+            const val = p.parse_value(&store, false)
+            if (!p.ok) {
+                p.a.free(key)
+                p.a.free(entries)
+                return JSON_VALUE_ID_NONE
+            }
+            if (is_root) {
+                p.a.push(&store.raw_root_entries, JsonObjectEntry{ .key = p.a.concat(key, ""), .val = val, .first_val = val, .before_first_dup = true })
+            }
+            // Match collections.OrderedMap.Set: preserve first-seen key order, overwrite value on duplicate.
+            var found_idx: i64 = -1
+            var i: i64 = 0
+            while (i < @len(entries)) {
+                if (strings.compare(entries[i].key, key) == 0) {
+                    found_idx = i
+                    break
+                }
+                i = i + 1
+            }
+            if (found_idx >= 0) {
+                has_any_dup = true
+                p.a.free(key)
+                entries[found_idx].val = val
+            } else {
+                p.a.push(&entries, JsonObjectEntry{ .key = key, .val = val, .first_val = val, .before_first_dup = !has_any_dup })
+            }
+            if (store.has_any_duplicate_keys(val)) {
+                has_any_dup = true
+            }
+            p.skip_ws()
+            if (p.pos >= @len(p.data)) {
+                p.a.free(entries)
+                p.ok = false
+                return JSON_VALUE_ID_NONE
+            }
+            if (p.data[p.pos] == '}') {
+                p.pos = p.pos + 1
+                return store.new_object(p.a, entries, has_any_dup)
+            }
+            if (p.data[p.pos] != ',') {
+                p.a.free(entries)
+                p.ok = false
+                return JSON_VALUE_ID_NONE
+            }
+            p.pos = p.pos + 1
+        }
+        p.a.free(entries)
+        return JSON_VALUE_ID_NONE
+    }
+}
+
+fn parse_json(a: Allocator, inout store: JsonStore, data: str) JsonParseResult {
+    var p = JsonParser{
+        .a = a,
+        .data = data,
+        .pos = 0,
+        .ok = true,
+    }
+    const root = p.parse_value(&store, true)
+    if (!p.ok) {
+        return JsonParseResult{ .root = JSON_VALUE_ID_NONE, .ok = false }
+    }
+    p.skip_ws()
+    if (p.pos != @len(data)) {
+        return JsonParseResult{ .root = JSON_VALUE_ID_NONE, .ok = false }
+    }
+    return JsonParseResult{ .root = root, .ok = true }
+}

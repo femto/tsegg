@@ -1,0 +1,55 @@
+// Port of tsc/internal/packagejson/exportsorimports.go.
+
+const jv = @import("jsonvalue.egg")
+
+const ObjectKind = enum {
+    unknown
+    subpaths
+    conditions
+    imports
+    invalid
+}
+
+fn classify_exports_or_imports_object(store: jv.JsonStore, id: jv.JsonValueId) ObjectKind {
+    if (store.kind(id) != .object) {
+        return .unknown
+    }
+    const n = store.object_len(id)
+    if (n > 0) {
+        var seen_dot = false
+        var seen_hash = false
+        var seen_other = false
+        var i: i64 = 0
+        while (i < n) {
+            const k = store.object_key_at(id, i)
+            if (@len(k) > 0) {
+                seen_dot = seen_dot or k[0] == '.'
+                seen_hash = seen_hash or k[0] == '#'
+                seen_other = seen_other or (k[0] != '.' and k[0] != '#')
+                if (seen_other and (seen_dot or seen_hash)) {
+                    return .invalid
+                }
+            }
+            i = i + 1
+        }
+        if (seen_dot) {
+            return .subpaths
+        }
+        if (seen_hash) {
+            return .imports
+        }
+    }
+    return .conditions
+}
+
+fn is_subpaths(store: jv.JsonStore, id: jv.JsonValueId) bool {
+    return classify_exports_or_imports_object(store, id) == .subpaths
+}
+
+fn is_imports(store: jv.JsonStore, id: jv.JsonValueId) bool {
+    return classify_exports_or_imports_object(store, id) == .imports
+}
+
+fn is_conditions(store: jv.JsonStore, id: jv.JsonValueId) bool {
+    return classify_exports_or_imports_object(store, id) == .conditions
+}

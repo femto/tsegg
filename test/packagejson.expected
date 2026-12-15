@@ -1,0 +1,159 @@
+=== full valid package.json
+  parseable=true
+  name: present=true valid=true null=false actual=string val="my-pkg"
+  version: present=true valid=true null=false actual=string val="1.2.3"
+  type: present=true valid=true null=false actual=string val="module"
+  main: present=true valid=true null=false actual=string val="./dist/index.js"
+  types: present=true valid=true null=false actual=string val="./dist/index.d.ts"
+  depsValid=true hasA=true hasB=true hasC=false
+  depA="^1.0.0"
+  exports: type=object subpaths=true imports=false conditions=false
+  imports: type=object subpaths=false imports=true conditions=false
+  contentMapperPresent=true contentMapperValid=true
+  cm.exec=node,map.js cm.dynamic=true
+  trace 6206: 'package.json' has a 'typesVersions' field with version-specific path mappings.
+  trace 6209: 'package.json' has a 'typesVersions' entry 'bad-range' that is not a valid semver range.
+  versionPaths exists=true ver=">=5.0"
+    "*" -> [ts5/*,fallback/*]
+=== wrong types and null
+  parseable=true
+  name: present=true valid=false null=false actual=number val=""
+  version: present=true valid=false null=true actual=null val=""
+  type: present=false valid=false null=false actual= val=""
+  main: present=true valid=false null=false actual=boolean val=""
+  types: present=false valid=false null=false actual= val=""
+  depsValid=false hasA=false hasB=false hasC=false
+  exports: type=object subpaths=false imports=false conditions=false
+  imports: absent
+  contentMapperPresent=false contentMapperValid=false
+  trace 6105: Expected type of 'typesVersions' field in 'package.json' to be 'object', got 'array'.
+  versionPaths exists=false ver=""
+=== duplicate keys and empty conditions
+  parseable=true
+  name: present=true valid=true null=false actual=string val="second"
+  version: present=false valid=false null=false actual= val=""
+  type: present=false valid=false null=false actual= val=""
+  main: present=false valid=false null=false actual= val=""
+  types: present=false valid=false null=false actual= val=""
+  depsValid=false hasA=false hasB=false hasC=false
+  exports: type=object subpaths=false imports=false conditions=true
+  imports: absent
+  contentMapperPresent=false contentMapperValid=false
+  trace 6206: 'package.json' has a 'typesVersions' field with version-specific path mappings.
+  trace 6207: 'package.json' does not have a 'typesVersions' entry that matches version '7.1'.
+  versionPaths exists=false ver=""
+=== matching typesVersions non-object
+  parseable=true
+  name: present=true valid=true null=false actual=string val="tv-bad"
+  version: present=false valid=false null=false actual= val=""
+  type: present=false valid=false null=false actual= val=""
+  main: present=false valid=false null=false actual= val=""
+  types: present=false valid=false null=false actual= val=""
+  depsValid=false hasA=false hasB=false hasC=false
+  exports: absent
+  imports: absent
+  contentMapperPresent=false contentMapperValid=false
+  trace 6206: 'package.json' has a 'typesVersions' field with version-specific path mappings.
+  trace 6105: Expected type of 'typesVersions['>=4.0']' field in 'package.json' to be 'object', got 'string'.
+  versionPaths exists=false ver=""
+=== invalid json
+  parseable=false
+=== null root
+  parseable=true
+  name: present=false valid=false null=false actual= val=""
+  version: present=false valid=false null=false actual= val=""
+  type: present=false valid=false null=false actual= val=""
+  main: present=false valid=false null=false actual= val=""
+  types: present=false valid=false null=false actual= val=""
+  depsValid=false hasA=false hasB=false hasC=false
+  exports: absent
+  imports: absent
+  contentMapperPresent=false contentMapperValid=false
+  trace 6100: 'package.json' does not have a 'typesVersions' field.
+  versionPaths exists=false ver=""
+=== null elements in string collections
+  parseable=true
+  name: present=false valid=false null=false actual= val=""
+  version: present=false valid=false null=false actual= val=""
+  type: present=false valid=false null=false actual= val=""
+  main: present=false valid=false null=false actual= val=""
+  types: present=false valid=false null=false actual= val=""
+  depsValid=true hasA=true hasB=true hasC=false
+  depA=""
+  exports: absent
+  imports: absent
+  contentMapperPresent=true contentMapperValid=true
+  cm.exec=node, cm.dynamic=false
+  trace 6100: 'package.json' does not have a 'typesVersions' field.
+  versionPaths exists=false ver=""
+=== duplicate keys in dependencies map
+  parseable=true
+  name: present=false valid=false null=false actual= val=""
+  version: present=false valid=false null=false actual= val=""
+  type: present=false valid=false null=false actual= val=""
+  main: present=false valid=false null=false actual= val=""
+  types: present=false valid=false null=false actual= val=""
+  depsValid=false hasA=false hasB=false hasC=false
+  exports: absent
+  imports: absent
+  contentMapperPresent=false contentMapperValid=false
+  trace 6100: 'package.json' does not have a 'typesVersions' field.
+  versionPaths exists=false ver=""
+=== unpaired surrogate
+  parseable=false
+=== overflow number
+  parseable=false
+=== valid unicode escapes and surrogate pair
+  parseable=true
+  name: present=true valid=true null=false actual=string val="hi A 😀"
+  version: present=false valid=false null=false actual= val=""
+  type: present=false valid=false null=false actual= val=""
+  main: present=false valid=false null=false actual= val=""
+  types: present=false valid=false null=false actual= val=""
+  depsValid=false hasA=false hasB=false hasC=false
+  exports: absent
+  imports: absent
+  contentMapperPresent=false contentMapperValid=false
+  trace 6100: 'package.json' does not have a 'typesVersions' field.
+  versionPaths exists=false ver=""
+=== repeated root dependencies and scalar
+  parseable=true
+  name: present=true valid=true null=false actual=number val="first"
+  version: present=false valid=false null=false actual= val=""
+  type: present=false valid=false null=false actual= val=""
+  main: present=false valid=false null=false actual= val=""
+  types: present=false valid=false null=false actual= val=""
+  depsValid=true hasA=true hasB=true hasC=false
+  depA="1"
+  exports: absent
+  imports: absent
+  contentMapperPresent=false contentMapperValid=false
+  trace 6100: 'package.json' does not have a 'typesVersions' field.
+  versionPaths exists=false ver=""
+=== duplicate keys inside contentMapper
+  parseable=true
+  name: present=false valid=false null=false actual= val=""
+  version: present=false valid=false null=false actual= val=""
+  type: present=false valid=false null=false actual= val=""
+  main: present=false valid=false null=false actual= val=""
+  types: present=false valid=false null=false actual= val=""
+  depsValid=false hasA=false hasB=false hasC=false
+  exports: absent
+  imports: absent
+  contentMapperPresent=false contentMapperValid=false
+  trace 6100: 'package.json' does not have a 'typesVersions' field.
+  versionPaths exists=false ver=""
+=== duplicate keys inside typescript object
+  parseable=true
+  name: present=false valid=false null=false actual= val=""
+  version: present=false valid=false null=false actual= val=""
+  type: present=false valid=false null=false actual= val=""
+  main: present=false valid=false null=false actual= val=""
+  types: present=false valid=false null=false actual= val=""
+  depsValid=false hasA=false hasB=false hasC=false
+  exports: absent
+  imports: absent
+  contentMapperPresent=true contentMapperValid=true
+  cm.exec=a cm.dynamic=false
+  trace 6100: 'package.json' does not have a 'typesVersions' field.
+  versionPaths exists=false ver=""

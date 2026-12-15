@@ -1,0 +1,333 @@
+// Port of tsc/internal/vfs/vfs.go plus an in-memory MemFS implementation
+// for module resolution and tests.
+uses alloc
+
+const map = @import("std/map")
+const tspath = @import("../tspath/path.egg")
+const rooted = @import("../tspath/rooted_path.egg")
+const strings = @import("../go/strings.egg")
+
+const Entries = struct {
+    files: Buf(Buf(u8))
+    directories: Buf(Buf(u8))
+    symlinks: map.HashMap(Buf(u8), bool)
+    has_symlinks: bool
+
+    fn free(sink self: Entries, a: Allocator) void {
+        a.free(self.files)
+        a.free(self.directories)
+        a.free(self.symlinks)
+    }
+}
+
+const ReadFileResult = struct {
+    contents: str
+    ok: bool
+}
+
+// MemFS is an in-memory virtual file system over rooted, normalized paths.
+const MemFS = struct {
+    case_sensitivity: tspath.CaseSensitivity
+    // Canonical key -> original presentation path
+    file_paths: map.HashMap(Buf(u8), Buf(u8))
+    // Canonical key -> file contents
+    files: map.HashMap(Buf(u8), Buf(u8))
+    // Canonical key -> original presentation directory path
+    dirs: map.HashMap(Buf(u8), Buf(u8))
+    // Canonical symlink path -> original presentation link path
+    symlink_paths: map.HashMap(Buf(u8), Buf(u8))
+    // Canonical symlink path -> target rooted path
+    symlinks: map.HashMap(Buf(u8), Buf(u8))
+
+    fn free(sink self: MemFS, a: Allocator) void {
+        a.free(self.file_paths)
+        a.free(self.files)
+        a.free(self.dirs)
+        a.free(self.symlink_paths)
+        a.free(self.symlinks)
+    }
+
+    fn canonical_key(self: MemFS, a: Allocator, p: []u8) Buf(u8) {
+        const norm = tspath.normalize_path(a, p)
+        defer a.free(norm)
+        const trimmed = trim_non_root_separator(norm)
+        if (self.case_sensitivity == tspath.CASE_SENSITIVE) {
+            return a.concat(trimmed, "")
+        }
+        return tspath.to_file_name_lower_case(a, trimmed)
+    }
+
+    fn ensure_dir_chain(inout self: MemFS, a: Allocator, dir: []u8) void {
+        const norm = tspath.normalize_path(a, dir)
+        var cur = a.concat(trim_non_root_separator(norm), "")
+        a.free(norm)
+        defer a.free(cur)
+        while (true) {
+            const key = self.canonical_key(a, cur)
+            if (!self.dirs.contains_text(key)) {
+                self.dirs.put_text(a, key, a.concat(cur, ""))
+            }
+            a.free(key)
+            const parent = tspath.get_directory_path(a, cur)
+            if (@len(parent) == @len(cur)) {
+                a.free(parent)
+                break
+            }
+            a.free(@replace(&cur, parent))
+        }
+    }
+
+    fn add_file(inout self: MemFS, a: Allocator, path_: []u8, contents: []u8) void {
+        const norm = tspath.normalize_path(a, path_)
+        defer a.free(norm)
+        const dir = tspath.get_directory_path(a, norm)
+        defer a.free(dir)
+        if (@len(dir) > 0) {
+            self.ensure_dir_chain(a, dir)
+        }
+        const key = self.canonical_key(a, norm)
+        defer a.free(key)
+        self.file_paths.put_text(a, key, a.concat(norm, ""))
+        self.files.put_text(a, key, a.concat(contents, ""))
+    }
+
+    fn add_directory(inout self: MemFS, a: Allocator, dir: []u8) void {
+        self.ensure_dir_chain(a, dir)
+    }
+
+    fn add_symlink(inout self: MemFS, a: Allocator, link_path: []u8, target_path: []u8) void {
+        const norm_link_raw = tspath.normalize_path(a, link_path)
+        defer a.free(norm_link_raw)
+        const norm_link = trim_non_root_separator(norm_link_raw)
+        const dir = tspath.get_directory_path(a, norm_link)
+        defer a.free(dir)
+        if (@len(dir) > 0) {
+            self.ensure_dir_chain(a, dir)
+        }
+        const norm_target_raw = tspath.normalize_path(a, target_path)
+        defer a.free(norm_target_raw)
+        const norm_target = trim_non_root_separator(norm_target_raw)
+        const key = self.canonical_key(a, norm_link)
+        defer a.free(key)
+        self.symlink_paths.put_text(a, key, a.concat(norm_link, ""))
+        self.symlinks.put_text(a, key, a.concat(norm_target, ""))
+    }
+
+    fn realpath(self: MemFS, a: Allocator, p: []u8) Buf(u8) {
+        var cur = tspath.normalize_path(a, p)
+        var hops: i64 = 0
+        while (hops < 40) {
+            const key = self.canonical_key(a, cur)
+            if (self.symlinks.find_text(key)) |idx| {
+                a.free(key)
+                const next = a.concat(self.symlinks.entries[idx].val[0..], "")
+                a.free(@replace(&cur, next))
+                hops = hops + 1
+                continue
+            }
+            a.free(key)
+            // Also check if any ancestor prefix is a symlink.
+            var resolved = false
+            var slash = @len(cur) - 1
+            while (slash > 0) {
+                if (cur[slash] == '/') {
+                    const prefix = cur[0..slash]
+                    const pkey = self.canonical_key(a, prefix)
+                    if (self.symlinks.find_text(pkey)) |idx| {
+                        a.free(pkey)
+                        const next = a.concat(self.symlinks.entries[idx].val[0..], cur[slash..])
+                        const norm_next = tspath.normalize_path(a, next)
+                        a.free(next)
+                        a.free(@replace(&cur, norm_next))
+                        resolved = true
+                        hops = hops + 1
+                        break
+                    }
+                    a.free(pkey)
+                }
+                slash = slash - 1
+            }
+            if (!resolved) {
+                break
+            }
+        }
+        const fkey = self.canonical_key(a, cur)
+        defer a.free(fkey)
+        if (self.file_paths.find_text(fkey)) |idx| {
+            a.free(cur)
+            return a.concat(self.file_paths.entries[idx].val[0..], "")
+        }
+        if (self.dirs.find_text(fkey)) |idx| {
+            a.free(cur)
+            return a.concat(self.dirs.entries[idx].val[0..], "")
+        }
+        return cur
+    }
+
+    fn file_exists(self: MemFS, a: Allocator, p: rooted.RootedFilePath) bool {
+        const rp = self.realpath(a, p.as_string())
+        defer a.free(rp)
+        const key = self.canonical_key(a, rp)
+        defer a.free(key)
+        return self.files.contains_text(key)
+    }
+
+    fn read_file(self: MemFS, a: Allocator, p: rooted.RootedFilePath) ReadFileResult {
+        const rp = self.realpath(a, p.as_string())
+        defer a.free(rp)
+        const key = self.canonical_key(a, rp)
+        defer a.free(key)
+        if (self.files.find_text(key)) |idx| {
+            const copy = a.concat(self.files.entries[idx].val[0..], "")
+            const s = a.leak(copy)
+            a.free(copy)
+            return ReadFileResult{ .contents = s, .ok = true }
+        }
+        return ReadFileResult{ .contents = "", .ok = false }
+    }
+
+    fn directory_exists(self: MemFS, a: Allocator, p: rooted.RootedDirectoryPath) bool {
+        const rp = self.realpath(a, p.as_string())
+        defer a.free(rp)
+        const key = self.canonical_key(a, rp)
+        defer a.free(key)
+        return self.dirs.contains_text(key)
+    }
+
+    fn get_accessible_entries(self: MemFS, a: Allocator, p: rooted.RootedDirectoryPath) Entries {
+        var entries = Entries{
+            .files = .empty,
+            .directories = .empty,
+            .symlinks = map.HashMap(Buf(u8), bool).init(),
+            .has_symlinks = true,
+        }
+        const rp = self.realpath(a, p.as_string())
+        defer a.free(rp)
+        const dir_key = self.canonical_key(a, rp)
+        defer a.free(dir_key)
+
+        var seen_files = map.HashMap(Buf(u8), bool).init()
+        defer a.free(seen_files)
+        var seen_dirs = map.HashMap(Buf(u8), bool).init()
+        defer a.free(seen_dirs)
+
+        var i: i64 = 0
+        while (i < @len(self.file_paths.entries)) {
+            const fp = self.file_paths.entries[i].val[0..]
+            const parent = tspath.get_directory_path(a, fp)
+            const pkey = self.canonical_key(a, parent)
+            a.free(parent)
+            if (strings.compare(pkey, dir_key) == 0) {
+                const base = tspath.get_base_file_name(a, fp)
+                if (@len(base) > 0 and !seen_files.contains_text(base)) {
+                    seen_files.put_text(a, base, true)
+                    a.push(&entries.files, base)
+                } else {
+                    a.free(base)
+                }
+            }
+            a.free(pkey)
+            i = i + 1
+        }
+
+        i = 0
+        while (i < @len(self.dirs.entries)) {
+            const dp = self.dirs.entries[i].val[0..]
+            const parent = tspath.get_directory_path(a, dp)
+            if (@len(parent) < @len(dp)) {
+                const pkey = self.canonical_key(a, parent)
+                if (strings.compare(pkey, dir_key) == 0) {
+                    const base = tspath.get_base_file_name(a, dp)
+                    if (@len(base) > 0 and !seen_dirs.contains_text(base)) {
+                        seen_dirs.put_text(a, base, true)
+                        a.push(&entries.directories, base)
+                    } else {
+                        a.free(base)
+                    }
+                }
+                a.free(pkey)
+            }
+            a.free(parent)
+            i = i + 1
+        }
+
+        i = 0
+        while (i < @len(self.symlink_paths.entries)) {
+            const lp = self.symlink_paths.entries[i].val[0..]
+            const parent = tspath.get_directory_path(a, lp)
+            if (@len(parent) < @len(lp)) {
+                const pkey = self.canonical_key(a, parent)
+                if (strings.compare(pkey, dir_key) == 0) {
+                    const base = tspath.get_base_file_name(a, lp)
+                    if (@len(base) > 0) {
+                        const target_rp = self.realpath(a, lp)
+                        const tkey = self.canonical_key(a, target_rp)
+                        a.free(target_rp)
+                        if (self.files.contains_text(tkey)) {
+                            entries.symlinks.put_text(a, base, true)
+                            if (!seen_files.contains_text(base)) {
+                                seen_files.put_text(a, base, true)
+                                a.push(&entries.files, base)
+                            } else {
+                                a.free(base)
+                            }
+                        } else if (self.dirs.contains_text(tkey)) {
+                            entries.symlinks.put_text(a, base, true)
+                            if (!seen_dirs.contains_text(base)) {
+                                seen_dirs.put_text(a, base, true)
+                                a.push(&entries.directories, base)
+                            } else {
+                                a.free(base)
+                            }
+                        } else {
+                            a.free(base)
+                        }
+                        a.free(tkey)
+                    } else {
+                        a.free(base)
+                    }
+                }
+                a.free(pkey)
+            }
+            a.free(parent)
+            i = i + 1
+        }
+
+        sort_bufs(a, &entries.files)
+        sort_bufs(a, &entries.directories)
+        return entries
+    }
+}
+
+fn trim_non_root_separator(p: []u8) []u8 from p {
+    const root_len = tspath.get_root_length(p)
+    if (@len(p) > root_len and p[@len(p) - 1] == '/') {
+        return p[0..@len(p) - 1]
+    }
+    return p
+}
+
+fn new_mem_fs(case_sensitivity: tspath.CaseSensitivity) MemFS {
+    return MemFS{
+        .case_sensitivity = case_sensitivity,
+        .file_paths = map.HashMap(Buf(u8), Buf(u8)).init(),
+        .files = map.HashMap(Buf(u8), Buf(u8)).init(),
+        .dirs = map.HashMap(Buf(u8), Buf(u8)).init(),
+        .symlink_paths = map.HashMap(Buf(u8), Buf(u8)).init(),
+        .symlinks = map.HashMap(Buf(u8), Buf(u8)).init(),
+    }
+}
+
+fn sort_bufs(a: Allocator, inout items: Buf(Buf(u8))) void {
+    var i: i64 = 1
+    while (i < @len(items)) {
+        var j = i
+        while (j > 0 and strings.compare(items[j - 1], items[j]) > 0) {
+            const prev = @take(&items[j - 1])
+            const cur = @replace(&items[j], prev)
+            a.free(@replace(&items[j - 1], cur))
+            j = j - 1
+        }
+        i = i + 1
+    }
+}

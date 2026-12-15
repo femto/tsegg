@@ -1,0 +1,291 @@
+// Port of tsc/internal/packagejson/cache.go.
+uses alloc
+
+const map = @import("std/map")
+const core_ver = @import("../core/version.egg")
+const msgs = @import("../diagnostics/diagnostics.egg")
+const m = @import("../diagnostics/diagnostics_generated.egg")
+const semver_ver = @import("../semver/version.egg")
+const semver_range = @import("../semver/version_range.egg")
+const tspath = @import("../tspath/path.egg")
+const rooted = @import("../tspath/rooted_path.egg")
+const pathkey = @import("../tspath/pathkey.egg")
+const jv = @import("jsonvalue.egg")
+const pkg = @import("packagejson.egg")
+
+const TraceMessage = struct {
+    message: msgs.Message
+    args: Buf(Buf(u8))
+
+    fn free(sink self: TraceMessage, a: Allocator) void {
+        a.free(self.args)
+    }
+}
+
+const VersionPathEntry = struct {
+    key: Buf(u8)
+    paths: Buf(Buf(u8))
+
+    fn free(sink self: VersionPathEntry, a: Allocator) void {
+        a.free(self.key)
+        a.free(self.paths)
+    }
+}
+
+const VersionPaths = struct {
+    version: Buf(u8)
+    paths_json: jv.JsonValueId
+    paths: Buf(VersionPathEntry)
+    paths_computed: bool
+
+    fn free(sink self: VersionPaths, a: Allocator) void {
+        a.free(self.version)
+        a.free(self.paths)
+    }
+
+    fn exists(self: VersionPaths) bool {
+        return @len(self.version) > 0 and self.paths_json != jv.JSON_VALUE_ID_NONE
+    }
+
+    fn compute_paths(inout self: VersionPaths, a: Allocator, store: jv.JsonStore) void {
+        if (!self.exists() or self.paths_computed) {
+            return
+        }
+        self.paths_computed = true
+        const n = store.object_len(self.paths_json)
+        var i: i64 = 0
+        while (i < n) {
+            const val_id = store.object_val_at(self.paths_json, i)
+            if (store.kind(val_id) == .array) {
+                var slice: Buf(Buf(u8)) = .empty
+                const alen = store.array_len(val_id)
+                var j: i64 = 0
+                while (j < alen) {
+                    const elem = store.array_at(val_id, j)
+                    if (store.kind(elem) == .string) {
+                        a.push(&slice, a.concat(store.as_string(elem), ""))
+                    } else {
+                        a.push(&slice, a.concat("", ""))
+                    }
+                    j = j + 1
+                }
+                a.push(&self.paths, VersionPathEntry{
+                    .key = a.concat(store.object_key_at(self.paths_json, i), ""),
+                    .paths = slice,
+                })
+            }
+            i = i + 1
+        }
+    }
+}
+
+fn empty_version_paths() VersionPaths {
+    return VersionPaths{
+        .version = .empty,
+        .paths_json = jv.JSON_VALUE_ID_NONE,
+        .paths = .empty,
+        .paths_computed = false,
+    }
+}
+
+const PackageJson = struct {
+    fields: pkg.Fields
+    parseable: bool
+    version_paths: VersionPaths
+    version_traces: Buf(TraceMessage)
+    version_paths_computed: bool
+
+    fn free(sink self: PackageJson, a: Allocator) void {
+        self.fields.free(a)
+        self.version_paths.free(a)
+        a.free(self.version_traces)
+    }
+
+    fn compute_version_paths(inout self: PackageJson, a: Allocator) void {
+        if (self.version_paths_computed) {
+            return
+        }
+        self.version_paths_computed = true
+        const tv_id = self.fields.paths.types_versions
+        const tv_kind = self.fields.store.kind(tv_id)
+        if (tv_kind == .not_present) {
+            var args: Buf(Buf(u8)) = .empty
+            a.push(&args, a.concat("typesVersions", ""))
+            a.push(&self.version_traces, TraceMessage{
+                .message = m.X_PACKAGE_JSON_DOES_NOT_HAVE_A_0_FIELD,
+                .args = args,
+            })
+            return
+        }
+        if (tv_kind != .object) {
+            var args: Buf(Buf(u8)) = .empty
+            a.push(&args, a.concat("typesVersions", ""))
+            a.push(&args, a.concat("object", ""))
+            a.push(&args, a.concat(jv.json_value_type_string(tv_kind), ""))
+            a.push(&self.version_traces, TraceMessage{
+                .message = m.EXPECTED_TYPE_OF_0_FIELD_IN_PACKAGE_JSON_TO_BE_1_GOT_2,
+                .args = args,
+            })
+            return
+        }
+        var tv_args: Buf(Buf(u8)) = .empty
+        a.push(&tv_args, a.concat("typesVersions", ""))
+        a.push(&self.version_traces, TraceMessage{
+            .message = m.X_PACKAGE_JSON_HAS_A_TYPESVERSIONS_FIELD_WITH_VERSION_SPECIFIC_PATH_MAPPINGS,
+            .args = tv_args,
+        })
+
+        const ts_ver = semver_ver.must_parse(core_ver.VERSION)
+        const n = self.fields.store.object_len(tv_id)
+        var i: i64 = 0
+        while (i < n) {
+            const key = self.fields.store.object_key_at(tv_id, i)
+            const val_id = self.fields.store.object_val_at(tv_id, i)
+            const key_buf = a.concat(key, "")
+            const key_str = a.leak(key_buf)
+            a.free(key_buf)
+            const kr = semver_range.try_parse_version_range(a, key_str)
+            defer kr.free(a)
+            if (!kr.ok) {
+                var args: Buf(Buf(u8)) = .empty
+                a.push(&args, a.concat(key, ""))
+                a.push(&self.version_traces, TraceMessage{
+                    .message = m.X_PACKAGE_JSON_HAS_A_TYPESVERSIONS_ENTRY_0_THAT_IS_NOT_A_VALID_SEMVER_RANGE,
+                    .args = args,
+                })
+                i = i + 1
+                continue
+            }
+            if (kr.range.test_version(ts_ver)) {
+                const vk = self.fields.store.kind(val_id)
+                if (vk != .object) {
+                    var field_name: Buf(u8) = .empty
+                    a.append_str(&field_name, "typesVersions['")
+                    a.append_str(&field_name, key)
+                    a.append_str(&field_name, "']")
+                    var args: Buf(Buf(u8)) = .empty
+                    a.push(&args, field_name)
+                    a.push(&args, a.concat("object", ""))
+                    a.push(&args, a.concat(jv.json_value_type_string(vk), ""))
+                    a.push(&self.version_traces, TraceMessage{
+                        .message = m.EXPECTED_TYPE_OF_0_FIELD_IN_PACKAGE_JSON_TO_BE_1_GOT_2,
+                        .args = args,
+                    })
+                    return
+                }
+                a.free(@replace(&self.version_paths.version, a.concat(key, "")))
+                self.version_paths.paths_json = val_id
+                self.version_paths.compute_paths(a, self.fields.store)
+                return
+            }
+            i = i + 1
+        }
+
+        var args: Buf(Buf(u8)) = .empty
+        a.push(&args, a.concat(core_ver.VERSION_MAJOR_MINOR, ""))
+        a.push(&self.version_traces, TraceMessage{
+            .message = m.X_PACKAGE_JSON_DOES_NOT_HAVE_A_TYPESVERSIONS_ENTRY_THAT_MATCHES_VERSION_0,
+            .args = args,
+        })
+    }
+}
+
+fn parse_package_json(a: Allocator, data: str) PackageJson {
+    const r = pkg.parse(a, data)
+    return PackageJson{
+        .fields = r.fields,
+        .parseable = r.ok,
+        .version_paths = empty_version_paths(),
+        .version_traces = .empty,
+        .version_paths_computed = false,
+    }
+}
+
+const PackageDirectory = struct {
+    name: Buf(u8)
+    key: Buf(u8)
+
+    fn free(sink self: PackageDirectory, a: Allocator) void {
+        a.free(self.name)
+        a.free(self.key)
+    }
+
+    fn parent(self: PackageDirectory, a: Allocator) PackageDirectory {
+        const pname = tspath.get_directory_path(a, self.name)
+        const pkey = tspath.get_directory_path(a, self.key)
+        return PackageDirectory{
+            .name = pname,
+            .key = pkey,
+        }
+    }
+}
+
+fn new_package_directory(a: Allocator, dir: []u8, case_sensitivity: tspath.CaseSensitivity) PackageDirectory {
+    const name = a.concat(dir, "")
+    const key = if (case_sensitivity == tspath.CASE_SENSITIVE) a.concat(dir, "") else tspath.to_file_name_lower_case(a, dir)
+    return PackageDirectory{ .name = name, .key = key }
+}
+
+const InfoCacheEntryId = distinct u32
+const INFO_CACHE_ENTRY_ID_NONE: InfoCacheEntryId = 0
+
+const InfoCacheEntry = struct {
+    package_directory: PackageDirectory
+    directory_exists: bool
+    has_contents: bool
+    contents: PackageJson
+
+    fn free(sink self: InfoCacheEntry, a: Allocator) void {
+        self.package_directory.free(a)
+        self.contents.free(a)
+    }
+}
+
+const InfoCache = struct {
+    case_sensitivity: tspath.CaseSensitivity
+    entries: Buf(InfoCacheEntry)
+    index: map.HashMap(Buf(u8), InfoCacheEntryId)
+
+    fn free(sink self: InfoCache, a: Allocator) void {
+        a.free(self.entries)
+        a.free(self.index)
+    }
+
+    fn get(self: InfoCache, dir_key: []u8) InfoCacheEntryId {
+        return self.index.get_text(dir_key) orelse INFO_CACHE_ENTRY_ID_NONE
+    }
+
+    fn set(inout self: InfoCache, a: Allocator, sink entry: InfoCacheEntry) InfoCacheEntryId {
+        if (self.index.get_text(entry.package_directory.key)) |existing| {
+            entry.free(a)
+            return existing
+        }
+        const id = @as(InfoCacheEntryId, @as(u32, @len(self.entries)))
+        const key_copy = a.concat(entry.package_directory.key, "")
+        a.push(&self.entries, entry)
+        self.index.put(a, key_copy, id)
+        return id
+    }
+}
+
+fn new_info_cache(a: Allocator, case_sensitivity: tspath.CaseSensitivity) InfoCache {
+    var c = InfoCache{
+        .case_sensitivity = case_sensitivity,
+        .entries = .empty,
+        .index = map.HashMap(Buf(u8), InfoCacheEntryId).init(),
+    }
+    // Index 0 is INFO_CACHE_ENTRY_ID_NONE.
+    a.push(&c.entries, InfoCacheEntry{
+        .package_directory = PackageDirectory{ .name = .empty, .key = .empty },
+        .directory_exists = false,
+        .has_contents = false,
+        .contents = PackageJson{
+            .fields = pkg.empty_fields(a),
+            .parseable = false,
+            .version_paths = empty_version_paths(),
+            .version_traces = .empty,
+            .version_paths_computed = false,
+        },
+    })
+    return c
+}

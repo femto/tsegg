@@ -12,6 +12,7 @@ const rooted = @import("tsegg/tspath/rooted_path")
 const diag = @import("tsegg/ast/diagnostic")
 const ast = @import("tsegg/ast/ast_generated")
 const core_text = @import("tsegg/core/text")
+const strings = @import("tsegg/go/strings")
 
 fn append_bool(a: Allocator, inout buf: Buf(u8), b: bool) void {
     a.append_str(&buf, if (b) "true" else "false")
@@ -63,10 +64,18 @@ fn main(io: Io, a: Allocator) void {
     if (!fs.directory_exists(a, @as(rooted.RootedDirectoryPath, "/proj/node_modules/a"))) {
         @panic("MemFS symlink directory_exists failed")
     }
-    const entries = fs.get_accessible_entries(a, @as(rooted.RootedDirectoryPath, "/proj/packages/a"))
+    if (!fs.directory_exists(a, @as(rooted.RootedDirectoryPath, "/proj/packages/a/"))) {
+        @panic("MemFS trailing-slash directory_exists failed")
+    }
+    const entries = fs.get_accessible_entries(a, @as(rooted.RootedDirectoryPath, "/proj/packages/a/"))
     defer entries.free(a)
-    if (@len(entries.files) != 1) {
+    if (@len(entries.files) != 1 or strings.compare(entries.files[0], "package.json") != 0) {
         @panic("MemFS get_accessible_entries failed")
+    }
+    const nm_entries = fs.get_accessible_entries(a, @as(rooted.RootedDirectoryPath, "/proj/node_modules"))
+    defer nm_entries.free(a)
+    if (@len(nm_entries.directories) != 1 or strings.compare(nm_entries.directories[0], "a") != 0 or !nm_entries.symlinks.contains_text("a")) {
+        @panic("MemFS symlink get_accessible_entries failed")
     }
 
     var diags = diag.new_diagnostic_store(a)
@@ -92,6 +101,26 @@ fn main(io: Io, a: Allocator) void {
         PkgCase{
             .name = "invalid json",
             .json = "{bad",
+        },
+        PkgCase{
+            .name = "null root",
+            .json = "null",
+        },
+        PkgCase{
+            .name = "null elements in string collections",
+            .json = "{\"dependencies\":{\"a\":null,\"b\":\"1\"},\"typescript\":{\"contentMapper\":{\"exec\":[\"node\",null]}}}",
+        },
+        PkgCase{
+            .name = "duplicate keys in dependencies map",
+            .json = "{\"dependencies\":{\"a\":\"1\",\"a\":\"2\"}}",
+        },
+        PkgCase{
+            .name = "unpaired surrogate",
+            .json = "{\"exports\":\"\\ud800\"}",
+        },
+        PkgCase{
+            .name = "overflow number",
+            .json = "{\"exports\":1e400}",
         },
     }
 

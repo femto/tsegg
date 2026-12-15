@@ -126,11 +126,15 @@ fn parse_expected_str_list(a: Allocator, store: jv.JsonStore, id: jv.JsonValueId
         var i: i64 = 0
         while (i < n) {
             const elem = store.array_at(id, i)
-            if (store.kind(elem) != .string) {
+            const ek = store.kind(elem)
+            if (ek == .string) {
+                a.push(&out, a.concat(store.as_string(elem), ""))
+            } else if (ek == .null_) {
+                a.push(&out, a.concat("", ""))
+            } else {
                 a.free(out)
                 return ExpectedStrList{ .actual_json_type = "array", .is_null = false, .valid = false, .value = .empty }
             }
-            a.push(&out, a.concat(store.as_string(elem), ""))
             i = i + 1
         }
         return ExpectedStrList{ .actual_json_type = "array", .is_null = false, .valid = true, .value = out }
@@ -175,16 +179,23 @@ fn parse_expected_str_map(a: Allocator, store: jv.JsonStore, id: jv.JsonValueId)
         return ExpectedStrMap{ .actual_json_type = "null", .is_null = true, .valid = false, .value = map.HashMap(Buf(u8), Buf(u8)).init() }
     }
     if (k == .object) {
+        if (store.object_has_duplicate_keys(id)) {
+            return ExpectedStrMap{ .actual_json_type = "object", .is_null = false, .valid = false, .value = map.HashMap(Buf(u8), Buf(u8)).init() }
+        }
         var out = map.HashMap(Buf(u8), Buf(u8)).init()
         const n = store.object_len(id)
         var i: i64 = 0
         while (i < n) {
             const val_id = store.object_val_at(id, i)
-            if (store.kind(val_id) != .string) {
+            const vk = store.kind(val_id)
+            if (vk == .string) {
+                out.put_text(a, store.object_key_at(id, i), a.concat(store.as_string(val_id), ""))
+            } else if (vk == .null_) {
+                out.put_text(a, store.object_key_at(id, i), a.concat("", ""))
+            } else {
                 a.free(out)
                 return ExpectedStrMap{ .actual_json_type = "object", .is_null = false, .valid = false, .value = map.HashMap(Buf(u8), Buf(u8)).init() }
             }
-            out.put_text(a, store.object_key_at(id, i), a.concat(store.as_string(val_id), ""))
             i = i + 1
         }
         return ExpectedStrMap{ .actual_json_type = "object", .is_null = false, .valid = true, .value = out }

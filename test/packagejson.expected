@@ -57,3 +57,47 @@
   versionPaths exists=false ver=""
 === invalid json
   parseable=false
+=== null root
+  parseable=true
+  name: present=false valid=false null=false actual= val=""
+  version: present=false valid=false null=false actual= val=""
+  type: present=false valid=false null=false actual= val=""
+  main: present=false valid=false null=false actual= val=""
+  types: present=false valid=false null=false actual= val=""
+  depsValid=false hasA=false hasB=false hasC=false
+  exports: absent
+  imports: absent
+  contentMapperValid=false
+  trace 6100: 'package.json' does not have a 'typesVersions' field.
+  versionPaths exists=false ver=""
+=== null elements in string collections
+  parseable=true
+  name: present=false valid=false null=false actual= val=""
+  version: present=false valid=false null=false actual= val=""
+  type: present=false valid=false null=false actual= val=""
+  main: present=false valid=false null=false actual= val=""
+  types: present=false valid=false null=false actual= val=""
+  depsValid=true hasA=true hasB=true hasC=false
+  exports: absent
+  imports: absent
+  contentMapperValid=true
+  cm.exec=node, cm.dynamic=false
+  trace 6100: 'package.json' does not have a 'typesVersions' field.
+  versionPaths exists=false ver=""
+=== duplicate keys in dependencies map
+  parseable=true
+  name: present=false valid=false null=false actual= val=""
+  version: present=false valid=false null=false actual= val=""
+  type: present=false valid=false null=false actual= val=""
+  main: present=false valid=false null=false actual= val=""
+  types: present=false valid=false null=false actual= val=""
+  depsValid=false hasA=false hasB=false hasC=false
+  exports: absent
+  imports: absent
+  contentMapperValid=false
+  trace 6100: 'package.json' does not have a 'typesVersions' field.
+  versionPaths exists=false ver=""
+=== unpaired surrogate
+  parseable=false
+=== overflow number
+  parseable=false

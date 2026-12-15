@@ -85,6 +85,26 @@ func main() {
 			name: "invalid json",
 			json: `{bad`,
 		},
+		{
+			name: "null root",
+			json: `null`,
+		},
+		{
+			name: "null elements in string collections",
+			json: `{"dependencies":{"a":null,"b":"1"},"typescript":{"contentMapper":{"exec":["node",null]}}}`,
+		},
+		{
+			name: "duplicate keys in dependencies map",
+			json: `{"dependencies":{"a":"1","a":"2"}}`,
+		},
+		{
+			name: "unpaired surrogate",
+			json: `{"exports":"\ud800"}`,
+		},
+		{
+			name: "overflow number",
+			json: `{"exports":1e400}`,
+		},
 	}
 
 	for _, tc := range cases {

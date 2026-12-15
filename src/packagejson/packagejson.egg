@@ -202,7 +202,16 @@ fn empty_fields(a: Allocator) Fields {
 fn parse(a: Allocator, data: str) ParseFieldsResult {
     var store = jv.new_json_store(a)
     const pr = jv.parse_json(a, &store, data)
-    if (!pr.ok or store.kind(pr.root) != .object) {
+    if (!pr.ok) {
+        store.free(a)
+        return ParseFieldsResult{ .fields = empty_fields(a), .ok = false }
+    }
+    const rk = store.kind(pr.root)
+    if (rk == .null_) {
+        store.free(a)
+        return ParseFieldsResult{ .fields = empty_fields(a), .ok = true }
+    }
+    if (rk != .object) {
         store.free(a)
         return ParseFieldsResult{ .fields = empty_fields(a), .ok = false }
     }

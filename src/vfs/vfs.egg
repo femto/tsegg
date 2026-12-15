@@ -34,6 +34,8 @@ const MemFS = struct {
     files: map.HashMap(Buf(u8), Buf(u8))
     // Canonical key -> original presentation directory path
     dirs: map.HashMap(Buf(u8), Buf(u8))
+    // Canonical symlink path -> original presentation link path
+    symlink_paths: map.HashMap(Buf(u8), Buf(u8))
     // Canonical symlink path -> target rooted path
     symlinks: map.HashMap(Buf(u8), Buf(u8))
 
@@ -41,20 +43,24 @@ const MemFS = struct {
         a.free(self.file_paths)
         a.free(self.files)
         a.free(self.dirs)
+        a.free(self.symlink_paths)
         a.free(self.symlinks)
     }
 
     fn canonical_key(self: MemFS, a: Allocator, p: []u8) Buf(u8) {
         const norm = tspath.normalize_path(a, p)
-        if (self.case_sensitivity == tspath.CASE_SENSITIVE) {
-            return norm
-        }
         defer a.free(norm)
-        return tspath.to_file_name_lower_case(a, norm)
+        const trimmed = tspath.remove_trailing_directory_separator(norm)
+        if (self.case_sensitivity == tspath.CASE_SENSITIVE) {
+            return a.concat(trimmed, "")
+        }
+        return tspath.to_file_name_lower_case(a, trimmed)
     }
 
     fn ensure_dir_chain(inout self: MemFS, a: Allocator, dir: []u8) void {
-        var cur = tspath.normalize_path(a, dir)
+        const norm = tspath.normalize_path(a, dir)
+        var cur = a.concat(tspath.remove_trailing_directory_separator(norm), "")
+        a.free(norm)
         defer a.free(cur)
         while (true) {
             const key = self.canonical_key(a, cur)
@@ -90,17 +96,20 @@ const MemFS = struct {
     }
 
     fn add_symlink(inout self: MemFS, a: Allocator, link_path: []u8, target_path: []u8) void {
-        const norm_link = tspath.normalize_path(a, link_path)
-        defer a.free(norm_link)
+        const norm_link_raw = tspath.normalize_path(a, link_path)
+        defer a.free(norm_link_raw)
+        const norm_link = tspath.remove_trailing_directory_separator(norm_link_raw)
         const dir = tspath.get_directory_path(a, norm_link)
         defer a.free(dir)
         if (@len(dir) > 0) {
             self.ensure_dir_chain(a, dir)
         }
-        const norm_target = tspath.normalize_path(a, target_path)
-        defer a.free(norm_target)
+        const norm_target_raw = tspath.normalize_path(a, target_path)
+        defer a.free(norm_target_raw)
+        const norm_target = tspath.remove_trailing_directory_separator(norm_target_raw)
         const key = self.canonical_key(a, norm_link)
         defer a.free(key)
+        self.symlink_paths.put_text(a, key, a.concat(norm_link, ""))
         self.symlinks.put_text(a, key, a.concat(norm_target, ""))
     }
 
@@ -242,6 +251,48 @@ const MemFS = struct {
             i = i + 1
         }
 
+        i = 0
+        while (i < @len(self.symlink_paths.entries)) {
+            const lp = self.symlink_paths.entries[i].val[0..]
+            const parent = tspath.get_directory_path(a, lp)
+            if (@len(parent) < @len(lp)) {
+                const pkey = self.canonical_key(a, parent)
+                if (strings.compare(pkey, dir_key) == 0) {
+                    const base = tspath.get_base_file_name(a, lp)
+                    if (@len(base) > 0) {
+                        const target_rp = self.realpath(a, lp)
+                        const tkey = self.canonical_key(a, target_rp)
+                        a.free(target_rp)
+                        if (self.files.contains_text(tkey)) {
+                            entries.symlinks.put_text(a, base, true)
+                            if (!seen_files.contains_text(base)) {
+                                seen_files.put_text(a, base, true)
+                                a.push(&entries.files, base)
+                            } else {
+                                a.free(base)
+                            }
+                        } else if (self.dirs.contains_text(tkey)) {
+                            entries.symlinks.put_text(a, base, true)
+                            if (!seen_dirs.contains_text(base)) {
+                                seen_dirs.put_text(a, base, true)
+                                a.push(&entries.directories, base)
+                            } else {
+                                a.free(base)
+                            }
+                        } else {
+                            a.free(base)
+                        }
+                        a.free(tkey)
+                    } else {
+                        a.free(base)
+                    }
+                }
+                a.free(pkey)
+            }
+            a.free(parent)
+            i = i + 1
+        }
+
         sort_bufs(a, &entries.files)
         sort_bufs(a, &entries.directories)
         return entries
@@ -254,6 +305,7 @@ fn new_mem_fs(case_sensitivity: tspath.CaseSensitivity) MemFS {
         .file_paths = map.HashMap(Buf(u8), Buf(u8)).init(),
         .files = map.HashMap(Buf(u8), Buf(u8)).init(),
         .dirs = map.HashMap(Buf(u8), Buf(u8)).init(),
+        .symlink_paths = map.HashMap(Buf(u8), Buf(u8)).init(),
         .symlinks = map.HashMap(Buf(u8), Buf(u8)).init(),
     }
 }

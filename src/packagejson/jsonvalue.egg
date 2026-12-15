@@ -41,6 +41,7 @@ const JsonNode = struct {
     str_idx: u32 // index into JsonStore.strings
     num_val: f64
     bool_val: bool
+    has_duplicate_keys: bool
     arr_idx: u32 // index into JsonStore.arrays
     obj_idx: u32 // index into JsonStore.objects
 }
@@ -164,21 +165,28 @@ const JsonStore = struct {
         return JSON_VALUE_ID_NONE
     }
 
+    fn object_has_duplicate_keys(self: JsonStore, id: JsonValueId) bool {
+        if (self.kind(id) != .object) {
+            return false
+        }
+        return self.nodes[@as(i64, @as(u32, id))].has_duplicate_keys
+    }
+
     fn new_null(inout self: JsonStore, a: Allocator) JsonValueId {
         const id = @as(JsonValueId, @as(u32, @len(self.nodes)))
-        a.push(&self.nodes, JsonNode{ .kind = .null_, .str_idx = 0, .num_val = 0.0, .bool_val = false, .arr_idx = 0, .obj_idx = 0 })
+        a.push(&self.nodes, JsonNode{ .kind = .null_, .str_idx = 0, .num_val = 0.0, .bool_val = false, .has_duplicate_keys = false, .arr_idx = 0, .obj_idx = 0 })
         return id
     }
 
     fn new_bool(inout self: JsonStore, a: Allocator, v: bool) JsonValueId {
         const id = @as(JsonValueId, @as(u32, @len(self.nodes)))
-        a.push(&self.nodes, JsonNode{ .kind = .boolean, .str_idx = 0, .num_val = 0.0, .bool_val = v, .arr_idx = 0, .obj_idx = 0 })
+        a.push(&self.nodes, JsonNode{ .kind = .boolean, .str_idx = 0, .num_val = 0.0, .bool_val = v, .has_duplicate_keys = false, .arr_idx = 0, .obj_idx = 0 })
         return id
     }
 
     fn new_number(inout self: JsonStore, a: Allocator, v: f64) JsonValueId {
         const id = @as(JsonValueId, @as(u32, @len(self.nodes)))
-        a.push(&self.nodes, JsonNode{ .kind = .number, .str_idx = 0, .num_val = v, .bool_val = false, .arr_idx = 0, .obj_idx = 0 })
+        a.push(&self.nodes, JsonNode{ .kind = .number, .str_idx = 0, .num_val = v, .bool_val = false, .has_duplicate_keys = false, .arr_idx = 0, .obj_idx = 0 })
         return id
     }
 
@@ -186,7 +194,7 @@ const JsonStore = struct {
         const sidx = @as(u32, @len(self.strings))
         a.push(&self.strings, s)
         const id = @as(JsonValueId, @as(u32, @len(self.nodes)))
-        a.push(&self.nodes, JsonNode{ .kind = .string, .str_idx = sidx, .num_val = 0.0, .bool_val = false, .arr_idx = 0, .obj_idx = 0 })
+        a.push(&self.nodes, JsonNode{ .kind = .string, .str_idx = sidx, .num_val = 0.0, .bool_val = false, .has_duplicate_keys = false, .arr_idx = 0, .obj_idx = 0 })
         return id
     }
 
@@ -194,15 +202,15 @@ const JsonStore = struct {
         const aidx = @as(u32, @len(self.arrays))
         a.push(&self.arrays, items)
         const id = @as(JsonValueId, @as(u32, @len(self.nodes)))
-        a.push(&self.nodes, JsonNode{ .kind = .array, .str_idx = 0, .num_val = 0.0, .bool_val = false, .arr_idx = aidx, .obj_idx = 0 })
+        a.push(&self.nodes, JsonNode{ .kind = .array, .str_idx = 0, .num_val = 0.0, .bool_val = false, .has_duplicate_keys = false, .arr_idx = aidx, .obj_idx = 0 })
         return id
     }
 
-    fn new_object(inout self: JsonStore, a: Allocator, sink entries: Buf(JsonObjectEntry)) JsonValueId {
+    fn new_object(inout self: JsonStore, a: Allocator, sink entries: Buf(JsonObjectEntry), has_dup: bool) JsonValueId {
         const oidx = @as(u32, @len(self.objects))
         a.push(&self.objects, entries)
         const id = @as(JsonValueId, @as(u32, @len(self.nodes)))
-        a.push(&self.nodes, JsonNode{ .kind = .object, .str_idx = 0, .num_val = 0.0, .bool_val = false, .arr_idx = 0, .obj_idx = oidx })
+        a.push(&self.nodes, JsonNode{ .kind = .object, .str_idx = 0, .num_val = 0.0, .bool_val = false, .has_duplicate_keys = has_dup, .arr_idx = 0, .obj_idx = oidx })
         return id
     }
 }
@@ -215,7 +223,7 @@ fn new_json_store(a: Allocator) JsonStore {
         .objects = .empty,
     }
     // Index 0 is JSON_VALUE_ID_NONE (.not_present).
-    a.push(&st.nodes, JsonNode{ .kind = .not_present, .str_idx = 0, .num_val = 0.0, .bool_val = false, .arr_idx = 0, .obj_idx = 0 })
+    a.push(&st.nodes, JsonNode{ .kind = .not_present, .str_idx = 0, .num_val = 0.0, .bool_val = false, .has_duplicate_keys = false, .arr_idx = 0, .obj_idx = 0 })
     return st
 }
 
@@ -364,22 +372,22 @@ const JsonParser = struct {
                     if (!p.ok) {
                         return out
                     }
-                    if (u1 >= 0xD800 and u1 <= 0xDBFF and p.pos + 6 <= n and p.data[p.pos] == '\\' and p.data[p.pos + 1] == 'u') {
-                        const saved = p.pos
-                        p.pos = p.pos + 2
-                        const u2 = p.parse_hex4()
-                        if (!p.ok) {
+                    if (u1 >= 0xD800 and u1 <= 0xDBFF) {
+                        if (p.pos + 6 > n or p.data[p.pos] != '\\' or p.data[p.pos + 1] != 'u') {
+                            p.ok = false
                             return out
                         }
-                        if (u2 >= 0xDC00 and u2 <= 0xDFFF) {
-                            const cp = 0x10000 + ((u1 - 0xD800) << 10) + (u2 - 0xDC00)
-                            su.append_utf8_rune(p.a, &out, cp)
-                        } else {
-                            p.pos = saved
-                            su.append_utf8_rune(p.a, &out, 0xFFFD)
+                        p.pos = p.pos + 2
+                        const u2 = p.parse_hex4()
+                        if (!p.ok or u2 < 0xDC00 or u2 > 0xDFFF) {
+                            p.ok = false
+                            return out
                         }
-                    } else if (u1 >= 0xD800 and u1 <= 0xDFFF) {
-                        su.append_utf8_rune(p.a, &out, 0xFFFD)
+                        const cp = 0x10000 + ((u1 - 0xD800) << 10) + (u2 - 0xDC00)
+                        su.append_utf8_rune(p.a, &out, cp)
+                    } else if (u1 >= 0xDC00 and u1 <= 0xDFFF) {
+                        p.ok = false
+                        return out
                     } else {
                         su.append_utf8_rune(p.a, &out, u1)
                     }
@@ -387,6 +395,14 @@ const JsonParser = struct {
                     p.ok = false
                     return out
                 }
+            } else if (c >= 0x80) {
+                const d = su.decode_rune(p.data[p.pos..])
+                if (d.size == 0 or (d.r == 0xFFFD and d.size == 1)) {
+                    p.ok = false
+                    return out
+                }
+                p.a.append_str(&out, p.data[p.pos..p.pos + d.size])
+                p.pos = p.pos + d.size
             } else {
                 p.a.push(&out, c)
                 p.pos = p.pos + 1
@@ -441,6 +457,10 @@ const JsonParser = struct {
             }
         }
         const num = jsnum_str.from_string(p.a, p.data[start..p.pos])
+        if (num.is_nan() or num.is_inf()) {
+            p.ok = false
+            return JSON_VALUE_ID_NONE
+        }
         return store.new_number(p.a, @as(f64, num))
     }
 
@@ -483,10 +503,11 @@ const JsonParser = struct {
     fn parse_object(inout p: JsonParser, inout store: JsonStore) JsonValueId {
         p.pos = p.pos + 1 // skip '{'
         var entries: Buf(JsonObjectEntry) = .empty
+        var has_dup = false
         p.skip_ws()
         if (p.pos < @len(p.data) and p.data[p.pos] == '}') {
             p.pos = p.pos + 1
-            return store.new_object(p.a, entries)
+            return store.new_object(p.a, entries, false)
         }
         while (true) {
             p.skip_ws()
@@ -521,6 +542,7 @@ const JsonParser = struct {
                 i = i + 1
             }
             if (found_idx >= 0) {
+                has_dup = true
                 p.a.free(key)
                 entries[found_idx].val = val
             } else {
@@ -534,7 +556,7 @@ const JsonParser = struct {
             }
             if (p.data[p.pos] == '}') {
                 p.pos = p.pos + 1
-                return store.new_object(p.a, entries)
+                return store.new_object(p.a, entries, has_dup)
             }
             if (p.data[p.pos] != ',') {
                 p.a.free(entries)

@@ -122,6 +122,22 @@ fn main(io: Io, a: Allocator) void {
             .name = "overflow number",
             .json = "{\"exports\":1e400}",
         },
+        PkgCase{
+            .name = "valid unicode escapes and surrogate pair",
+            .json = "{\"name\":\"hi \\u0041 \\ud83d\\ude00\"}",
+        },
+        PkgCase{
+            .name = "repeated root dependencies and scalar",
+            .json = "{\"name\":\"first\",\"name\":123,\"dependencies\":{\"a\":\"1\"},\"dependencies\":{\"b\":\"2\"}}",
+        },
+        PkgCase{
+            .name = "duplicate keys inside contentMapper",
+            .json = "{\"typescript\":{\"contentMapper\":{\"exec\":[\"first\"],\"exec\":[\"second\"]}}}",
+        },
+        PkgCase{
+            .name = "duplicate keys inside typescript object",
+            .json = "{\"typescript\":{\"contentMapper\":{\"exec\":[\"a\"]},\"contentMapper\":{\"exec\":[\"b\"]}}}",
+        },
     }
 
     for (cases) |tc| {
@@ -172,6 +188,15 @@ fn main(io: Io, a: Allocator) void {
         a.append_str(&l, " hasC=")
         append_bool(a, &l, pj.fields.deps.has_dependency("c"))
         io.print(l)
+        if (pj.fields.deps.dependencies.is_valid()) {
+            if (pj.fields.deps.dependencies.value.find_text("a")) |idx| {
+                a.resize(&l, 0, 0)
+                a.append_str(&l, "  depA=\"")
+                a.append_str(&l, pj.fields.deps.dependencies.value.entries[idx].val[0..])
+                a.append_str(&l, "\"")
+                io.print(l)
+            }
+        }
 
         a.resize(&l, 0, 0)
         a.append_str(&l, "  exports: ")
@@ -184,7 +209,9 @@ fn main(io: Io, a: Allocator) void {
         io.print(l)
 
         a.resize(&l, 0, 0)
-        a.append_str(&l, "  contentMapperValid=")
+        a.append_str(&l, "  contentMapperPresent=")
+        append_bool(a, &l, pj.fields.content_mapper.is_present())
+        a.append_str(&l, " contentMapperValid=")
         append_bool(a, &l, pj.fields.content_mapper.is_valid())
         io.print(l)
 

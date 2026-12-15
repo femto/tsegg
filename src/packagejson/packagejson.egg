@@ -3,6 +3,7 @@ uses alloc
 
 const jv = @import("jsonvalue.egg")
 const exp = @import("expected.egg")
+const strings = @import("../go/strings.egg")
 
 const HeaderFields = struct {
     name: exp.ExpectedStr
@@ -113,38 +114,33 @@ fn empty_expected_content_mapper() ExpectedContentMapper {
     }
 }
 
-fn parse_expected_content_mapper(a: Allocator, store: jv.JsonStore, id: jv.JsonValueId) ExpectedContentMapper {
+fn apply_expected_content_mapper(a: Allocator, inout e: ExpectedContentMapper, store: jv.JsonStore, id: jv.JsonValueId) void {
     const k = store.kind(id)
     if (k == .not_present) {
-        return empty_expected_content_mapper()
+        return
     }
     if (k == .null_) {
-        return ExpectedContentMapper{
-            .actual_json_type = "null",
-            .is_null = true,
-            .valid = false,
-            .value = empty_content_mapper_fields(),
-        }
+        const old = @replace(&e.value, empty_content_mapper_fields())
+        old.free(a)
+        e.actual_json_type = "null"
+        e.is_null = true
+        e.valid = false
+        return
     }
-    if (k == .object) {
-        return ExpectedContentMapper{
-            .actual_json_type = "object",
-            .is_null = false,
-            .valid = true,
-            .value = ContentMapperFields{
-                .exec = exp.parse_expected_str_list(a, store, store.object_get(id, "exec")),
-                .compiler_options = exp.parse_expected_str_list(a, store, store.object_get(id, "compilerOptions")),
-                .dynamic_config = exp.parse_expected_bool(store, store.object_get(id, "dynamicConfig")),
-                .output_extensions = exp.parse_expected_str_map(a, store, store.object_get(id, "outputExtensions")),
-            },
-        }
+    if (k == .object and !store.has_any_duplicate_keys(id)) {
+        exp.apply_expected_str_list(a, &e.value.exec, store, store.object_get(id, "exec"))
+        exp.apply_expected_str_list(a, &e.value.compiler_options, store, store.object_get(id, "compilerOptions"))
+        exp.apply_expected_bool(&e.value.dynamic_config, store, store.object_get(id, "dynamicConfig"))
+        exp.apply_expected_str_map(a, &e.value.output_extensions, store, store.object_get(id, "outputExtensions"))
+        e.valid = true
     }
-    return ExpectedContentMapper{
-        .actual_json_type = jv.json_value_type_string(k),
-        .is_null = false,
-        .valid = false,
-        .value = empty_content_mapper_fields(),
-    }
+    e.actual_json_type = jv.json_value_type_string(k)
+}
+
+fn parse_expected_content_mapper(a: Allocator, store: jv.JsonStore, id: jv.JsonValueId) ExpectedContentMapper {
+    var e = empty_expected_content_mapper()
+    apply_expected_content_mapper(a, &e, store, id)
+    return e
 }
 
 const Fields = struct {
@@ -215,32 +211,76 @@ fn parse(a: Allocator, data: str) ParseFieldsResult {
         store.free(a)
         return ParseFieldsResult{ .fields = empty_fields(a), .ok = false }
     }
-    const root = pr.root
-    const header = HeaderFields{
-        .name = exp.parse_expected_str(a, store, store.object_get(root, "name")),
-        .version = exp.parse_expected_str(a, store, store.object_get(root, "version")),
-        .type_ = exp.parse_expected_str(a, store, store.object_get(root, "type")),
+    var header = HeaderFields{
+        .name = exp.empty_expected_str(),
+        .version = exp.empty_expected_str(),
+        .type_ = exp.empty_expected_str(),
     }
-    const paths = PathFields{
-        .tsconfig = exp.parse_expected_str(a, store, store.object_get(root, "tsconfig")),
-        .main = exp.parse_expected_str(a, store, store.object_get(root, "main")),
-        .types = exp.parse_expected_str(a, store, store.object_get(root, "types")),
-        .typings = exp.parse_expected_str(a, store, store.object_get(root, "typings")),
-        .types_versions = store.object_get(root, "typesVersions"),
-        .imports = store.object_get(root, "imports"),
-        .exports = store.object_get(root, "exports"),
+    var paths = PathFields{
+        .tsconfig = exp.empty_expected_str(),
+        .main = exp.empty_expected_str(),
+        .types = exp.empty_expected_str(),
+        .typings = exp.empty_expected_str(),
+        .types_versions = jv.JSON_VALUE_ID_NONE,
+        .imports = jv.JSON_VALUE_ID_NONE,
+        .exports = jv.JSON_VALUE_ID_NONE,
     }
-    const deps = DependencyFields{
-        .dependencies = exp.parse_expected_str_map(a, store, store.object_get(root, "dependencies")),
-        .dev_dependencies = exp.parse_expected_str_map(a, store, store.object_get(root, "devDependencies")),
-        .peer_dependencies = exp.parse_expected_str_map(a, store, store.object_get(root, "peerDependencies")),
-        .optional_dependencies = exp.parse_expected_str_map(a, store, store.object_get(root, "optionalDependencies")),
+    var deps = DependencyFields{
+        .dependencies = exp.empty_expected_str_map(),
+        .dev_dependencies = exp.empty_expected_str_map(),
+        .peer_dependencies = exp.empty_expected_str_map(),
+        .optional_dependencies = exp.empty_expected_str_map(),
     }
-    const ts_id = store.object_get(root, "typescript")
-    const cm = if (store.kind(ts_id) == .object)
-        parse_expected_content_mapper(a, store, store.object_get(ts_id, "contentMapper"))
-    else
-        empty_expected_content_mapper()
+    var ts_cm = empty_expected_content_mapper()
+
+    // Decode root fields sequentially to match Go json.Unmarshal(..., json.AllowDuplicateNames(true)).
+    const n = store.raw_root_len()
+    var i: i64 = 0
+    while (i < n) {
+        const key = store.raw_root_key_at(i)
+        const val = store.raw_root_val_at(i)
+        if (strings.compare(key, "name") == 0) {
+            exp.apply_expected_str(a, &header.name, store, val)
+        } else if (strings.compare(key, "version") == 0) {
+            exp.apply_expected_str(a, &header.version, store, val)
+        } else if (strings.compare(key, "type") == 0) {
+            exp.apply_expected_str(a, &header.type_, store, val)
+        } else if (strings.compare(key, "tsconfig") == 0) {
+            exp.apply_expected_str(a, &paths.tsconfig, store, val)
+        } else if (strings.compare(key, "main") == 0) {
+            exp.apply_expected_str(a, &paths.main, store, val)
+        } else if (strings.compare(key, "types") == 0) {
+            exp.apply_expected_str(a, &paths.types, store, val)
+        } else if (strings.compare(key, "typings") == 0) {
+            exp.apply_expected_str(a, &paths.typings, store, val)
+        } else if (strings.compare(key, "typesVersions") == 0) {
+            paths.types_versions = val
+        } else if (strings.compare(key, "imports") == 0) {
+            paths.imports = val
+        } else if (strings.compare(key, "exports") == 0) {
+            paths.exports = val
+        } else if (strings.compare(key, "dependencies") == 0) {
+            exp.apply_expected_str_map(a, &deps.dependencies, store, val)
+        } else if (strings.compare(key, "devDependencies") == 0) {
+            exp.apply_expected_str_map(a, &deps.dev_dependencies, store, val)
+        } else if (strings.compare(key, "peerDependencies") == 0) {
+            exp.apply_expected_str_map(a, &deps.peer_dependencies, store, val)
+        } else if (strings.compare(key, "optionalDependencies") == 0) {
+            exp.apply_expected_str_map(a, &deps.optional_dependencies, store, val)
+        } else if (strings.compare(key, "typescript") == 0) {
+            const tk = store.kind(val)
+            if (tk == .null_) {
+                const old_cm = @replace(&ts_cm, empty_expected_content_mapper())
+                old_cm.free(a)
+            } else if (tk == .object) {
+                const cm_id = store.object_get_before_dup(val, "contentMapper")
+                if (cm_id != jv.JSON_VALUE_ID_NONE and !store.has_any_duplicate_keys(cm_id)) {
+                    apply_expected_content_mapper(a, &ts_cm, store, cm_id)
+                }
+            }
+        }
+        i = i + 1
+    }
 
     return ParseFieldsResult{
         .fields = Fields{
@@ -248,7 +288,7 @@ fn parse(a: Allocator, data: str) ParseFieldsResult {
             .header = header,
             .paths = paths,
             .deps = deps,
-            .content_mapper = cm,
+            .content_mapper = ts_cm,
         },
         .ok = true,
     }

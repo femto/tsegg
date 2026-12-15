@@ -50,7 +50,7 @@ const MemFS = struct {
     fn canonical_key(self: MemFS, a: Allocator, p: []u8) Buf(u8) {
         const norm = tspath.normalize_path(a, p)
         defer a.free(norm)
-        const trimmed = tspath.remove_trailing_directory_separator(norm)
+        const trimmed = trim_non_root_separator(norm)
         if (self.case_sensitivity == tspath.CASE_SENSITIVE) {
             return a.concat(trimmed, "")
         }
@@ -59,7 +59,7 @@ const MemFS = struct {
 
     fn ensure_dir_chain(inout self: MemFS, a: Allocator, dir: []u8) void {
         const norm = tspath.normalize_path(a, dir)
-        var cur = a.concat(tspath.remove_trailing_directory_separator(norm), "")
+        var cur = a.concat(trim_non_root_separator(norm), "")
         a.free(norm)
         defer a.free(cur)
         while (true) {
@@ -98,7 +98,7 @@ const MemFS = struct {
     fn add_symlink(inout self: MemFS, a: Allocator, link_path: []u8, target_path: []u8) void {
         const norm_link_raw = tspath.normalize_path(a, link_path)
         defer a.free(norm_link_raw)
-        const norm_link = tspath.remove_trailing_directory_separator(norm_link_raw)
+        const norm_link = trim_non_root_separator(norm_link_raw)
         const dir = tspath.get_directory_path(a, norm_link)
         defer a.free(dir)
         if (@len(dir) > 0) {
@@ -106,7 +106,7 @@ const MemFS = struct {
         }
         const norm_target_raw = tspath.normalize_path(a, target_path)
         defer a.free(norm_target_raw)
-        const norm_target = tspath.remove_trailing_directory_separator(norm_target_raw)
+        const norm_target = trim_non_root_separator(norm_target_raw)
         const key = self.canonical_key(a, norm_link)
         defer a.free(key)
         self.symlink_paths.put_text(a, key, a.concat(norm_link, ""))
@@ -297,6 +297,14 @@ const MemFS = struct {
         sort_bufs(a, &entries.directories)
         return entries
     }
+}
+
+fn trim_non_root_separator(p: []u8) []u8 from p {
+    const root_len = tspath.get_root_length(p)
+    if (@len(p) > root_len and p[@len(p) - 1] == '/') {
+        return p[0..@len(p) - 1]
+    }
+    return p
 }
 
 fn new_mem_fs(case_sensitivity: tspath.CaseSensitivity) MemFS {

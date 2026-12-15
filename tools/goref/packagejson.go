@@ -105,6 +105,22 @@ func main() {
 			name: "overflow number",
 			json: `{"exports":1e400}`,
 		},
+		{
+			name: "valid unicode escapes and surrogate pair",
+			json: `{"name":"hi \u0041 \ud83d\ude00"}`,
+		},
+		{
+			name: "repeated root dependencies and scalar",
+			json: `{"name":"first","name":123,"dependencies":{"a":"1"},"dependencies":{"b":"2"}}`,
+		},
+		{
+			name: "duplicate keys inside contentMapper",
+			json: `{"typescript":{"contentMapper":{"exec":["first"],"exec":["second"]}}}`,
+		},
+		{
+			name: "duplicate keys inside typescript object",
+			json: `{"typescript":{"contentMapper":{"exec":["a"]},"contentMapper":{"exec":["b"]}}}`,
+		},
 	}
 
 	for _, tc := range cases {
@@ -123,9 +139,15 @@ func main() {
 		fmt.Printf("  types: %s\n", fmtExpStr(pj.Types))
 		fmt.Printf("  depsValid=%v hasA=%v hasB=%v hasC=%v\n",
 			pj.Dependencies.IsValid(), pj.HasDependency("a"), pj.HasDependency("b"), pj.HasDependency("c"))
+		if deps, ok := pj.Dependencies.GetValue(); ok {
+			if va, okA := deps["a"]; okA {
+				fmt.Printf("  depA=%q\n", va)
+			}
+		}
 		fmt.Printf("  exports: %s\n", fmtExportsKind(pj.Exports))
 		fmt.Printf("  imports: %s\n", fmtExportsKind(pj.Imports))
-		fmt.Printf("  contentMapperValid=%v\n", pj.ContentMapper.IsValid())
+		fmt.Printf("  contentMapperPresent=%v contentMapperValid=%v\n",
+			pj.ContentMapper.IsPresent(), pj.ContentMapper.IsValid())
 		if cm, ok := pj.ContentMapper.GetValue(); ok {
 			fmt.Printf("  cm.exec=%v cm.dynamic=%v\n", strings.Join(cm.Exec.Value, ","), cm.DynamicConfig.Value)
 		}

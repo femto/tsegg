@@ -1,0 +1,424 @@
+// Resolution candidate, 3-state Resolved result, Tracer, and helper functions
+// ported from tsc/internal/module/resolver.go.
+uses alloc
+
+const co = @import("../core/compileroptions.egg")
+const mk = @import("../core/modulekind.egg")
+const ts = @import("../core/tristate.egg")
+const diagnostics = @import("../diagnostics/diagnostics.egg")
+const strings = @import("../go/strings.egg")
+const tspath = @import("../tspath/path.egg")
+const ext = @import("../tspath/extension.egg")
+const types = @import("types.egg")
+
+// Mirrors Go's *resolved:
+//   stop == false                  -> continueSearching() (Go nil)
+//   stop == true && len(path) == 0 -> unresolved()        (Go &resolved{})
+//   stop == true && len(path) > 0  -> isResolved()        (Go &resolved{path: ...})
+const Resolved = struct {
+    stop: bool
+    path: Buf(u8)
+    extension: Buf(u8)
+    package_id: types.PackageId
+    original_path: Buf(u8)
+    resolved_using_ts_extension: bool
+    resolved_using_extra_extensions: bool
+
+    fn free(sink self: Resolved, a: Allocator) void {
+        a.free(self.path)
+        a.free(self.extension)
+        self.package_id.free(a)
+        a.free(self.original_path)
+    }
+
+    fn should_continue_searching(self: Resolved) bool {
+        return !self.stop
+    }
+
+    fn is_resolved(self: Resolved) bool {
+        return self.stop and @len(self.path) != 0
+    }
+}
+
+fn continue_searching() Resolved {
+    return Resolved{
+        .stop = false,
+        .path = .empty,
+        .extension = .empty,
+        .package_id = types.empty_package_id(),
+        .original_path = .empty,
+        .resolved_using_ts_extension = false,
+        .resolved_using_extra_extensions = false,
+    }
+}
+
+fn unresolved() Resolved {
+    return Resolved{
+        .stop = true,
+        .path = .empty,
+        .extension = .empty,
+        .package_id = types.empty_package_id(),
+        .original_path = .empty,
+        .resolved_using_ts_extension = false,
+        .resolved_using_extra_extensions = false,
+    }
+}
+
+fn resolved_file(a: Allocator, path: []u8, extension: []u8, using_ts_ext: bool, using_extra_ext: bool) Resolved {
+    return Resolved{
+        .stop = true,
+        .path = a.concat(path, ""),
+        .extension = a.concat(extension, ""),
+        .package_id = types.empty_package_id(),
+        .original_path = .empty,
+        .resolved_using_ts_extension = using_ts_ext,
+        .resolved_using_extra_extensions = using_extra_ext,
+    }
+}
+
+const SplitExtResult = struct {
+    extensionless: Buf(u8)
+    extension: Buf(u8)
+
+    fn free(sink self: SplitExtResult, a: Allocator) void {
+        a.free(self.extensionless)
+        a.free(self.extension)
+    }
+}
+
+const ResolutionCandidate = struct {
+    path: Buf(u8)
+    directory_path: Buf(u8)
+    directory_only: bool
+
+    fn free(sink self: ResolutionCandidate, a: Allocator) void {
+        a.free(self.path)
+        a.free(self.directory_path)
+    }
+
+    fn as_string(self: ResolutionCandidate, a: Allocator) Buf(u8) {
+        if (self.directory_only) {
+            return tspath.ensure_trailing_directory_separator(a, self.path)
+        }
+        return a.concat(self.path, "")
+    }
+
+    fn as_directory_path(self: ResolutionCandidate) []u8 from self {
+        if (@len(self.directory_path) != 0) {
+            return self.directory_path[0..]
+        }
+        return self.path[0..]
+    }
+
+    fn directory(self: ResolutionCandidate) []u8 from self {
+        return tspath.get_directory_path_from_normalized(self.path)
+    }
+
+    fn has_trailing_directory_separator(self: ResolutionCandidate) bool {
+        return self.directory_only
+    }
+
+    fn has_directory_prefix(self: ResolutionCandidate, a: Allocator, dir: []u8) bool {
+        if (!tspath.contains_path(a, dir, self.path, tspath.CASE_SENSITIVE)) {
+            return false
+        }
+        const rel = tspath.get_relative_path_from_directory(a, dir, self.path, tspath.CASE_SENSITIVE)
+        defer a.free(rel)
+        return @len(rel) != 0 or self.directory_only
+    }
+
+    fn relative_to_directory(self: ResolutionCandidate, a: Allocator, dir: []u8) Buf(u8) {
+        const rel = tspath.get_relative_path_from_directory(a, dir, self.path, tspath.CASE_SENSITIVE)
+        if (self.directory_only) {
+            defer a.free(rel)
+            return tspath.ensure_trailing_directory_separator(a, rel)
+        }
+        return rel
+    }
+
+    fn split_extension(self: ResolutionCandidate, a: Allocator, extra_extensions: []Buf(u8)) SplitExtResult {
+        const p = self.path[0..]
+        const known = ext.try_get_extension_from_path(p)
+        const without_known = ext.remove_file_extension(p)
+        if (@len(without_known) != @len(p)) {
+            return SplitExtResult{
+                .extensionless = a.concat(without_known, ""),
+                .extension = a.concat(known, ""),
+            }
+        }
+        // Check extra_extensions for longest matching suffix (case-sensitive).
+        var best_len: i64 = 0
+        var i: i64 = 0
+        while (i < @len(extra_extensions)) {
+            const ee = extra_extensions[i][0..]
+            if (@len(ee) > best_len and strings.has_suffix(p, ee)) {
+                best_len = @len(ee)
+            }
+            i = i + 1
+        }
+        if (best_len > 0) {
+            return SplitExtResult{
+                .extensionless = a.concat(p[0..@len(p) - best_len], ""),
+                .extension = a.concat(p[@len(p) - best_len..], ""),
+            }
+        }
+        const last_dot = strings.last_index(p, ".")
+        if (last_dot >= 0) {
+            return SplitExtResult{
+                .extensionless = a.concat(p[0..last_dot], ""),
+                .extension = a.concat(p[last_dot..], ""),
+            }
+        }
+        return SplitExtResult{
+            .extensionless = a.concat(p, ""),
+            .extension = .empty,
+        }
+    }
+}
+
+fn empty_candidate() ResolutionCandidate {
+    return ResolutionCandidate{ .path = .empty, .directory_path = .empty, .directory_only = false }
+}
+
+fn trim_non_root_sep(p: []u8) []u8 from p {
+    const root_len = tspath.get_root_length(p)
+    if (@len(p) > root_len and p[@len(p) - 1] == '/') {
+        return p[0..@len(p) - 1]
+    }
+    return p
+}
+
+fn candidate_from_normalized(a: Allocator, p: []u8) ResolutionCandidate {
+    const dir_only = tspath.has_trailing_directory_separator(p)
+    const clean = if (dir_only) trim_non_root_sep(p) else p
+    return ResolutionCandidate{
+        .path = a.concat(clean, ""),
+        .directory_path = .empty,
+        .directory_only = dir_only,
+    }
+}
+
+fn candidate_from_file_name(a: Allocator, file_name: []u8) ResolutionCandidate {
+    return ResolutionCandidate{
+        .path = a.concat(file_name, ""),
+        .directory_path = .empty,
+        .directory_only = false,
+    }
+}
+
+fn candidate_from_directory_path(a: Allocator, directory: []u8, p: []u8) ResolutionCandidate {
+    const dir_only = tspath.has_trailing_directory_separator(p)
+    const resolved = tspath.resolve_path_without_trailing_directory_separator(a, directory, [_][]u8{ p }[0..])
+    return ResolutionCandidate{
+        .path = resolved,
+        .directory_path = .empty,
+        .directory_only = dir_only,
+    }
+}
+
+fn normalize_path_for_cjs_resolution(a: Allocator, containing_directory: []u8, module_name: []u8) ResolutionCandidate {
+    var trimmed_end = @len(module_name)
+    while (trimmed_end > 0 and (module_name[trimmed_end - 1] == '/' or module_name[trimmed_end - 1] == '\\')) {
+        trimmed_end = trimmed_end - 1
+    }
+    const trimmed = module_name[0..trimmed_end]
+    var last_sep: i64 = -1
+    var i = @len(trimmed) - 1
+    while (i >= 0) {
+        if (trimmed[i] == '/' or trimmed[i] == '\\') {
+            last_sep = i
+            break
+        }
+        i = i - 1
+    }
+    const last_part = trimmed[last_sep + 1..]
+    var cand = candidate_from_directory_path(a, containing_directory, module_name)
+    const dir_only = trimmed_end != @len(module_name) or
+        strings.compare(last_part, ".") == 0 or
+        strings.compare(last_part, "..") == 0 or
+        tspath.has_trailing_directory_separator(cand.path)
+    cand.directory_only = dir_only
+    return cand
+}
+
+const Tracer = struct {
+    enabled: bool
+    traces: Buf(types.DiagAndArgs)
+
+    fn free(sink self: Tracer, a: Allocator) void {
+        a.free(self.traces)
+    }
+
+    fn write0(inout self: Tracer, a: Allocator, msg: diagnostics.Message) void {
+        if (!self.enabled) {
+            return
+        }
+        a.push(&self.traces, types.DiagAndArgs{ .message = msg, .args = .empty })
+    }
+
+    fn write1(inout self: Tracer, a: Allocator, msg: diagnostics.Message, a0: []u8) void {
+        if (!self.enabled) {
+            return
+        }
+        var args: Buf(Buf(u8)) = .empty
+        a.push(&args, a.concat(a0, ""))
+        a.push(&self.traces, types.DiagAndArgs{ .message = msg, .args = args })
+    }
+
+    fn write2(inout self: Tracer, a: Allocator, msg: diagnostics.Message, a0: []u8, a1: []u8) void {
+        if (!self.enabled) {
+            return
+        }
+        var args: Buf(Buf(u8)) = .empty
+        a.push(&args, a.concat(a0, ""))
+        a.push(&args, a.concat(a1, ""))
+        a.push(&self.traces, types.DiagAndArgs{ .message = msg, .args = args })
+    }
+
+    fn write3(inout self: Tracer, a: Allocator, msg: diagnostics.Message, a0: []u8, a1: []u8, a2: []u8) void {
+        if (!self.enabled) {
+            return
+        }
+        var args: Buf(Buf(u8)) = .empty
+        a.push(&args, a.concat(a0, ""))
+        a.push(&args, a.concat(a1, ""))
+        a.push(&args, a.concat(a2, ""))
+        a.push(&self.traces, types.DiagAndArgs{ .message = msg, .args = args })
+    }
+
+    fn write4(inout self: Tracer, a: Allocator, msg: diagnostics.Message, a0: []u8, a1: []u8, a2: []u8, a3: []u8) void {
+        if (!self.enabled) {
+            return
+        }
+        var args: Buf(Buf(u8)) = .empty
+        a.push(&args, a.concat(a0, ""))
+        a.push(&args, a.concat(a1, ""))
+        a.push(&args, a.concat(a2, ""))
+        a.push(&args, a.concat(a3, ""))
+        a.push(&self.traces, types.DiagAndArgs{ .message = msg, .args = args })
+    }
+}
+
+fn new_tracer(enabled: bool) Tracer {
+    return Tracer{ .enabled = enabled, .traces = .empty }
+}
+
+fn get_conditions(a: Allocator, options: co.CompilerOptions, path_options: co.CompilerPathOptions, resolution_mode: mk.ResolutionMode) Buf(Buf(u8)) {
+    const mod_res = options.get_module_resolution_kind()
+    var mode = resolution_mode
+    if (mode == mk.RESOLUTION_MODE_NONE and mod_res == co.MODULE_RESOLUTION_KIND_BUNDLER) {
+        mode = mk.RESOLUTION_MODE_ESM
+    }
+    var conds: Buf(Buf(u8)) = .empty
+    if (mode == mk.RESOLUTION_MODE_ESM) {
+        a.push(&conds, a.concat("import", ""))
+    } else {
+        a.push(&conds, a.concat("require", ""))
+    }
+    if (options.no_dts_resolution != ts.TS_TRUE) {
+        a.push(&conds, a.concat("types", ""))
+    }
+    if (mod_res != co.MODULE_RESOLUTION_KIND_BUNDLER) {
+        a.push(&conds, a.concat("node", ""))
+    }
+    var i: i64 = 0
+    while (i < @len(path_options.custom_conditions)) {
+        a.push(&conds, a.concat(path_options.custom_conditions[i], ""))
+        i = i + 1
+    }
+    return conds
+}
+
+fn get_node_resolution_features(options: co.CompilerOptions) types.NodeResolutionFeatures {
+    var features = types.NODE_RESOLUTION_FEATURES_NONE
+    const mod_res = options.get_module_resolution_kind()
+    if (mod_res == co.MODULE_RESOLUTION_KIND_NODE16) {
+        features = types.NODE_RESOLUTION_FEATURES_NODE16_DEFAULT
+    } else if (mod_res == co.MODULE_RESOLUTION_KIND_NODE_NEXT) {
+        features = types.NODE_RESOLUTION_FEATURES_NODE_NEXT_DEFAULT
+    } else if (mod_res == co.MODULE_RESOLUTION_KIND_BUNDLER) {
+        features = types.NODE_RESOLUTION_FEATURES_BUNDLER_DEFAULT
+    }
+    if (options.resolve_package_json_exports == ts.TS_TRUE) {
+        features = @as(types.NodeResolutionFeatures, @as(i32, features) | @as(i32, types.NODE_RESOLUTION_FEATURES_EXPORTS))
+    } else if (options.resolve_package_json_exports == ts.TS_FALSE) {
+        features = @as(types.NodeResolutionFeatures, @as(i32, features) & ~@as(i32, types.NODE_RESOLUTION_FEATURES_EXPORTS))
+    }
+    if (options.resolve_package_json_imports == ts.TS_TRUE) {
+        features = @as(types.NodeResolutionFeatures, @as(i32, features) | @as(i32, types.NODE_RESOLUTION_FEATURES_IMPORTS))
+    } else if (options.resolve_package_json_imports == ts.TS_FALSE) {
+        features = @as(types.NodeResolutionFeatures, @as(i32, features) & ~@as(i32, types.NODE_RESOLUTION_FEATURES_IMPORTS))
+    }
+    return features
+}
+
+fn matches_pattern_with_trailer(target: []u8, name: []u8) bool {
+    if (strings.has_suffix(target, "*")) {
+        return false
+    }
+    const star = strings.index(target, "*")
+    if (star == -1) {
+        return false
+    }
+    const before = target[0..star]
+    const after = target[star + 1..]
+    return strings.has_prefix(name, before) and strings.has_suffix(name, after)
+}
+
+fn extension_is_ok(exts: types.Extensions, e: []u8) bool {
+    if (types.extensions_has(exts, types.EXTENSIONS_JAVA_SCRIPT) and
+        (strings.compare(e, ext.EXTENSION_JS) == 0 or
+            strings.compare(e, ext.EXTENSION_JSX) == 0 or
+            strings.compare(e, ext.EXTENSION_MJS) == 0 or
+            strings.compare(e, ext.EXTENSION_CJS) == 0)) {
+        return true
+    }
+    if (types.extensions_has(exts, types.EXTENSIONS_TYPE_SCRIPT) and
+        (strings.compare(e, ext.EXTENSION_TS) == 0 or
+            strings.compare(e, ext.EXTENSION_TSX) == 0 or
+            strings.compare(e, ext.EXTENSION_MTS) == 0 or
+            strings.compare(e, ext.EXTENSION_CTS) == 0)) {
+        return true
+    }
+    if (types.extensions_has(exts, types.EXTENSIONS_DECLARATION) and
+        (strings.compare(e, ext.EXTENSION_DTS) == 0 or
+            strings.compare(e, ext.EXTENSION_DMTS) == 0 or
+            strings.compare(e, ext.EXTENSION_DCTS) == 0)) {
+        return true
+    }
+    if (types.extensions_has(exts, types.EXTENSIONS_JSON) and strings.compare(e, ext.EXTENSION_JSON) == 0) {
+        return true
+    }
+    return false
+}
+
+fn contains_lowercase_directory_sequence(p: []u8, seq: []u8) bool {
+    return strings.index(p, seq) != -1
+}
+
+fn replace_all(a: Allocator, s: []u8, needle: []u8, replacement: []u8) Buf(u8) {
+    if (@len(needle) == 0) {
+        return a.concat(s, "")
+    }
+    var out: Buf(u8) = .empty
+    var pos: i64 = 0
+    while (pos <= @len(s)) {
+        const idx = strings.index(s[pos..], needle)
+        if (idx == -1) {
+            a.append_str(&out, s[pos..])
+            break
+        }
+        a.append_str(&out, s[pos..pos + idx])
+        a.append_str(&out, replacement)
+        pos = pos + idx + @len(needle)
+    }
+    return out
+}
+
+fn replace_first(a: Allocator, s: []u8, needle: []u8, replacement: []u8) Buf(u8) {
+    const idx = strings.index(s, needle)
+    if (idx == -1) {
+        return a.concat(s, "")
+    }
+    return a.concat(s[0..idx], replacement, s[idx + @len(needle)..])
+}

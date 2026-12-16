@@ -1,0 +1,61 @@
+=== NodeNext ESM & CJS
+  rel-esm-js-to-ts -> file="/repo/src/util.ts" ext=".ts" extLib=false tsExt=false orig="" alt="" pkg=""
+  rel-esm-extensionless -> UNRESOLVED
+  rel-cjs-extensionless -> file="/repo/src/util.ts" ext=".ts" extLib=false tsExt=false orig="" alt="" pkg=""
+  rel-cjs-dir-index -> file="/repo/src/dir/index.ts" ext=".ts" extLib=false tsExt=false orig="" alt="" pkg=""
+  rel-esm-dir-blocked -> UNRESOLVED
+  rel-mjs-to-mts -> file="/repo/src/esm.mts" ext=".mts" extLib=false tsExt=false orig="" alt="" pkg=""
+  rel-cjs-to-cts -> file="/repo/src/cjs.cts" ext=".cts" extLib=false tsExt=false orig="" alt="" pkg=""
+  rel-json -> file="/repo/src/data.json" ext=".json" extLib=false tsExt=false orig="" alt="" pkg=""
+  rel-arbitrary-css -> file="/repo/src/style.d.css.ts" ext=".d.css.ts" extLib=false tsExt=false orig="" alt="" pkg=""
+  nm-types-with-peers -> file="/repo/node_modules/pkg-types/dist/index.d.ts" ext=".d.ts" extLib=true tsExt=false orig="" alt="" pkg="pkg-types/dist/index.d.ts@2.0.0+peer-a@1.5.0"
+  nm-scoped-at-types -> file="/repo/node_modules/@types/scope__lib/index.d.ts" ext=".d.ts" extLib=true tsExt=false orig="" alt="" pkg="@types/scope__lib/index.d.ts@1.2.3"
+  exports-esm -> file="/repo/node_modules/cond-pkg/esm/index.d.mts" ext=".d.mts" extLib=true tsExt=false orig="" alt="" pkg="cond-pkg/esm/index.d.mts@3.0.0"
+  exports-cjs -> file="/repo/node_modules/cond-pkg/cjs/index.d.cts" ext=".d.cts" extLib=true tsExt=false orig="" alt="" pkg="cond-pkg/cjs/index.d.cts@3.0.0"
+  exports-trailer -> file="/repo/node_modules/cond-pkg/dist/feat/a.d.ts" ext=".d.ts" extLib=true tsExt=false orig="" alt="" pkg="cond-pkg/dist/feat/a.d.ts@3.0.0"
+  exports-null-blocked -> UNRESOLVED
+  exports-fallback-arr -> file="/repo/node_modules/cond-pkg/dist/ok.d.ts" ext=".d.ts" extLib=true tsExt=false orig="" alt="" pkg="cond-pkg/dist/ok.d.ts@3.0.0"
+  exports-versioned -> file="/repo/node_modules/cond-pkg/dist/v5.d.ts" ext=".d.ts" extLib=true tsExt=false orig="" alt="" pkg="cond-pkg/dist/v5.d.ts@3.0.0"
+  exports-alternate -> file="/repo/node_modules/alt-pkg/index.mjs" ext=".mjs" extLib=true tsExt=false orig="" alt="/repo/node_modules/alt-pkg/index.d.ts" pkg="alt-pkg/index.mjs@1.0.0"
+  imports-internal -> file="/repo/src/internal.ts" ext=".ts" extLib=false tsExt=false orig="" alt="" pkg="my-app/src/internal.ts@1.0.0"
+  imports-wildcard -> file="/repo/src/sub/helper.ts" ext=".ts" extLib=false tsExt=false orig="" alt="" pkg="my-app/src/sub/helper.ts@1.0.0"
+  imports-external -> file="/repo/node_modules/pkg-types/dist/index.d.ts" ext=".d.ts" extLib=true tsExt=false orig="" alt="" pkg="pkg-types/dist/index.d.ts@2.0.0+peer-a@1.5.0"
+  self-name-root -> file="/repo/src/index.ts" ext=".ts" extLib=false tsExt=false orig="" alt="" pkg="my-app/src/index.ts@1.0.0"
+  self-name-sub -> file="/repo/src/util.ts" ext=".ts" extLib=false tsExt=false orig="" alt="" pkg="my-app/src/util.ts@1.0.0"
+  typesVersions-root -> file="/repo/node_modules/tv-pkg/ts5/index.d.ts" ext=".d.ts" extLib=true tsExt=false orig="" alt="" pkg="tv-pkg/ts5/index.d.ts@1.0.0"
+  typesVersions-sub -> file="/repo/node_modules/tv-pkg/ts5/sub.d.ts" ext=".d.ts" extLib=true tsExt=false orig="" alt="" pkg="tv-pkg/ts5/sub.d.ts@1.0.0"
+  symlink-real -> file="/real/sym-pkg/index.d.ts" ext=".d.ts" extLib=true tsExt=false orig="/repo/node_modules/sym-pkg/index.d.ts" alt="" pkg="sym-pkg/index.d.ts@1.0.0"
+=== PreserveSymlinks
+  symlink-preserved -> file="/repo/node_modules/sym-pkg/index.d.ts" ext=".d.ts" extLib=true tsExt=false orig="" alt="" pkg="sym-pkg/index.d.ts@1.0.0"
+=== Paths, RootDirs, ModuleSuffixes
+  paths-wildcard -> file="/repo/src/util.ts" ext=".ts" extLib=false tsExt=false orig="" alt="" pkg=""
+  paths-exact -> file="/repo/src/util.ts" ext=".ts" extLib=false tsExt=false orig="" alt="" pkg=""
+  rootDirs-gen -> file="/repo/gen/generated.ts" ext=".ts" extLib=false tsExt=false orig="" alt="" pkg=""
+  suffix-ios -> file="/repo/src/btn.ios.ts" ext=".ts" extLib=false tsExt=false orig="" alt="" pkg=""
+=== TypeReferenceDirectives
+  default node -> resolved=false primary=false file=""
+  custom mytype -> resolved=true primary=true file="/repo/custom-types/mytype/index.d.ts"
+=== ResolveConfig & AutomaticTypeDirectives
+  resolve-config -> file="/repo/node_modules/cfg-pkg/base.json" ext=".json" extLib=true tsExt=false orig="" alt="" pkg=""
+  autoTypes=[custom,node,scope__lib]
+=== TraceResolution
+  [6086] ======== Resolving module 'pkg-types' from '/repo/src/index.ts'. ========
+  [6087] Explicitly specified module resolution kind: 'NodeNext'.
+  [6402] Resolving in ESM mode with conditions 'import', 'types', 'node'.
+  [6096] File '/repo/src/package.json' does not exist.
+  [6099] Found 'package.json' at '/repo/package.json'.
+  [6098] Loading module 'pkg-types' from 'node_modules' folder, target file types: TypeScript, JavaScript, Declaration.
+  [6417] Searching all ancestor node_modules directories for preferred extensions: TypeScript, Declaration.
+  [6148] Directory '/repo/src/node_modules' does not exist, skipping all lookups in it.
+  [6099] Found 'package.json' at '/repo/node_modules/pkg-types/package.json'.
+  [6100] 'package.json' does not have a 'typesVersions' field.
+  [6100] 'package.json' does not have a 'typings' field.
+  [6101] 'package.json' has 'types' field './dist/index.d.ts' that references '/repo/node_modules/pkg-types/dist/index.d.ts'.
+  [6097] File '/repo/node_modules/pkg-types/dist/index.d.ts' exists - use it as a name resolution result.
+  [6281] 'package.json' has a 'peerDependencies' field.
+  [6130] Resolving real path for '/repo/node_modules/pkg-types', result '/repo/node_modules/pkg-types'.
+  [6099] Found 'package.json' at '/repo/node_modules/peer-a/package.json'.
+  [6282] Found peerDependency 'peer-a' with '1.5.0' version.
+  [6283] Failed to find peerDependency 'peer-missing'.
+  [6130] Resolving real path for '/repo/node_modules/pkg-types/dist/index.d.ts', result '/repo/node_modules/pkg-types/dist/index.d.ts'.
+  [6218] ======== Module name 'pkg-types' was successfully resolved to '/repo/node_modules/pkg-types/dist/index.d.ts' with Package ID 'pkg-types/dist/index.d.ts@2.0.0+peer-a@1.5.0'. ========

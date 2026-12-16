@@ -48,31 +48,57 @@ fn print_mod(io: Io, a: Allocator, label: str, rm: types.ResolvedModule) void {
         a.append_str(&l, label)
         a.append_str(&l, " -> UNRESOLVED")
         io.print(l)
-        return
+    } else {
+        var pid: Buf(u8) = .empty
+        defer a.free(pid)
+        if (@len(rm.package_id.name) != 0) {
+            const s = rm.package_id.to_string(a)
+            a.free(@replace(&pid, s))
+        }
+        a.append_str(&l, "  ")
+        a.append_str(&l, label)
+        a.append_str(&l, " -> file=")
+        append_quoted(a, &l, rm.resolved_file_name)
+        a.append_str(&l, " ext=")
+        append_quoted(a, &l, rm.extension)
+        a.append_str(&l, " extLib=")
+        append_bool(a, &l, rm.is_external_library_import)
+        a.append_str(&l, " tsExt=")
+        append_bool(a, &l, rm.resolved_using_ts_extension)
+        a.append_str(&l, " orig=")
+        append_quoted(a, &l, rm.original_path)
+        a.append_str(&l, " alt=")
+        append_quoted(a, &l, rm.alternate_result)
+        a.append_str(&l, " pkg=")
+        append_quoted(a, &l, pid)
+        io.print(l)
     }
-    var pid: Buf(u8) = .empty
-    defer a.free(pid)
-    if (@len(rm.package_id.name) != 0) {
-        const s = rm.package_id.to_string(a)
-        a.free(@replace(&pid, s))
+    if (@len(rm.resolution_diagnostics) > 0) {
+        var diags = diag.new_diagnostic_store(a)
+        defer diags.free(a)
+        var di: i64 = 0
+        while (di < @len(rm.resolution_diagnostics)) {
+            const msg_id = rm.resolution_diagnostics[di].message
+            const md = diag_gen.ALL_MESSAGES[@as(i64, @as(u32, msg_id))]
+            var arg_strs: Buf(str) = .empty
+            defer a.free(arg_strs)
+            var j: i64 = 0
+            while (j < @len(rm.resolution_diagnostics[di].args)) {
+                a.push(&arg_strs, a.leak(rm.resolution_diagnostics[di].args[j]))
+                j = j + 1
+            }
+            const d = diag.new_diagnostic(&diags, a, ast.NODE_ID_NONE, core_text.new_text_range(0, 0), msg_id, arg_strs[0..])
+            const localized = diags.localize(a, d)
+            defer a.free(localized)
+            a.resize(&l, 0, 0)
+            a.append_str(&l, "    diag [")
+            a.append_int(&l, @as(i64, md.code))
+            a.append_str(&l, "] ")
+            a.append_str(&l, localized)
+            io.print(l)
+            di = di + 1
+        }
     }
-    a.append_str(&l, "  ")
-    a.append_str(&l, label)
-    a.append_str(&l, " -> file=")
-    append_quoted(a, &l, rm.resolved_file_name)
-    a.append_str(&l, " ext=")
-    append_quoted(a, &l, rm.extension)
-    a.append_str(&l, " extLib=")
-    append_bool(a, &l, rm.is_external_library_import)
-    a.append_str(&l, " tsExt=")
-    append_bool(a, &l, rm.resolved_using_ts_extension)
-    a.append_str(&l, " orig=")
-    append_quoted(a, &l, rm.original_path)
-    a.append_str(&l, " alt=")
-    append_quoted(a, &l, rm.alternate_result)
-    a.append_str(&l, " pkg=")
-    append_quoted(a, &l, pid)
-    io.print(l)
 }
 
 fn build_fs(a: Allocator) vfs.MemFS {
@@ -273,6 +299,17 @@ fn main(io: Io, a: Allocator) void {
     }
     a.append_str(&l, "]")
     io.print(l)
+
+    io.print("=== AmbiguousRootDirDiagnostic")
+    var o_amb = co.empty_compiler_options()
+    o_amb.module = mk.MODULE_KIND_NODE_NEXT
+    o_amb.module_resolution = co.MODULE_RESOLUTION_KIND_NODE_NEXT
+    o_amb.out_dir = "/repo/dist"
+    var r_amb = res.new_resolver(a, build_fs(a), "/repo", o_amb, co.empty_compiler_path_options(), "", "", no_extra[0..0])
+    defer r_amb.free(a)
+    const rr_amb = r_amb.resolve_module_name(a, "my-app", "/repo/src/index.ts", mk.RESOLUTION_MODE_ESM)
+    defer rr_amb.free(a)
+    print_mod(io, a, "self-name-ambiguous-root", rr_amb.resolved)
 
     io.print("=== TraceResolution")
     var o_tr = co.empty_compiler_options()

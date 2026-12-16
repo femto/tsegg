@@ -24,15 +24,20 @@ func (h *memHost) GetCurrentDirectory() tspath.RootedDirectoryPath { return h.cw
 func printMod(label string, rm *module.ResolvedModule) {
 	if rm == nil || !rm.IsResolved() {
 		fmt.Printf("  %s -> UNRESOLVED\n", label)
-		return
+	} else {
+		pid := ""
+		if rm.PackageId.Name != "" {
+			pid = rm.PackageId.String()
+		}
+		fmt.Printf("  %s -> file=%q ext=%q extLib=%v tsExt=%v orig=%q alt=%q pkg=%q\n",
+			label, rm.ResolvedFileName, rm.Extension, rm.IsExternalLibraryImport,
+			rm.ResolvedUsingTsExtension, rm.OriginalPath, rm.AlternateResult, pid)
 	}
-	pid := ""
-	if rm.PackageId.Name != "" {
-		pid = rm.PackageId.String()
+	if rm != nil {
+		for _, d := range rm.ResolutionDiagnostics {
+			fmt.Printf("    diag [%d] %s\n", d.Code(), d.Localize(locale.Default))
+		}
 	}
-	fmt.Printf("  %s -> file=%q ext=%q extLib=%v tsExt=%v orig=%q alt=%q pkg=%q\n",
-		label, rm.ResolvedFileName, rm.Extension, rm.IsExternalLibraryImport,
-		rm.ResolvedUsingTsExtension, rm.OriginalPath, rm.AlternateResult, pid)
 }
 
 func main() {
@@ -243,6 +248,18 @@ func main() {
 	printMod("resolve-config", cfgRes)
 	autoTypes := module.GetAutomaticTypeDirectiveNames(&core.CompilerOptions{Types: []string{"custom", "*"}}, "/repo", fs)
 	fmt.Printf("  autoTypes=[%s]\n", strings.Join(autoTypes, ","))
+
+	fmt.Println("=== AmbiguousRootDirDiagnostic")
+	rAmb := module.NewResolver(module.ResolverOptions{
+		Host: host,
+		CompilerOptions: &core.CompilerOptions{
+			Module:           core.ModuleKindNodeNext,
+			ModuleResolution: core.ModuleResolutionKindNodeNext,
+			OutDir:           "/repo/dist",
+		},
+	})
+	rmAmb, _, _ := rAmb.ResolveModuleName("my-app", "/repo/src/index.ts", core.ResolutionModeESM, nil)
+	printMod("self-name-ambiguous-root", rmAmb)
 
 	fmt.Println("=== TraceResolution")
 	rTrace := module.NewResolver(module.ResolverOptions{

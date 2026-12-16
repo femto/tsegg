@@ -38,6 +38,9 @@
 === ResolveConfig & AutomaticTypeDirectives
   resolve-config -> file="/repo/node_modules/cfg-pkg/base.json" ext=".json" extLib=true tsExt=false orig="" alt="" pkg=""
   autoTypes=[custom,node,scope__lib]
+=== AmbiguousRootDirDiagnostic
+  self-name-ambiguous-root -> UNRESOLVED
+    diag [2209] The project root is ambiguous, but is required to resolve export map entry '.' in file '/repo/package.json'. Supply the `rootDir` compiler option to disambiguate.
 === TraceResolution
   [6086] ======== Resolving module 'pkg-types' from '/repo/src/index.ts'. ========
   [6087] Explicitly specified module resolution kind: 'NodeNext'.

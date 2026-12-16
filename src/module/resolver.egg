@@ -1,0 +1,2353 @@
+// Port of tsc/internal/module/resolver.go (core module resolution: DefaultResolver,
+// Node16/NodeNext/Bundler resolution, exports/imports/self-name, paths/rootDirs,
+// typesVersions, type reference directives, symlinks, tracing, ResolveConfig,
+// and GetAutomaticTypeDirectiveNames).
+uses alloc
+
+const map = @import("std/map")
+const co = @import("../core/compileroptions.egg")
+const mk = @import("../core/modulekind.egg")
+const ts = @import("../core/tristate.egg")
+const ver = @import("../core/version.egg")
+const diagnostics = @import("../diagnostics/diagnostics.egg")
+const diag_gen = @import("../diagnostics/diagnostics_generated.egg")
+const strings = @import("../go/strings.egg")
+const jv = @import("../packagejson/jsonvalue.egg")
+const exp = @import("../packagejson/expected.egg")
+const ei = @import("../packagejson/exportsorimports.egg")
+const pkg = @import("../packagejson/packagejson.egg")
+const pkgcache = @import("../packagejson/cache.egg")
+const tspath = @import("../tspath/path.egg")
+const ext = @import("../tspath/extension.egg")
+const vfs = @import("../vfs/vfs.egg")
+const types = @import("types.egg")
+const mutil = @import("util.egg")
+const mcache = @import("cache.egg")
+const cand = @import("candidate.egg")
+
+const ResolveModuleResult = struct {
+    resolved: types.ResolvedModule
+    traces: Buf(types.DiagAndArgs)
+
+    fn free(sink self: ResolveModuleResult, a: Allocator) void {
+        self.resolved.free(a)
+        a.free(self.traces)
+    }
+}
+
+const ResolveTypeRefResult = struct {
+    resolved: types.ResolvedTypeReferenceDirective
+    traces: Buf(types.DiagAndArgs)
+
+    fn free(sink self: ResolveTypeRefResult, a: Allocator) void {
+        self.resolved.free(a)
+        a.free(self.traces)
+    }
+}
+
+const LoaderKind = enum {
+    relative
+    specific_node_module
+    directory_package_file
+}
+
+const DefaultResolver = struct {
+    fs: vfs.MemFS
+    base_directory: Buf(u8)
+    options: co.CompilerOptions
+    path_options: co.CompilerPathOptions
+    data: mcache.ResolutionData
+    module_cache: mcache.ModuleResolutionCache
+    typeref_cache: mcache.TypeRefDirectiveResolutionCache
+    parsed_paths: mcache.ParsedPatterns
+    has_parsed_paths: bool
+
+    fn free(sink self: DefaultResolver, a: Allocator) void {
+        self.fs.free(a)
+        a.free(self.base_directory)
+        self.path_options.free(a)
+        self.data.free(a)
+        self.module_cache.free(a)
+        self.typeref_cache.free(a)
+        self.parsed_paths.free(a)
+    }
+
+    fn ensure_parsed_paths(inout self: DefaultResolver, a: Allocator) void {
+        if (self.has_parsed_paths) {
+            return
+        }
+        var keys: Buf(Buf(u8)) = .empty
+        defer a.free(keys)
+        var i: i64 = 0
+        while (i < @len(self.path_options.paths)) {
+            a.push(&keys, a.concat(self.path_options.paths[i].pattern, ""))
+            i = i + 1
+        }
+        const pp = mcache.try_parse_patterns(a, keys[0..])
+        const old = @replace(&self.parsed_paths, pp)
+        old.free(a)
+        self.has_parsed_paths = true
+    }
+
+    fn get_package_scope_for_path(inout self: DefaultResolver, a: Allocator, directory: []u8) pkgcache.InfoCacheEntryId {
+        var state = new_resolution_state(a, "", directory, false, mk.RESOLUTION_MODE_NONE, self.options, self.path_options, false)
+        defer state.free(a)
+        return state.get_package_scope_for_path(a, &self, directory)
+    }
+
+    fn resolve_module_name(inout self: DefaultResolver, a: Allocator, module_name: []u8, containing_file: []u8, resolution_mode: mk.ResolutionMode) ResolveModuleResult {
+        const containing_dir = tspath.get_directory_path_from_normalized(containing_file)
+        return self.resolve_module_name_inner(a, module_name, containing_file, containing_dir, resolution_mode)
+    }
+
+    fn resolve_module_name_from_directory(inout self: DefaultResolver, a: Allocator, module_name: []u8, containing_directory: []u8, resolution_mode: mk.ResolutionMode) ResolveModuleResult {
+        return self.resolve_module_name_inner(a, module_name, containing_directory, containing_directory, resolution_mode)
+    }
+
+    fn resolve_module_name_inner(inout self: DefaultResolver, a: Allocator, module_name: []u8, containing_file: []u8, containing_directory: []u8, resolution_mode: mk.ResolutionMode) ResolveModuleResult {
+        const trace_enabled = self.options.trace_resolution == ts.TS_TRUE
+        if (!trace_enabled) {
+            const lk = self.module_cache.get(a, containing_directory, module_name, resolution_mode, "")
+            if (lk.found) {
+                if (lk.has_value) {
+                    return ResolveModuleResult{
+                        .resolved = self.module_cache.slots[lk.index].value.clone(a),
+                        .traces = .empty,
+                    }
+                }
+                return ResolveModuleResult{ .resolved = types.empty_resolved_module(), .traces = .empty }
+            }
+        }
+
+        var state = new_resolution_state(a, module_name, containing_directory, false, resolution_mode, self.options, self.path_options, trace_enabled)
+        defer state.free(a)
+
+        if (trace_enabled) {
+            state.tracer.write2(a, diag_gen.RESOLVING_MODULE_0_FROM_1, module_name, containing_file)
+        }
+
+        const mod_res = self.options.get_module_resolution_kind()
+        if (self.options.module_resolution != mod_res) {
+            state.tracer.write1(a, diag_gen.MODULE_RESOLUTION_KIND_IS_NOT_SPECIFIED_USING_0, mod_res.to_string())
+        } else {
+            state.tracer.write1(a, diag_gen.EXPLICITLY_SPECIFIED_MODULE_RESOLUTION_KIND_COLON_0, mod_res.to_string())
+        }
+
+        const result = state.resolve_node_like(a, &self)
+
+        if (trace_enabled) {
+            if (result.is_resolved()) {
+                if (@len(result.package_id.name) != 0) {
+                    const pid_s = result.package_id.to_string(a)
+                    defer a.free(pid_s)
+                    state.tracer.write3(a, diag_gen.MODULE_NAME_0_WAS_SUCCESSFULLY_RESOLVED_TO_1_WITH_PACKAGE_ID_2, module_name, result.resolved_file_name, pid_s)
+                } else {
+                    state.tracer.write2(a, diag_gen.MODULE_NAME_0_WAS_SUCCESSFULLY_RESOLVED_TO_1, module_name, result.resolved_file_name)
+                }
+            } else {
+                state.tracer.write1(a, diag_gen.MODULE_NAME_0_WAS_NOT_RESOLVED, module_name)
+            }
+        }
+
+        const final_res = self.try_resolve_from_typings_location(a, module_name, containing_directory, result, &state.tracer)
+        self.module_cache.set(a, containing_directory, module_name, resolution_mode, "", true, final_res.clone(a))
+
+        const out_traces = @replace(&state.tracer.traces, .empty)
+        return ResolveModuleResult{ .resolved = final_res, .traces = out_traces }
+    }
+
+    fn resolve_package_directory(inout self: DefaultResolver, a: Allocator, module_name: []u8, containing_file: []u8, resolution_mode: mk.ResolutionMode) types.ResolvedModule {
+        const containing_dir = tspath.get_directory_path_from_normalized(containing_file)
+        var state = new_resolution_state(a, module_name, containing_dir, false, resolution_mode, self.options, self.path_options, false)
+        defer state.free(a)
+        state.resolve_package_directory_only = true
+        var res = state.load_module_from_nearest_node_modules_directory(a, &self, false)
+        if (res.is_resolved()) {
+            const rm = state.create_resolved_module_handling_symlink(a, &self, &res)
+            res.free(a)
+            return rm
+        }
+        res.free(a)
+        return types.empty_resolved_module()
+    }
+
+    fn resolve_config(inout self: DefaultResolver, a: Allocator, module_name: []u8, containing_file: []u8) types.ResolvedModule {
+        const containing_dir = tspath.get_directory_path_from_normalized(containing_file)
+        var state = new_resolution_state(a, module_name, containing_dir, false, mk.RESOLUTION_MODE_COMMON_JS, self.options, self.path_options, false)
+        defer state.free(a)
+        state.is_config_lookup = true
+        state.extensions = types.EXTENSIONS_JSON
+        return state.resolve_node_like(a, &self)
+    }
+
+    fn try_resolve_from_typings_location(inout self: DefaultResolver, a: Allocator, module_name: []u8, containing_directory: []u8, sink original_result: types.ResolvedModule, inout tracer: cand.Tracer) types.ResolvedModule {
+        if (@len(self.data.typings_location) == 0 or
+            tspath.is_external_module_name_relative(module_name) or
+            (@len(original_result.resolved_file_name) != 0 and ext.extension_is_one_of(original_result.extension, ext.SUPPORTED_TS_EXTENSIONS_WITH_JSON_FLAT[0..]))) {
+            return original_result
+        }
+        var state = new_resolution_state(a, module_name, containing_directory, false, mk.RESOLUTION_MODE_NONE, self.options, self.path_options, false)
+        defer state.free(a)
+        if (tracer.enabled) {
+            tracer.write3(a, diag_gen.AUTO_DISCOVERY_FOR_TYPINGS_IS_ENABLED_IN_PROJECT_0_RUNNING_EXTRA_RESOLUTION_PASS_FOR_MODULE_1_USING_CACHE_LOCATION_2, self.data.project_name, module_name, self.data.typings_location)
+        }
+        const typings_dir = a.concat(self.data.typings_location, "")
+        defer a.free(typings_dir)
+        const global_res = state.load_module_from_immediate_node_modules_directory(a, &self, types.EXTENSIONS_DECLARATION, typings_dir, false)
+        defer global_res.free(a)
+        if (global_res.should_continue_searching()) {
+            return original_result
+        }
+        var res = state.create_resolved_module(a, &self, global_res, true)
+        var combined: Buf(types.DiagAndArgs) = .empty
+        var i: i64 = 0
+        while (i < @len(original_result.resolution_diagnostics)) {
+            a.push(&combined, original_result.resolution_diagnostics[i].clone(a))
+            i = i + 1
+        }
+        i = 0
+        while (i < @len(res.resolution_diagnostics)) {
+            a.push(&combined, res.resolution_diagnostics[i].clone(a))
+            i = i + 1
+        }
+        a.free(@replace(&res.resolution_diagnostics, combined))
+        original_result.free(a)
+        return res
+    }
+
+    fn resolve_type_reference_directive(inout self: DefaultResolver, a: Allocator, type_ref_name: []u8, containing_file: []u8, resolution_mode: mk.ResolutionMode) ResolveTypeRefResult {
+        const containing_dir = tspath.get_directory_path_from_normalized(containing_file)
+        const trace_enabled = self.options.trace_resolution == ts.TS_TRUE
+        const from_inferred = strings.compare(tspath.get_base_file_name_from_normalized(containing_file), mutil.INFERRED_TYPES_CONTAINING_FILE) == 0
+
+        if (!trace_enabled) {
+            const lk = self.typeref_cache.get(a, containing_dir, type_ref_name, resolution_mode, "", from_inferred)
+            if (lk.found) {
+                if (lk.has_value) {
+                    return ResolveTypeRefResult{
+                        .resolved = self.typeref_cache.slots[lk.index].value.clone(a),
+                        .traces = .empty,
+                    }
+                }
+                return ResolveTypeRefResult{ .resolved = types.empty_resolved_type_reference_directive(), .traces = .empty }
+            }
+        }
+
+        const etr = self.path_options.get_effective_type_roots(a, self.options, self.base_directory)
+        defer etr.free(a)
+
+        var state = new_resolution_state(a, type_ref_name, containing_dir, true, resolution_mode, self.options, self.path_options, trace_enabled)
+        defer state.free(a)
+
+        if (trace_enabled) {
+            var joined: Buf(u8) = .empty
+            defer a.free(joined)
+            var ri: i64 = 0
+            while (ri < @len(etr.roots)) {
+                if (ri > 0) {
+                    a.append_str(&joined, ",")
+                }
+                a.append_str(&joined, etr.roots[ri])
+                ri = ri + 1
+            }
+            state.tracer.write3(a, diag_gen.RESOLVING_TYPE_REFERENCE_DIRECTIVE_0_CONTAINING_FILE_1_ROOT_DIRECTORY_2, type_ref_name, containing_file, joined)
+        }
+
+        const result = state.resolve_type_reference_directive(a, &self, etr.roots[0..], etr.from_config, from_inferred)
+
+        if (trace_enabled) {
+            if (!result.is_resolved()) {
+                state.tracer.write1(a, diag_gen.TYPE_REFERENCE_DIRECTIVE_0_WAS_NOT_RESOLVED, type_ref_name)
+            } else {
+                const prim_s: str = if (result.primary) "true" else "false"
+                if (@len(result.package_id.name) != 0) {
+                    const pid_s = result.package_id.to_string(a)
+                    defer a.free(pid_s)
+                    state.tracer.write4(a, diag_gen.TYPE_REFERENCE_DIRECTIVE_0_WAS_SUCCESSFULLY_RESOLVED_TO_1_WITH_PACKAGE_ID_2_PRIMARY_COLON_3, type_ref_name, result.resolved_file_name, pid_s, prim_s)
+                } else {
+                    state.tracer.write3(a, diag_gen.TYPE_REFERENCE_DIRECTIVE_0_WAS_SUCCESSFULLY_RESOLVED_TO_1_PRIMARY_COLON_2, type_ref_name, result.resolved_file_name, prim_s)
+                }
+            }
+        }
+
+        self.typeref_cache.set(a, containing_dir, type_ref_name, resolution_mode, "", from_inferred, true, result.clone(a))
+        const out_traces = @replace(&state.tracer.traces, .empty)
+        return ResolveTypeRefResult{ .resolved = result, .traces = out_traces }
+    }
+}
+
+fn new_resolver(a: Allocator, sink fs: vfs.MemFS, base_directory: []u8, options: co.CompilerOptions, sink path_options: co.CompilerPathOptions, typings_location: []u8, project_name: []u8, extra_extensions: []str) DefaultResolver {
+    if (@len(base_directory) == 0) {
+        @panic("resolver must have a rooted base directory")
+    }
+    const cs = fs.case_sensitivity
+    const empty_keys: Buf(Buf(u8)) = .empty
+    defer a.free(empty_keys)
+    return DefaultResolver{
+        .fs = fs,
+        .base_directory = a.concat(base_directory, ""),
+        .options = options,
+        .path_options = path_options,
+        .data = mcache.new_resolution_data(a, cs, typings_location, project_name, extra_extensions),
+        .module_cache = mcache.new_module_resolution_cache(),
+        .typeref_cache = mcache.new_type_ref_directive_resolution_cache(),
+        .parsed_paths = mcache.try_parse_patterns(a, empty_keys[0..]),
+        .has_parsed_paths = false,
+    }
+}
+
+const ResolutionState = struct {
+    name: Buf(u8)
+    containing_directory: Buf(u8)
+    containing_directory_has_trailing_separator: bool
+    is_config_lookup: bool
+    features: types.NodeResolutionFeatures
+    esm_mode: bool
+    conditions: Buf(Buf(u8))
+    extensions: types.Extensions
+    resolve_package_directory_only: bool
+    candidate_ending_is_from_config: bool
+    resolved_package_directory: bool
+    diagnostics: Buf(types.DiagAndArgs)
+    tracer: cand.Tracer
+
+    fn free(sink self: ResolutionState, a: Allocator) void {
+        a.free(self.name)
+        a.free(self.containing_directory)
+        a.free(self.conditions)
+        a.free(self.diagnostics)
+        self.tracer.free(a)
+    }
+
+    fn containing_directory_path(self: ResolutionState, a: Allocator) Buf(u8) {
+        if (self.containing_directory_has_trailing_separator) {
+            return tspath.ensure_trailing_directory_separator(a, self.containing_directory)
+        }
+        return a.concat(self.containing_directory, "")
+    }
+
+    fn has_condition(self: ResolutionState, cond: []u8) bool {
+        var i: i64 = 0
+        while (i < @len(self.conditions)) {
+            if (strings.compare(self.conditions[i], cond) == 0) {
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+
+    fn condition_matches(self: ResolutionState, a: Allocator, condition: []u8) bool {
+        if (strings.compare(condition, "default") == 0 or self.has_condition(condition)) {
+            return true
+        }
+        if (!self.has_condition("types")) {
+            return false
+        }
+        // Check versioned types condition (types@<semver-range>).
+        if (!strings.has_prefix(condition, "types@")) {
+            return false
+        }
+        const tmp_cond = a.concat(condition, "")
+        const leaked = a.leak(tmp_cond)
+        a.free(tmp_cond)
+        return mutil.is_applicable_versioned_types_key(a, leaked)
+    }
+
+    fn resolve_node_like(inout self: ResolutionState, a: Allocator, inout r: DefaultResolver) types.ResolvedModule {
+        if (self.tracer.enabled) {
+            var cond_buf: Buf(u8) = .empty
+            defer a.free(cond_buf)
+            var i: i64 = 0
+            while (i < @len(self.conditions)) {
+                if (i > 0) {
+                    a.append_str(&cond_buf, ", ")
+                }
+                a.append_str(&cond_buf, "'")
+                a.append_str(&cond_buf, self.conditions[i])
+                a.append_str(&cond_buf, "'")
+                i = i + 1
+            }
+            const mode_str: str = if (self.esm_mode) "ESM" else "CJS"
+            self.tracer.write2(a, diag_gen.RESOLVING_IN_0_MODE_WITH_CONDITIONS_1, mode_str, cond_buf)
+        }
+        var result = self.resolve_node_like_worker(a, &r)
+        const ts_or_dts = @as(types.Extensions, @as(i32, types.EXTENSIONS_TYPE_SCRIPT) | @as(i32, types.EXTENSIONS_DECLARATION))
+        if (self.resolved_package_directory and
+            !self.is_config_lookup and
+            types.node_resolution_features_has(self.features, types.NODE_RESOLUTION_FEATURES_EXPORTS) and
+            (@as(i32, self.extensions) & @as(i32, ts_or_dts)) != 0 and
+            !tspath.is_external_module_name_relative(self.name) and
+            result.is_resolved() and
+            result.is_external_library_import and
+            !cand.extension_is_ok(ts_or_dts, result.extension) and
+            self.has_condition("import")) {
+            self.tracer.write0(a, diag_gen.RESOLUTION_OF_NON_RELATIVE_NAME_FAILED_TRYING_WITH_MODERN_NODE_RESOLUTION_FEATURES_DISABLED_TO_SEE_IF_NPM_LIBRARY_NEEDS_CONFIGURATION_UPDATE)
+            self.features = @as(types.NodeResolutionFeatures, @as(i32, self.features) & ~@as(i32, types.NODE_RESOLUTION_FEATURES_EXPORTS))
+            self.extensions = @as(types.Extensions, @as(i32, self.extensions) & @as(i32, ts_or_dts))
+            const diag_count = @len(self.diagnostics)
+            const diag_res = self.resolve_node_like_worker(a, &r)
+            defer diag_res.free(a)
+            if (diag_res.is_resolved() and diag_res.is_external_library_import) {
+                a.free(@replace(&result.alternate_result, a.concat(diag_res.resolved_file_name, "")))
+            }
+            while (@len(self.diagnostics) > diag_count) {
+                const popped = a.pop(&self.diagnostics) orelse { break }
+                popped.free(a)
+            }
+        }
+        return result
+    }
+
+    fn resolve_node_like_worker(inout self: ResolutionState, a: Allocator, inout r: DefaultResolver) types.ResolvedModule {
+        var opt_res = self.try_load_module_using_optional_resolution_settings(a, &r)
+        if (!opt_res.should_continue_searching()) {
+            const rm = self.create_resolved_module_handling_symlink(a, &r, &opt_res)
+            opt_res.free(a)
+            return rm
+        }
+        opt_res.free(a)
+
+        if (!tspath.is_external_module_name_relative(self.name)) {
+            if (types.node_resolution_features_has(self.features, types.NODE_RESOLUTION_FEATURES_IMPORTS) and strings.has_prefix(self.name, "#")) {
+                var imp_res = self.load_module_from_imports(a, &r)
+                if (!imp_res.should_continue_searching()) {
+                    const rm = self.create_resolved_module_handling_symlink(a, &r, &imp_res)
+                    imp_res.free(a)
+                    return rm
+                }
+                imp_res.free(a)
+            }
+            if (types.node_resolution_features_has(self.features, types.NODE_RESOLUTION_FEATURES_SELF_NAME)) {
+                var self_res = self.load_module_from_self_name_reference(a, &r)
+                if (!self_res.should_continue_searching()) {
+                    const rm = self.create_resolved_module_handling_symlink(a, &r, &self_res)
+                    self_res.free(a)
+                    return rm
+                }
+                self_res.free(a)
+            }
+            if (strings.contains(self.name, ":")) {
+                if (self.tracer.enabled) {
+                    const es = types.extensions_to_string(a, self.extensions)
+                    defer a.free(es)
+                    self.tracer.write2(a, diag_gen.SKIPPING_MODULE_0_THAT_LOOKS_LIKE_AN_ABSOLUTE_URI_TARGET_FILE_TYPES_COLON_1, self.name, es)
+                }
+                const empty = cand.continue_searching()
+                defer empty.free(a)
+                return self.create_resolved_module(a, &r, empty, false)
+            }
+            if (self.tracer.enabled) {
+                const es = types.extensions_to_string(a, self.extensions)
+                defer a.free(es)
+                self.tracer.write2(a, diag_gen.LOADING_MODULE_0_FROM_NODE_MODULES_FOLDER_TARGET_FILE_TYPES_COLON_1, self.name, es)
+            }
+            var nm_res = self.load_module_from_nearest_node_modules_directory(a, &r, false)
+            if (!nm_res.should_continue_searching()) {
+                const rm = self.create_resolved_module_handling_symlink(a, &r, &nm_res)
+                nm_res.free(a)
+                return rm
+            }
+            nm_res.free(a)
+            if (types.extensions_has(self.extensions, types.EXTENSIONS_DECLARATION)) {
+                var tr_res = self.resolve_from_type_root(a, &r)
+                if (!tr_res.should_continue_searching()) {
+                    const rm = self.create_resolved_module_handling_symlink(a, &r, &tr_res)
+                    tr_res.free(a)
+                    return rm
+                }
+                tr_res.free(a)
+            }
+        } else {
+            const candidate = cand.normalize_path_for_cjs_resolution(a, self.containing_directory, self.name)
+            defer candidate.free(a)
+            const rel_res = self.node_load_module_by_relative_name(a, &r, self.extensions, candidate, true)
+            defer rel_res.free(a)
+            const is_ext = rel_res.is_resolved() and cand.contains_lowercase_directory_sequence(rel_res.path, "/node_modules/")
+            return self.create_resolved_module(a, &r, rel_res, is_ext)
+        }
+        const empty = cand.continue_searching()
+        defer empty.free(a)
+        return self.create_resolved_module(a, &r, empty, false)
+    }
+
+    fn load_module_from_self_name_reference(inout self: ResolutionState, a: Allocator, inout r: DefaultResolver) cand.Resolved {
+        const cdir = a.concat(self.containing_directory, "")
+        defer a.free(cdir)
+        const scope_id = self.get_package_scope_for_path(a, &r, cdir)
+        if (scope_id == pkgcache.INFO_CACHE_ENTRY_ID_NONE) {
+            return cand.continue_searching()
+        }
+        const si = @as(i64, @as(u32, scope_id))
+        if (!r.data.package_json_cache.entries[si].has_contents) {
+            return cand.continue_searching()
+        }
+        const exports_id = r.data.package_json_cache.entries[si].contents.fields.paths.exports
+        if (r.data.package_json_cache.entries[si].contents.fields.store.is_falsy(exports_id)) {
+            return cand.continue_searching()
+        }
+        if (!r.data.package_json_cache.entries[si].contents.fields.header.name.is_valid()) {
+            return cand.continue_searching()
+        }
+        const pkg_name = a.concat(r.data.package_json_cache.entries[si].contents.fields.header.name.value, "")
+        defer a.free(pkg_name)
+        const parts = tspath.get_path_components(a, self.name)
+        defer a.free(parts)
+        const name_parts = tspath.get_path_components(a, pkg_name)
+        defer a.free(name_parts)
+        if (@len(parts) < @len(name_parts)) {
+            return cand.continue_searching()
+        }
+        var pi: i64 = 0
+        while (pi < @len(name_parts)) {
+            if (strings.compare(name_parts[pi], parts[pi]) != 0) {
+                return cand.continue_searching()
+            }
+            pi = pi + 1
+        }
+        var subpath: Buf(u8) = .empty
+        defer a.free(subpath)
+        if (@len(parts) > @len(name_parts)) {
+            a.append_str(&subpath, ".")
+            var ti = @len(name_parts)
+            while (ti < @len(parts)) {
+                a.append_str(&subpath, "/")
+                a.append_str(&subpath, parts[ti])
+                ti = ti + 1
+            }
+        } else {
+            a.append_str(&subpath, ".")
+        }
+
+        if (r.options.get_allow_js() and !cand.contains_lowercase_directory_sequence(self.containing_directory, "/node_modules/")) {
+            return self.load_module_from_exports(a, &r, scope_id, self.extensions, subpath)
+        }
+        const ts_or_dts = @as(i32, types.EXTENSIONS_TYPE_SCRIPT) | @as(i32, types.EXTENSIONS_DECLARATION)
+        const priority = @as(types.Extensions, @as(i32, self.extensions) & ts_or_dts)
+        const secondary = @as(types.Extensions, @as(i32, self.extensions) & ~ts_or_dts)
+        const res1 = self.load_module_from_exports(a, &r, scope_id, priority, subpath)
+        if (!res1.should_continue_searching()) {
+            return res1
+        }
+        res1.free(a)
+        return self.load_module_from_exports(a, &r, scope_id, secondary, subpath)
+    }
+
+    fn load_module_from_imports(inout self: ResolutionState, a: Allocator, inout r: DefaultResolver) cand.Resolved {
+        if (strings.compare(self.name, "#") == 0 or
+            (strings.has_prefix(self.name, "#/") and !types.node_resolution_features_has(self.features, types.NODE_RESOLUTION_FEATURES_IMPORTS_PATTERN_ROOT))) {
+            self.tracer.write1(a, diag_gen.INVALID_IMPORT_SPECIFIER_0_HAS_NO_POSSIBLE_RESOLUTIONS, self.name)
+            return cand.continue_searching()
+        }
+        const cdir = a.concat(self.containing_directory, "")
+        defer a.free(cdir)
+        const scope_id = self.get_package_scope_for_path(a, &r, cdir)
+        if (scope_id == pkgcache.INFO_CACHE_ENTRY_ID_NONE or !r.data.package_json_cache.entries[@as(i64, @as(u32, scope_id))].has_contents) {
+            self.tracer.write1(a, diag_gen.DIRECTORY_0_HAS_NO_CONTAINING_PACKAGE_JSON_SCOPE_IMPORTS_WILL_NOT_RESOLVE, self.containing_directory)
+            return cand.continue_searching()
+        }
+        const si = @as(i64, @as(u32, scope_id))
+        const imports_id = r.data.package_json_cache.entries[si].contents.fields.paths.imports
+        const scope_dir = a.concat(r.data.package_json_cache.entries[si].package_directory.name, "")
+        defer a.free(scope_dir)
+        if (r.data.package_json_cache.entries[si].contents.fields.store.kind(imports_id) != .object) {
+            self.tracer.write1(a, diag_gen.X_PACKAGE_JSON_SCOPE_0_HAS_NO_IMPORTS_DEFINED, scope_dir)
+            return cand.continue_searching()
+        }
+        const name_copy = a.concat(self.name, "")
+        defer a.free(name_copy)
+        const res = self.load_module_from_exports_or_imports(a, &r, self.extensions, name_copy, imports_id, scope_id, true)
+        if (!res.should_continue_searching()) {
+            return res
+        }
+        res.free(a)
+        self.tracer.write2(a, diag_gen.IMPORT_SPECIFIER_0_DOES_NOT_EXIST_IN_PACKAGE_JSON_SCOPE_AT_PATH_1, self.name, scope_dir)
+        return cand.continue_searching()
+    }
+
+    fn load_module_from_exports(inout self: ResolutionState, a: Allocator, inout r: DefaultResolver, pkg_id: pkgcache.InfoCacheEntryId, exts: types.Extensions, subpath: []u8) cand.Resolved {
+        if (pkg_id == pkgcache.INFO_CACHE_ENTRY_ID_NONE) {
+            return cand.continue_searching()
+        }
+        const si = @as(i64, @as(u32, pkg_id))
+        if (!r.data.package_json_cache.entries[si].has_contents) {
+            return cand.continue_searching()
+        }
+        const exports_id = r.data.package_json_cache.entries[si].contents.fields.paths.exports
+        if (r.data.package_json_cache.entries[si].contents.fields.store.is_falsy(exports_id)) {
+            return cand.continue_searching()
+        }
+        const ek = r.data.package_json_cache.entries[si].contents.fields.store.kind(exports_id)
+        if (strings.compare(subpath, ".") == 0) {
+            var main_export = jv.JSON_VALUE_ID_NONE
+            if (ek == .string or ek == .array) {
+                main_export = exports_id
+            } else if (ek == .object) {
+                if (ei.is_conditions(r.data.package_json_cache.entries[si].contents.fields.store, exports_id)) {
+                    main_export = exports_id
+                } else {
+                    main_export = r.data.package_json_cache.entries[si].contents.fields.store.object_get(exports_id, ".")
+                }
+            }
+            if (main_export != jv.JSON_VALUE_ID_NONE) {
+                return self.load_module_from_target_export_or_import(a, &r, exts, subpath, pkg_id, false, main_export, "", false, ".")
+            }
+        } else if (ek == .object and ei.is_subpaths(r.data.package_json_cache.entries[si].contents.fields.store, exports_id)) {
+            const res = self.load_module_from_exports_or_imports(a, &r, exts, subpath, exports_id, pkg_id, false)
+            if (!res.should_continue_searching()) {
+                return res
+            }
+            res.free(a)
+        }
+        const pkg_dir = a.concat(r.data.package_json_cache.entries[si].package_directory.name, "")
+        defer a.free(pkg_dir)
+        self.tracer.write2(a, diag_gen.EXPORT_SPECIFIER_0_DOES_NOT_EXIST_IN_PACKAGE_JSON_SCOPE_AT_PATH_1, subpath, pkg_dir)
+        return cand.continue_searching()
+    }
+
+    fn load_module_from_exports_or_imports(inout self: ResolutionState, a: Allocator, inout r: DefaultResolver, exts: types.Extensions, module_name: []u8, table_id: jv.JsonValueId, scope_id: pkgcache.InfoCacheEntryId, is_imports: bool) cand.Resolved {
+        const si = @as(i64, @as(u32, scope_id))
+        if (!strings.has_suffix(module_name, "/") and !strings.contains(module_name, "*")) {
+            const exact = r.data.package_json_cache.entries[si].contents.fields.store.object_get(table_id, module_name)
+            if (exact != jv.JSON_VALUE_ID_NONE) {
+                return self.load_module_from_target_export_or_import(a, &r, exts, module_name, scope_id, is_imports, exact, "", false, module_name)
+            }
+        }
+
+        // Collect expanding keys (keys with exactly one '*' or trailing '/') and sort with compare_pattern_keys.
+        var expanding: Buf(Buf(u8)) = .empty
+        defer a.free(expanding)
+        const n = r.data.package_json_cache.entries[si].contents.fields.store.object_len(table_id)
+        var i: i64 = 0
+        while (i < n) {
+            const k = r.data.package_json_cache.entries[si].contents.fields.store.object_key_at(table_id, i)
+            const star = strings.index(k, "*")
+            const single_star = star != -1 and !strings.contains(k[star + 1..], "*")
+            if (single_star or strings.has_suffix(k, "/")) {
+                a.push(&expanding, a.concat(k, ""))
+            }
+            i = i + 1
+        }
+        sort_pattern_keys(&expanding)
+
+        i = 0
+        while (i < @len(expanding)) {
+            const pot = expanding[i][0..]
+            if (types.node_resolution_features_has(self.features, types.NODE_RESOLUTION_FEATURES_EXPORTS_PATTERN_TRAILERS) and
+                cand.matches_pattern_with_trailer(pot, module_name)) {
+                const target = r.data.package_json_cache.entries[si].contents.fields.store.object_get(table_id, pot)
+                const star_pos = strings.index(pot, "*")
+                const sub = module_name[star_pos..@len(module_name) - (@len(pot) - 1 - star_pos)]
+                return self.load_module_from_target_export_or_import(a, &r, exts, module_name, scope_id, is_imports, target, sub, true, pot)
+            } else if (strings.has_suffix(pot, "*") and strings.has_prefix(module_name, pot[0..@len(pot) - 1])) {
+                const target = r.data.package_json_cache.entries[si].contents.fields.store.object_get(table_id, pot)
+                const sub = module_name[@len(pot) - 1..]
+                return self.load_module_from_target_export_or_import(a, &r, exts, module_name, scope_id, is_imports, target, sub, true, pot)
+            } else if (strings.has_prefix(module_name, pot)) {
+                const target = r.data.package_json_cache.entries[si].contents.fields.store.object_get(table_id, pot)
+                const sub = module_name[@len(pot)..]
+                return self.load_module_from_target_export_or_import(a, &r, exts, module_name, scope_id, is_imports, target, sub, false, pot)
+            }
+            i = i + 1
+        }
+        return cand.continue_searching()
+    }
+
+    fn load_module_from_target_export_or_import(inout self: ResolutionState, a: Allocator, inout r: DefaultResolver, exts: types.Extensions, module_name: []u8, scope_id: pkgcache.InfoCacheEntryId, is_imports: bool, target_id: jv.JsonValueId, subpath: []u8, is_pattern: bool, key: []u8) cand.Resolved {
+        const si = @as(i64, @as(u32, scope_id))
+        const tk = r.data.package_json_cache.entries[si].contents.fields.store.kind(target_id)
+        const scope_dir = a.concat(r.data.package_json_cache.entries[si].package_directory.name, "")
+        defer a.free(scope_dir)
+        const kind_label: str = if (is_imports) "imports" else "exports"
+
+        if (tk == .string) {
+            const target_str = a.concat(r.data.package_json_cache.entries[si].contents.fields.store.as_string(target_id), "")
+            defer a.free(target_str)
+            if (!is_pattern and @len(subpath) > 0 and !strings.has_suffix(target_str, "/")) {
+                self.tracer.write2(a, diag_gen.X_PACKAGE_JSON_SCOPE_0_HAS_INVALID_TYPE_FOR_TARGET_OF_SPECIFIER_1, scope_dir, module_name)
+                return cand.continue_searching()
+            }
+            if (!strings.has_prefix(target_str, "./")) {
+                if (is_imports and !strings.has_prefix(target_str, "../") and !strings.has_prefix(target_str, "/") and !tspath.is_rooted_disk_path(target_str)) {
+                    const combined = if (is_pattern) cand.replace_all(a, target_str, "*", subpath) else a.concat(target_str, subpath)
+                    defer a.free(combined)
+                    const scope_with_sep = tspath.ensure_trailing_directory_separator(a, scope_dir)
+                    defer a.free(scope_with_sep)
+                    self.tracer.write3(a, diag_gen.USING_0_SUBPATH_1_WITH_TARGET_2, "imports", key, combined)
+                    self.tracer.write2(a, diag_gen.RESOLVING_MODULE_0_FROM_1, combined, scope_with_sep)
+
+                    const saved_name = @replace(&self.name, a.concat(combined, ""))
+                    const saved_dir = @replace(&self.containing_directory, a.concat(scope_dir, ""))
+                    const saved_sep = self.containing_directory_has_trailing_separator
+                    self.containing_directory_has_trailing_separator = true
+
+                    const rec_res = self.resolve_node_like(a, &r)
+                    defer rec_res.free(a)
+
+                    a.free(@replace(&self.name, saved_name))
+                    a.free(@replace(&self.containing_directory, saved_dir))
+                    self.containing_directory_has_trailing_separator = saved_sep
+
+                    if (rec_res.is_resolved()) {
+                        return cand.Resolved{
+                            .stop = true,
+                            .path = a.concat(rec_res.resolved_file_name, ""),
+                            .extension = a.concat(rec_res.extension, ""),
+                            .package_id = rec_res.package_id.clone(a),
+                            .original_path = a.concat(rec_res.original_path, ""),
+                            .resolved_using_ts_extension = rec_res.resolved_using_ts_extension,
+                            .resolved_using_extra_extensions = false,
+                        }
+                    }
+                    return cand.continue_searching()
+                }
+                self.tracer.write2(a, diag_gen.X_PACKAGE_JSON_SCOPE_0_HAS_INVALID_TYPE_FOR_TARGET_OF_SPECIFIER_1, scope_dir, module_name)
+                return cand.continue_searching()
+            }
+
+            // Validate targetString path components (reject '.', '..', 'node_modules' after first component).
+            const parts = tspath.get_path_components(a, target_str)
+            defer a.free(parts)
+            const start_idx: i64 = if (tspath.path_is_relative(target_str)) 2 else 1
+            var pi = start_idx
+            while (pi < @len(parts)) {
+                const seg = parts[pi][0..]
+                if (strings.compare(seg, "..") == 0 or strings.compare(seg, ".") == 0 or strings.compare(seg, "node_modules") == 0) {
+                    self.tracer.write2(a, diag_gen.X_PACKAGE_JSON_SCOPE_0_HAS_INVALID_TYPE_FOR_TARGET_OF_SPECIFIER_1, scope_dir, module_name)
+                    return cand.continue_searching()
+                }
+                pi = pi + 1
+            }
+            const sub_parts = tspath.get_path_components(a, subpath)
+            defer a.free(sub_parts)
+            pi = 0
+            while (pi < @len(sub_parts)) {
+                const seg = sub_parts[pi][0..]
+                if (strings.compare(seg, "..") == 0 or strings.compare(seg, ".") == 0 or strings.compare(seg, "node_modules") == 0) {
+                    self.tracer.write2(a, diag_gen.X_PACKAGE_JSON_SCOPE_0_HAS_INVALID_TYPE_FOR_TARGET_OF_SPECIFIER_1, scope_dir, module_name)
+                    return cand.continue_searching()
+                }
+                pi = pi + 1
+            }
+
+            const target_path = if (is_pattern) cand.replace_all(a, target_str, "*", subpath) else a.concat(target_str, subpath)
+            defer a.free(target_path)
+            self.tracer.write3(a, diag_gen.USING_0_SUBPATH_1_WITH_TARGET_2, kind_label, key, target_path)
+
+            const final_path = cand.candidate_from_directory_path(a, scope_dir, target_path)
+            defer final_path.free(a)
+            const pkg_json_path = join_path(a, scope_dir, "package.json")
+            defer a.free(pkg_json_path)
+
+            var input_link = self.try_load_input_file_for_path(a, &r, final_path, subpath, pkg_json_path, is_imports)
+            if (!input_link.should_continue_searching()) {
+                if (input_link.is_resolved()) {
+                    const pid = self.get_package_id(a, &r, input_link.path, scope_id)
+                    const old_pid = @replace(&input_link.package_id, pid)
+                    old_pid.free(a)
+                }
+                return input_link
+            }
+            input_link.free(a)
+
+            var field_res = self.load_file_name_from_package_json_field(a, &r, exts, final_path, target_str)
+            if (!field_res.should_continue_searching()) {
+                if (field_res.is_resolved()) {
+                    const pid = self.get_package_id(a, &r, field_res.path, scope_id)
+                    const old_pid = @replace(&field_res.package_id, pid)
+                    old_pid.free(a)
+                }
+                return field_res
+            }
+            field_res.free(a)
+            return cand.continue_searching()
+        }
+
+        if (tk == .object) {
+            self.tracer.write0(a, diag_gen.ENTERING_CONDITIONAL_EXPORTS)
+            const n = r.data.package_json_cache.entries[si].contents.fields.store.object_len(target_id)
+            var i: i64 = 0
+            while (i < n) {
+                const cond_str = a.concat(r.data.package_json_cache.entries[si].contents.fields.store.object_key_at(target_id, i), "")
+                const sub_target = r.data.package_json_cache.entries[si].contents.fields.store.object_val_at(target_id, i)
+                if (self.condition_matches(a, cond_str)) {
+                    self.tracer.write2(a, diag_gen.MATCHED_0_CONDITION_1, kind_label, cond_str)
+                    const sub_res = self.load_module_from_target_export_or_import(a, &r, exts, module_name, scope_id, is_imports, sub_target, subpath, is_pattern, key)
+                    if (!sub_res.should_continue_searching()) {
+                        if (sub_res.is_resolved()) {
+                            self.tracer.write1(a, diag_gen.RESOLVED_UNDER_CONDITION_0, cond_str)
+                        }
+                        self.tracer.write0(a, diag_gen.EXITING_CONDITIONAL_EXPORTS)
+                        a.free(cond_str)
+                        return sub_res
+                    }
+                    sub_res.free(a)
+                    self.tracer.write1(a, diag_gen.FAILED_TO_RESOLVE_UNDER_CONDITION_0, cond_str)
+                } else {
+                    self.tracer.write1(a, diag_gen.SAW_NON_MATCHING_CONDITION_0, cond_str)
+                }
+                a.free(cond_str)
+                i = i + 1
+            }
+            self.tracer.write0(a, diag_gen.EXITING_CONDITIONAL_EXPORTS)
+            return cand.continue_searching()
+        }
+
+        if (tk == .array) {
+            const n = r.data.package_json_cache.entries[si].contents.fields.store.array_len(target_id)
+            if (n == 0) {
+                self.tracer.write2(a, diag_gen.X_PACKAGE_JSON_SCOPE_0_HAS_INVALID_TYPE_FOR_TARGET_OF_SPECIFIER_1, scope_dir, module_name)
+                return cand.continue_searching()
+            }
+            var i: i64 = 0
+            while (i < n) {
+                const elem = r.data.package_json_cache.entries[si].contents.fields.store.array_at(target_id, i)
+                const sub_res = self.load_module_from_target_export_or_import(a, &r, exts, module_name, scope_id, is_imports, elem, subpath, is_pattern, key)
+                if (!sub_res.should_continue_searching()) {
+                    return sub_res
+                }
+                sub_res.free(a)
+                i = i + 1
+            }
+        }
+
+        if (tk == .null_) {
+            self.tracer.write2(a, diag_gen.X_PACKAGE_JSON_SCOPE_0_EXPLICITLY_MAPS_SPECIFIER_1_TO_NULL, scope_dir, module_name)
+            return cand.unresolved()
+        }
+
+        self.tracer.write2(a, diag_gen.X_PACKAGE_JSON_SCOPE_0_HAS_INVALID_TYPE_FOR_TARGET_OF_SPECIFIER_1, scope_dir, module_name)
+        return cand.continue_searching()
+    }
+
+    fn try_load_input_file_for_path(inout self: ResolutionState, a: Allocator, inout r: DefaultResolver, final_candidate: cand.ResolutionCandidate, entry: []u8, package_path: []u8, is_imports: bool) cand.Resolved {
+        if (final_candidate.directory_only) {
+            return cand.continue_searching()
+        }
+        const final_file = final_candidate.path[0..]
+        const cs = r.fs.case_sensitivity
+        const pkg_dir = tspath.get_directory_path_from_normalized(package_path)
+        const config_ok = @len(r.options.config_file_path) == 0 or tspath.contains_path(a, pkg_dir, r.options.config_file_path, cs)
+
+        if (!self.is_config_lookup and
+            (@len(r.options.declaration_dir) != 0 or @len(r.options.out_dir) != 0) and
+            !cand.contains_lowercase_directory_sequence(final_file, "/node_modules/") and
+            config_ok) {
+            var root_dir: Buf(u8) = .empty
+            defer a.free(root_dir)
+            if (@len(r.options.root_dir) != 0) {
+                a.append_str(&root_dir, r.options.root_dir)
+            } else if (@len(r.options.config_file_path) != 0) {
+                a.append_str(&root_dir, tspath.get_directory_path_from_normalized(r.options.config_file_path))
+            } else {
+                const msg = if (is_imports)
+                    diag_gen.THE_PROJECT_ROOT_IS_AMBIGUOUS_BUT_IS_REQUIRED_TO_RESOLVE_IMPORT_MAP_ENTRY_0_IN_FILE_1_SUPPLY_THE_ROOTDIR_COMPILER_OPTION_TO_DISAMBIGUATE
+                else
+                    diag_gen.THE_PROJECT_ROOT_IS_AMBIGUOUS_BUT_IS_REQUIRED_TO_RESOLVE_EXPORT_MAP_ENTRY_0_IN_FILE_1_SUPPLY_THE_ROOTDIR_COMPILER_OPTION_TO_DISAMBIGUATE
+                var dargs: Buf(Buf(u8)) = .empty
+                if (@len(entry) == 0) {
+                    a.push(&dargs, a.concat(".", ""))
+                } else {
+                    a.push(&dargs, a.concat(entry, ""))
+                }
+                a.push(&dargs, a.concat(package_path, ""))
+                a.push(&self.diagnostics, types.DiagAndArgs{ .message = msg, .args = dargs })
+                return cand.unresolved()
+            }
+
+            var out_dirs: Buf(str) = .empty
+            defer a.free(out_dirs)
+            if (@len(r.options.declaration_dir) != 0) {
+                a.push(&out_dirs, r.options.declaration_dir)
+            }
+            if (@len(r.options.out_dir) != 0 and strings.compare(r.options.out_dir, r.options.declaration_dir) != 0) {
+                a.push(&out_dirs, r.options.out_dir)
+            }
+
+            const js_and_dts = [_]str{
+                ext.EXTENSION_MJS, ext.EXTENSION_CJS, ext.EXTENSION_JS, ext.EXTENSION_JSON,
+                ext.EXTENSION_DMTS, ext.EXTENSION_DCTS, ext.EXTENSION_DTS,
+            }
+            var oi: i64 = 0
+            while (oi < @len(out_dirs)) {
+                const cdir = out_dirs[oi]
+                if (tspath.contains_path(a, cdir, final_file, cs)) {
+                    const rel = tspath.get_relative_path_from_directory(a, cdir, final_file, cs)
+                    defer a.free(rel)
+                    const possible_base = tspath.resolve_path_without_trailing_directory_separator(a, root_dir, [_][]u8{ rel }[0..])
+                    defer a.free(possible_base)
+                    for (js_and_dts) |je| {
+                        if (tspath.file_extension_is(possible_base, je)) {
+                            const input_exts = ext.get_possible_original_input_extension_for_extension(a, possible_base)
+                            defer a.free(input_exts)
+                            var ie: i64 = 0
+                            while (ie < @len(input_exts)) {
+                                const pe = input_exts[ie][0..]
+                                if (cand.extension_is_ok(self.extensions, pe)) {
+                                    const with_ext = ext.change_extension(a, possible_base, pe)
+                                    defer a.free(with_ext)
+                                    if (r.fs.file_exists_path(a, with_ext)) {
+                                        const fc = cand.candidate_from_file_name(a, with_ext)
+                                        defer fc.free(a)
+                                        const res = self.load_file_name_from_package_json_field(a, &r, self.extensions, fc, "")
+                                        if (!res.should_continue_searching()) {
+                                            return res
+                                        }
+                                        res.free(a)
+                                    }
+                                }
+                                ie = ie + 1
+                            }
+                        }
+                    }
+                }
+                oi = oi + 1
+            }
+        }
+        return cand.continue_searching()
+    }
+
+    fn load_module_from_nearest_node_modules_directory(inout self: ResolutionState, a: Allocator, inout r: DefaultResolver, types_scope_only: bool) cand.Resolved {
+        const ts_or_dts = @as(i32, types.EXTENSIONS_TYPE_SCRIPT) | @as(i32, types.EXTENSIONS_DECLARATION)
+        const priority = @as(types.Extensions, @as(i32, self.extensions) & ts_or_dts)
+        const secondary = @as(types.Extensions, @as(i32, self.extensions) & ~ts_or_dts)
+        if (@as(i32, priority) != 0) {
+            if (self.tracer.enabled) {
+                const ps = types.extensions_to_string(a, priority)
+                defer a.free(ps)
+                self.tracer.write1(a, diag_gen.SEARCHING_ALL_ANCESTOR_NODE_MODULES_DIRECTORIES_FOR_PREFERRED_EXTENSIONS_COLON_0, ps)
+            }
+            const res = self.load_module_from_nearest_node_modules_directory_worker(a, &r, priority, types_scope_only)
+            if (!res.should_continue_searching()) {
+                return res
+            }
+            res.free(a)
+        }
+        if (@as(i32, secondary) != 0 and !types_scope_only) {
+            if (self.tracer.enabled) {
+                const ss = types.extensions_to_string(a, secondary)
+                defer a.free(ss)
+                self.tracer.write1(a, diag_gen.SEARCHING_ALL_ANCESTOR_NODE_MODULES_DIRECTORIES_FOR_FALLBACK_EXTENSIONS_COLON_0, ss)
+            }
+            return self.load_module_from_nearest_node_modules_directory_worker(a, &r, secondary, types_scope_only)
+        }
+        return cand.continue_searching()
+    }
+
+    fn load_module_from_nearest_node_modules_directory_worker(inout self: ResolutionState, a: Allocator, inout r: DefaultResolver, exts: types.Extensions, types_scope_only: bool) cand.Resolved {
+        var dir = a.concat(self.containing_directory, "")
+        defer a.free(dir)
+        while (true) {
+            const base = tspath.get_base_file_name_from_normalized(dir)
+            if (strings.compare(base, "node_modules") != 0) {
+                const res = self.load_module_from_immediate_node_modules_directory(a, &r, exts, dir, types_scope_only)
+                if (!res.should_continue_searching()) {
+                    return res
+                }
+                res.free(a)
+            }
+            const parent = tspath.get_directory_path_from_normalized(dir)
+            if (strings.compare(parent, dir) == 0) {
+                break
+            }
+            const next_dir = a.concat(parent, "")
+            a.free(@replace(&dir, next_dir))
+        }
+        return cand.continue_searching()
+    }
+
+    fn load_module_from_immediate_node_modules_directory(inout self: ResolutionState, a: Allocator, inout r: DefaultResolver, exts: types.Extensions, directory: []u8, types_scope_only: bool) cand.Resolved {
+        const nm_folder = join_path(a, directory, "node_modules")
+        defer a.free(nm_folder)
+        if (!r.fs.directory_exists_path(a, nm_folder)) {
+            self.tracer.write1(a, diag_gen.DIRECTORY_0_DOES_NOT_EXIST_SKIPPING_ALL_LOOKUPS_IN_IT, nm_folder)
+            return cand.continue_searching()
+        }
+
+        if (!types_scope_only) {
+            const name_copy = a.concat(self.name, "")
+            defer a.free(name_copy)
+            const pkg_res = self.load_module_from_specific_node_modules_directory(a, &r, exts, name_copy, nm_folder)
+            if (!pkg_res.should_continue_searching()) {
+                return pkg_res
+            }
+            pkg_res.free(a)
+        }
+
+        if (types.extensions_has(exts, types.EXTENSIONS_DECLARATION)) {
+            const at_types = join_path(a, nm_folder, "@types")
+            defer a.free(at_types)
+            if (!r.fs.directory_exists_path(a, at_types)) {
+                self.tracer.write1(a, diag_gen.DIRECTORY_0_DOES_NOT_EXIST_SKIPPING_ALL_LOOKUPS_IN_IT, at_types)
+                return cand.continue_searching()
+            }
+            const name_for_mangle = a.concat(self.name, "")
+            defer a.free(name_for_mangle)
+            const mangled = self.mangle_scoped_package_name(a, name_for_mangle)
+            defer a.free(mangled)
+            return self.load_module_from_specific_node_modules_directory(a, &r, types.EXTENSIONS_DECLARATION, mangled, at_types)
+        }
+
+        return cand.continue_searching()
+    }
+
+    fn run_loader(inout self: ResolutionState, a: Allocator, inout r: DefaultResolver, exts: types.Extensions, c: cand.ResolutionCandidate, lkind: LoaderKind, rest: []u8, pkg_entry_id: pkgcache.InfoCacheEntryId, package_file_str: []u8) cand.Resolved {
+        switch (lkind) {
+            .relative => {
+                return self.node_load_module_by_relative_name(a, &r, exts, c, true)
+            }
+            .specific_node_module => {
+                if (@len(rest) != 0 or !self.esm_mode) {
+                    var from_file = self.load_module_from_file(a, &r, exts, c)
+                    if (!from_file.should_continue_searching()) {
+                        if (from_file.is_resolved()) {
+                            const pid = self.get_package_id(a, &r, from_file.path, pkg_entry_id)
+                            const old_pid = @replace(&from_file.package_id, pid)
+                            old_pid.free(a)
+                        }
+                        return from_file
+                    }
+                    from_file.free(a)
+                }
+                var from_dir = self.load_node_module_from_directory_worker(a, &r, exts, c.as_directory_path(), pkg_entry_id)
+                if (!from_dir.should_continue_searching()) {
+                    if (from_dir.is_resolved()) {
+                        const pid = self.get_package_id(a, &r, from_dir.path, pkg_entry_id)
+                        const old_pid = @replace(&from_dir.package_id, pid)
+                        old_pid.free(a)
+                    }
+                    return from_dir
+                }
+                from_dir.free(a)
+                if (@len(rest) == 0 and pkg_entry_id != pkgcache.INFO_CACHE_ENTRY_ID_NONE and self.esm_mode) {
+                    const si = @as(i64, @as(u32, pkg_entry_id))
+                    if (r.data.package_json_cache.entries[si].has_contents) {
+                        const exp_id = r.data.package_json_cache.entries[si].contents.fields.paths.exports
+                        const ek = r.data.package_json_cache.entries[si].contents.fields.store.kind(exp_id)
+                        if (ek == .not_present or ek == .null_) {
+                            const idx_cand = cand.candidate_from_directory_path(a, c.as_directory_path(), "index.js")
+                            defer idx_cand.free(a)
+                            var idx_res = self.load_module_from_file(a, &r, exts, idx_cand)
+                            if (!idx_res.should_continue_searching()) {
+                                if (idx_res.is_resolved()) {
+                                    const pid = self.get_package_id(a, &r, idx_res.path, pkg_entry_id)
+                                    const old_pid = @replace(&idx_res.package_id, pid)
+                                    old_pid.free(a)
+                                }
+                                return idx_res
+                            }
+                            idx_res.free(a)
+                        }
+                    }
+                }
+                return cand.continue_searching()
+            }
+            .directory_package_file => {
+                const from_file = self.load_file_name_from_package_json_field(a, &r, exts, c, package_file_str)
+                if (!from_file.should_continue_searching()) {
+                    return from_file
+                }
+                from_file.free(a)
+
+                var expanded = exts
+                if (exts == types.EXTENSIONS_DECLARATION) {
+                    expanded = @as(types.Extensions, @as(i32, types.EXTENSIONS_TYPE_SCRIPT) | @as(i32, types.EXTENSIONS_DECLARATION))
+                }
+                const save_esm = self.esm_mode
+                const save_from_cfg = self.candidate_ending_is_from_config
+                self.candidate_ending_is_from_config = true
+                if (pkg_entry_id != pkgcache.INFO_CACHE_ENTRY_ID_NONE) {
+                    const si = @as(i64, @as(u32, pkg_entry_id))
+                    if (r.data.package_json_cache.entries[si].has_contents and
+                        strings.compare(r.data.package_json_cache.entries[si].contents.fields.header.type_.value, "module") != 0) {
+                        self.esm_mode = false
+                    }
+                }
+                const res = self.node_load_module_by_relative_name(a, &r, expanded, c, false)
+                self.esm_mode = save_esm
+                self.candidate_ending_is_from_config = save_from_cfg
+                return res
+            }
+        }
+    }
+
+    fn load_module_from_specific_node_modules_directory(inout self: ResolutionState, a: Allocator, inout r: DefaultResolver, exts: types.Extensions, module_name: []u8, node_modules_dir: []u8) cand.Resolved {
+        const candidate = cand.candidate_from_directory_path(a, node_modules_dir, module_name)
+        defer candidate.free(a)
+        const cand_dir = candidate.as_directory_path()
+        const parsed = mutil.parse_package_name(a, module_name)
+        defer parsed.free(a)
+
+        var package_dir: Buf(u8) = .empty
+        defer a.free(package_dir)
+        if (@len(parsed.package_name) == 0) {
+            a.append_str(&package_dir, cand_dir)
+        } else {
+            const joined = join_path(a, node_modules_dir, parsed.package_name)
+            a.free(@replace(&package_dir, joined))
+        }
+
+        if (self.resolve_package_directory_only) {
+            if (r.fs.directory_exists_path(a, package_dir)) {
+                return cand.resolved_file(a, package_dir, "", false, false)
+            }
+            return cand.continue_searching()
+        }
+
+        var root_pkg_id = pkgcache.INFO_CACHE_ENTRY_ID_NONE
+        var pkg_id = self.get_package_json_info(a, &r, cand_dir)
+        if (@len(parsed.rest) != 0 and pkg_id != pkgcache.INFO_CACHE_ENTRY_ID_NONE) {
+            if (types.node_resolution_features_has(self.features, types.NODE_RESOLUTION_FEATURES_EXPORTS)) {
+                root_pkg_id = self.get_package_json_info(a, &r, package_dir)
+            }
+            var root_has_exports = false
+            if (root_pkg_id != pkgcache.INFO_CACHE_ENTRY_ID_NONE) {
+                const rsi = @as(i64, @as(u32, root_pkg_id))
+                if (r.data.package_json_cache.entries[rsi].has_contents) {
+                    const rexp = r.data.package_json_cache.entries[rsi].contents.fields.paths.exports
+                    if (r.data.package_json_cache.entries[rsi].contents.fields.store.kind(rexp) != .not_present) {
+                        root_has_exports = true
+                    }
+                }
+            }
+            if (!root_has_exports) {
+                const from_file = self.load_module_from_file(a, &r, exts, candidate)
+                if (!from_file.should_continue_searching()) {
+                    return from_file
+                }
+                from_file.free(a)
+
+                var from_dir = self.load_node_module_from_directory_worker(a, &r, exts, cand_dir, pkg_id)
+                if (!from_dir.should_continue_searching()) {
+                    if (from_dir.is_resolved()) {
+                        const pid = self.get_package_id(a, &r, from_dir.path, pkg_id)
+                        const old_pid = @replace(&from_dir.package_id, pid)
+                        old_pid.free(a)
+                    }
+                    return from_dir
+                }
+                from_dir.free(a)
+            }
+        }
+
+        if (@len(parsed.rest) != 0) {
+            pkg_id = root_pkg_id
+            if (pkg_id == pkgcache.INFO_CACHE_ENTRY_ID_NONE) {
+                pkg_id = self.get_package_json_info(a, &r, package_dir)
+            }
+        }
+
+        if (pkg_id != pkgcache.INFO_CACHE_ENTRY_ID_NONE) {
+            self.resolved_package_directory = true
+            const si = @as(i64, @as(u32, pkg_id))
+            if (r.data.package_json_cache.entries[si].has_contents) {
+                const exp_id = r.data.package_json_cache.entries[si].contents.fields.paths.exports
+                if (types.node_resolution_features_has(self.features, types.NODE_RESOLUTION_FEATURES_EXPORTS) and
+                    !r.data.package_json_cache.entries[si].contents.fields.store.is_falsy(exp_id)) {
+                    const sub = if (@len(parsed.rest) != 0) a.concat("./", parsed.rest) else a.concat(".", "")
+                    defer a.free(sub)
+                    return self.load_module_from_exports(a, &r, pkg_id, exts, sub)
+                }
+                if (@len(parsed.rest) != 0) {
+                    self.ensure_version_paths(a, &r, pkg_id)
+                    if (r.data.package_json_cache.entries[si].contents.version_paths.exists()) {
+                        const vp_ver = a.concat(r.data.package_json_cache.entries[si].contents.version_paths.version, "")
+                        defer a.free(vp_ver)
+                        self.tracer.write3(a, diag_gen.X_PACKAGE_JSON_HAS_A_TYPESVERSIONS_ENTRY_0_THAT_MATCHES_COMPILER_VERSION_1_LOOKING_FOR_A_PATTERN_TO_MATCH_MODULE_NAME_2, vp_ver, ver.VERSION, parsed.rest)
+                        const from_vp = self.try_load_module_using_version_paths(a, &r, exts, parsed.rest, package_dir, pkg_id, .specific_node_module, parsed.rest, pkg_id, "")
+                        if (!from_vp.should_continue_searching()) {
+                            return from_vp
+                        }
+                        from_vp.free(a)
+                    }
+                }
+            }
+        }
+        return self.run_loader(a, &r, exts, candidate, .specific_node_module, parsed.rest, pkg_id, "")
+    }
+
+    fn ensure_version_paths(inout self: ResolutionState, a: Allocator, inout r: DefaultResolver, pkg_id: pkgcache.InfoCacheEntryId) void {
+        const si = @as(i64, @as(u32, pkg_id))
+        if (!r.data.package_json_cache.entries[si].has_contents) {
+            return
+        }
+        r.data.package_json_cache.entries[si].contents.compute_version_paths(a)
+        if (self.tracer.enabled) {
+            var ti: i64 = 0
+            while (ti < @len(r.data.package_json_cache.entries[si].contents.version_traces)) {
+                var args: Buf(Buf(u8)) = .empty
+                var ai: i64 = 0
+                while (ai < @len(r.data.package_json_cache.entries[si].contents.version_traces[ti].args)) {
+                    a.push(&args, a.concat(r.data.package_json_cache.entries[si].contents.version_traces[ti].args[ai], ""))
+                    ai = ai + 1
+                }
+                a.push(&self.tracer.traces, types.DiagAndArgs{
+                    .message = r.data.package_json_cache.entries[si].contents.version_traces[ti].message,
+                    .args = args,
+                })
+                ti = ti + 1
+            }
+        }
+    }
+
+    fn try_load_module_using_version_paths(inout self: ResolutionState, a: Allocator, inout r: DefaultResolver, exts: types.Extensions, module_name: []u8, containing_dir: []u8, pkg_id: pkgcache.InfoCacheEntryId, lkind: LoaderKind, rest: []u8, lpkg: pkgcache.InfoCacheEntryId, pkg_file_str: []u8) cand.Resolved {
+        const si = @as(i64, @as(u32, pkg_id))
+        var keys: Buf(Buf(u8)) = .empty
+        defer a.free(keys)
+        var i: i64 = 0
+        while (i < @len(r.data.package_json_cache.entries[si].contents.version_paths.paths)) {
+            a.push(&keys, a.concat(r.data.package_json_cache.entries[si].contents.version_paths.paths[i].key, ""))
+            i = i + 1
+        }
+        const pp = mcache.try_parse_patterns(a, keys[0..])
+        defer pp.free(a)
+        const matched = mcache.match_pattern_or_exact(a, pp, module_name)
+        defer matched.free(a)
+        if (!matched.is_valid()) {
+            return cand.continue_searching()
+        }
+        const matched_star = matched.matched_text(module_name)
+        self.tracer.write2(a, diag_gen.MODULE_NAME_0_MATCHED_PATTERN_1, module_name, matched.text)
+
+        // Find substitutions for matched.text.
+        var subs: Buf(Buf(u8)) = .empty
+        defer a.free(subs)
+        i = 0
+        while (i < @len(r.data.package_json_cache.entries[si].contents.version_paths.paths)) {
+            if (strings.compare(r.data.package_json_cache.entries[si].contents.version_paths.paths[i].key, matched.text) == 0) {
+                var j: i64 = 0
+                while (j < @len(r.data.package_json_cache.entries[si].contents.version_paths.paths[i].paths)) {
+                    a.push(&subs, a.concat(r.data.package_json_cache.entries[si].contents.version_paths.paths[i].paths[j], ""))
+                    j = j + 1
+                }
+                break
+            }
+            i = i + 1
+        }
+        return self.try_substitutions(a, &r, exts, containing_dir, subs[0..], matched_star, lkind, rest, lpkg, pkg_file_str)
+    }
+
+    fn try_substitutions(inout self: ResolutionState, a: Allocator, inout r: DefaultResolver, exts: types.Extensions, containing_dir: []u8, subs: []Buf(u8), matched_star: []u8, lkind: LoaderKind, rest: []u8, lpkg: pkgcache.InfoCacheEntryId, pkg_file_str: []u8) cand.Resolved {
+        var i: i64 = 0
+        while (i < @len(subs)) {
+            const subst = subs[i][0..]
+            const path_s = cand.replace_first(a, subst, "*", matched_star)
+            const c = cand.candidate_from_directory_path(a, containing_dir, path_s)
+            self.tracer.write2(a, diag_gen.TRYING_SUBSTITUTION_0_CANDIDATE_MODULE_LOCATION_COLON_1, subst, path_s)
+            a.free(path_s)
+
+            const ext_from_subst = ext.try_get_extension_from_path(subst)
+            if (@len(ext_from_subst) != 0) {
+                const tf = self.try_file(a, &r, c)
+                if (tf.ok) {
+                    const out = cand.resolved_file(a, tf.path, ext_from_subst, false, false)
+                    a.free(tf.path)
+                    c.free(a)
+                    return out
+                }
+                a.free(tf.path)
+            }
+            const save_from_cfg = self.candidate_ending_is_from_config
+            if (@len(ext_from_subst) != 0) {
+                self.candidate_ending_is_from_config = true
+            }
+            const res = self.run_loader(a, &r, exts, c, lkind, rest, lpkg, pkg_file_str)
+            self.candidate_ending_is_from_config = save_from_cfg
+            c.free(a)
+            if (!res.should_continue_searching()) {
+                return res
+            }
+            res.free(a)
+            i = i + 1
+        }
+        return cand.continue_searching()
+    }
+
+    fn try_load_module_using_optional_resolution_settings(inout self: ResolutionState, a: Allocator, inout r: DefaultResolver) cand.Resolved {
+        const from_paths = self.try_load_module_using_paths_if_eligible(a, &r)
+        if (!from_paths.should_continue_searching()) {
+            return from_paths
+        }
+        from_paths.free(a)
+        if (!tspath.is_external_module_name_relative(self.name)) {
+            return cand.continue_searching()
+        }
+        return self.try_load_module_using_root_dirs(a, &r)
+    }
+
+    fn try_load_module_using_paths_if_eligible(inout self: ResolutionState, a: Allocator, inout r: DefaultResolver) cand.Resolved {
+        if (@len(r.path_options.paths) > 0 and !tspath.path_is_relative(self.name)) {
+            self.tracer.write1(a, diag_gen.X_PATHS_OPTION_IS_SPECIFIED_LOOKING_FOR_A_PATTERN_TO_MATCH_MODULE_NAME_0, self.name)
+        } else {
+            return cand.continue_searching()
+        }
+        const base_dir = if (@len(r.options.paths_base_path) != 0) a.concat(r.options.paths_base_path, "") else a.concat(r.base_directory, "")
+        defer a.free(base_dir)
+        r.ensure_parsed_paths(a)
+        const matched = mcache.match_pattern_or_exact(a, r.parsed_paths, self.name)
+        defer matched.free(a)
+        if (!matched.is_valid()) {
+            return cand.continue_searching()
+        }
+        const matched_star = a.concat(matched.matched_text(self.name), "")
+        defer a.free(matched_star)
+        self.tracer.write2(a, diag_gen.MODULE_NAME_0_MATCHED_PATTERN_1, self.name, matched.text)
+
+        var subs: Buf(Buf(u8)) = .empty
+        defer a.free(subs)
+        var i: i64 = 0
+        while (i < @len(r.path_options.paths)) {
+            if (strings.compare(r.path_options.paths[i].pattern, matched.text) == 0) {
+                var j: i64 = 0
+                while (j < @len(r.path_options.paths[i].substitutions)) {
+                    a.push(&subs, a.concat(r.path_options.paths[i].substitutions[j], ""))
+                    j = j + 1
+                }
+                break
+            }
+            i = i + 1
+        }
+        return self.try_substitutions(a, &r, self.extensions, base_dir, subs[0..], matched_star, .relative, "", pkgcache.INFO_CACHE_ENTRY_ID_NONE, "")
+    }
+
+    fn try_load_module_using_root_dirs(inout self: ResolutionState, a: Allocator, inout r: DefaultResolver) cand.Resolved {
+        if (@len(r.path_options.root_dirs) == 0) {
+            return cand.continue_searching()
+        }
+        self.tracer.write1(a, diag_gen.X_ROOTDIRS_OPTION_IS_SET_USING_IT_TO_RESOLVE_RELATIVE_MODULE_NAME_0, self.name)
+        const candidate = cand.candidate_from_directory_path(a, self.containing_directory, self.name)
+        defer candidate.free(a)
+        const cand_str = candidate.as_string(a)
+        defer a.free(cand_str)
+
+        var matched_idx: i64 = -1
+        var matched_len: i64 = 0
+        var i: i64 = 0
+        while (i < @len(r.path_options.root_dirs)) {
+            const rd = r.path_options.root_dirs[i][0..]
+            const is_longest = candidate.has_directory_prefix(a, rd) and (matched_idx < 0 or matched_len < @len(rd))
+            if (self.tracer.enabled) {
+                const rd_sep = tspath.ensure_trailing_directory_separator(a, rd)
+                defer a.free(rd_sep)
+                const b_s: str = if (is_longest) "true" else "false"
+                self.tracer.write3(a, diag_gen.CHECKING_IF_0_IS_THE_LONGEST_MATCHING_PREFIX_FOR_1_2, rd_sep, cand_str, b_s)
+            }
+            if (is_longest) {
+                matched_idx = i
+                matched_len = @len(rd)
+            }
+            i = i + 1
+        }
+        if (matched_idx < 0) {
+            return cand.continue_searching()
+        }
+        const matched_rd = a.concat(r.path_options.root_dirs[matched_idx], "")
+        defer a.free(matched_rd)
+        const matched_rd_sep = tspath.ensure_trailing_directory_separator(a, matched_rd)
+        defer a.free(matched_rd_sep)
+        self.tracer.write2(a, diag_gen.LONGEST_MATCHING_PREFIX_FOR_0_IS_1, cand_str, matched_rd_sep)
+
+        const suffix = candidate.relative_to_directory(a, matched_rd)
+        defer a.free(suffix)
+        self.tracer.write3(a, diag_gen.LOADING_0_FROM_THE_ROOT_DIR_1_CANDIDATE_LOCATION_2, suffix, matched_rd_sep, cand_str)
+
+        const first_res = self.node_load_module_by_relative_name(a, &r, self.extensions, candidate, true)
+        if (!first_res.should_continue_searching()) {
+            return first_res
+        }
+        first_res.free(a)
+
+        self.tracer.write0(a, diag_gen.TRYING_OTHER_ENTRIES_IN_ROOTDIRS)
+        i = 0
+        while (i < @len(r.path_options.root_dirs)) {
+            if (i != matched_idx) {
+                const rd = a.concat(r.path_options.root_dirs[i], "")
+                const other_cand = cand.candidate_from_directory_path(a, rd, suffix)
+                if (self.tracer.enabled) {
+                    const ocs = other_cand.as_string(a)
+                    defer a.free(ocs)
+                    self.tracer.write3(a, diag_gen.LOADING_0_FROM_THE_ROOT_DIR_1_CANDIDATE_LOCATION_2, suffix, rd, ocs)
+                }
+                const other_res = self.node_load_module_by_relative_name(a, &r, self.extensions, other_cand, true)
+                other_cand.free(a)
+                a.free(rd)
+                if (!other_res.should_continue_searching()) {
+                    return other_res
+                }
+                other_res.free(a)
+            }
+            i = i + 1
+        }
+        self.tracer.write0(a, diag_gen.MODULE_RESOLUTION_USING_ROOTDIRS_HAS_FAILED)
+        return cand.continue_searching()
+    }
+
+    fn resolve_type_reference_directive(inout self: ResolutionState, a: Allocator, inout r: DefaultResolver, type_roots: []Buf(u8), from_config: bool, from_inferred: bool) types.ResolvedTypeReferenceDirective {
+        if (@len(type_roots) > 0) {
+            if (self.tracer.enabled) {
+                var joined: Buf(u8) = .empty
+                defer a.free(joined)
+                var j: i64 = 0
+                while (j < @len(type_roots)) {
+                    if (j > 0) {
+                        a.append_str(&joined, ", ")
+                    }
+                    a.append_str(&joined, type_roots[j])
+                    j = j + 1
+                }
+                self.tracer.write1(a, diag_gen.RESOLVING_WITH_PRIMARY_SEARCH_PATH_0, joined)
+            }
+            var i: i64 = 0
+            while (i < @len(type_roots)) {
+                const tr = type_roots[i][0..]
+                const candidate = self.get_candidate_from_type_root(a, tr)
+                if (!r.fs.directory_exists_path(a, tr)) {
+                    self.tracer.write1(a, diag_gen.DIRECTORY_0_DOES_NOT_EXIST_SKIPPING_ALL_LOOKUPS_IN_IT, tr)
+                    candidate.free(a)
+                    i = i + 1
+                    continue
+                }
+                if (from_config and !candidate.has_trailing_directory_separator()) {
+                    var from_file = self.load_module_from_file(a, &r, types.EXTENSIONS_DECLARATION, candidate)
+                    if (!from_file.should_continue_searching()) {
+                        if (from_file.is_resolved()) {
+                            const pkg_dir = mutil.node_module_package_root_for_file(from_file.path)
+                            if (@len(pkg_dir) != 0) {
+                                const pinfo = self.get_package_json_info(a, &r, pkg_dir)
+                                const pid = self.get_package_id(a, &r, from_file.path, pinfo)
+                                const old_pid = @replace(&from_file.package_id, pid)
+                                old_pid.free(a)
+                            }
+                        }
+                        const out = self.create_resolved_type_reference_directive(a, &r, from_file, true)
+                        from_file.free(a)
+                        candidate.free(a)
+                        return out
+                    }
+                    from_file.free(a)
+                }
+                const from_dir = self.load_node_module_from_directory(a, &r, types.EXTENSIONS_DECLARATION, candidate, true)
+                candidate.free(a)
+                if (!from_dir.should_continue_searching()) {
+                    const out = self.create_resolved_type_reference_directive(a, &r, from_dir, true)
+                    from_dir.free(a)
+                    return out
+                }
+                from_dir.free(a)
+                i = i + 1
+            }
+        } else {
+            self.tracer.write0(a, diag_gen.ROOT_DIRECTORY_CANNOT_BE_DETERMINED_SKIPPING_PRIMARY_SEARCH_PATHS)
+        }
+
+        // Secondary lookup
+        var res = cand.continue_searching()
+        if (!from_config or !from_inferred) {
+            if (self.tracer.enabled) {
+                const cdp = self.containing_directory_path(a)
+                defer a.free(cdp)
+                self.tracer.write1(a, diag_gen.LOOKING_UP_IN_NODE_MODULES_FOLDER_INITIAL_LOCATION_0, cdp)
+            }
+            if (!tspath.is_external_module_name_relative(self.name)) {
+                const next = self.load_module_from_nearest_node_modules_directory(a, &r, false)
+                const old = @replace(&res, next)
+                old.free(a)
+            } else {
+                const c = cand.normalize_path_for_cjs_resolution(a, self.containing_directory, self.name)
+                defer c.free(a)
+                const next = self.node_load_module_by_relative_name(a, &r, types.EXTENSIONS_DECLARATION, c, true)
+                const old = @replace(&res, next)
+                old.free(a)
+            }
+        } else {
+            self.tracer.write0(a, diag_gen.RESOLVING_TYPE_REFERENCE_DIRECTIVE_FOR_PROGRAM_THAT_SPECIFIES_CUSTOM_TYPEROOTS_SKIPPING_LOOKUP_IN_NODE_MODULES_FOLDER)
+        }
+        const out = self.create_resolved_type_reference_directive(a, &r, res, false)
+        res.free(a)
+        return out
+    }
+
+    fn get_candidate_from_type_root(inout self: ResolutionState, a: Allocator, type_root: []u8) cand.ResolutionCandidate {
+        const base = tspath.get_base_file_name_from_normalized(type_root)
+        const parent = tspath.get_directory_path_from_normalized(type_root)
+        const parent_base = tspath.get_base_file_name_from_normalized(parent)
+        if (strings.compare(base, "@types") == 0 and strings.compare(parent_base, "node_modules") == 0) {
+            const name_for_mangle = a.concat(self.name, "")
+            defer a.free(name_for_mangle)
+            const mangled = self.mangle_scoped_package_name(a, name_for_mangle)
+            defer a.free(mangled)
+            return cand.candidate_from_directory_path(a, type_root, mangled)
+        }
+        return cand.candidate_from_directory_path(a, type_root, self.name)
+    }
+
+    fn mangle_scoped_package_name(inout self: ResolutionState, a: Allocator, name: []u8) Buf(u8) {
+        const mangled = mutil.mangle_scoped_package_name(a, name)
+        if (self.tracer.enabled and strings.compare(mangled, name) != 0) {
+            self.tracer.write1(a, diag_gen.SCOPED_PACKAGE_DETECTED_LOOKING_IN_0, mangled)
+        }
+        return mangled
+    }
+
+    fn resolve_from_type_root(inout self: ResolutionState, a: Allocator, inout r: DefaultResolver) cand.Resolved {
+        if (!r.path_options.has_type_roots) {
+            return cand.continue_searching()
+        }
+        var i: i64 = 0
+        while (i < @len(r.path_options.type_roots)) {
+            const tr = a.concat(r.path_options.type_roots[i], "")
+            const candidate = self.get_candidate_from_type_root(a, tr)
+            if (!r.fs.directory_exists_path(a, tr)) {
+                self.tracer.write1(a, diag_gen.DIRECTORY_0_DOES_NOT_EXIST_SKIPPING_ALL_LOOKUPS_IN_IT, tr)
+                candidate.free(a)
+                a.free(tr)
+                i = i + 1
+                continue
+            }
+            if (!candidate.has_trailing_directory_separator()) {
+                var from_file = self.load_module_from_file(a, &r, types.EXTENSIONS_DECLARATION, candidate)
+                if (!from_file.should_continue_searching()) {
+                    if (from_file.is_resolved()) {
+                        const pkg_dir = mutil.node_module_package_root_for_file(from_file.path)
+                        if (@len(pkg_dir) != 0) {
+                            const pinfo = self.get_package_json_info(a, &r, pkg_dir)
+                                const pid = self.get_package_id(a, &r, from_file.path, pinfo)
+                            const old_pid = @replace(&from_file.package_id, pid)
+                            old_pid.free(a)
+                        }
+                    }
+                    candidate.free(a)
+                    a.free(tr)
+                    return from_file
+                }
+                from_file.free(a)
+            }
+            const from_dir = self.load_node_module_from_directory(a, &r, types.EXTENSIONS_DECLARATION, candidate, true)
+            candidate.free(a)
+            a.free(tr)
+            if (!from_dir.should_continue_searching()) {
+                return from_dir
+            }
+            from_dir.free(a)
+            i = i + 1
+        }
+        return cand.continue_searching()
+    }
+
+    fn node_load_module_by_relative_name(inout self: ResolutionState, a: Allocator, inout r: DefaultResolver, exts: types.Extensions, candidate: cand.ResolutionCandidate, consider_pkg_json: bool) cand.Resolved {
+        if (self.tracer.enabled) {
+            const cs = candidate.as_string(a)
+            defer a.free(cs)
+            const es = types.extensions_to_string(a, exts)
+            defer a.free(es)
+            self.tracer.write2(a, diag_gen.LOADING_MODULE_AS_FILE_SLASH_FOLDER_CANDIDATE_MODULE_LOCATION_0_TARGET_FILE_TYPES_COLON_1, cs, es)
+        }
+        if (!candidate.has_trailing_directory_separator()) {
+            const parent = candidate.directory()
+            if (!r.fs.directory_exists_path(a, parent)) {
+                self.tracer.write1(a, diag_gen.DIRECTORY_0_DOES_NOT_EXIST_SKIPPING_ALL_LOOKUPS_IN_IT, parent)
+                return cand.continue_searching()
+            }
+            var from_file = self.load_module_from_file(a, &r, exts, candidate)
+            if (!from_file.should_continue_searching()) {
+                if (consider_pkg_json and from_file.is_resolved()) {
+                    const pkg_dir = mutil.node_module_package_root_for_file(from_file.path)
+                    if (@len(pkg_dir) != 0) {
+                        const pinfo = self.get_package_json_info(a, &r, pkg_dir)
+                                const pid = self.get_package_id(a, &r, from_file.path, pinfo)
+                        const old_pid = @replace(&from_file.package_id, pid)
+                        old_pid.free(a)
+                    }
+                }
+                return from_file
+            }
+            from_file.free(a)
+        }
+        if (!r.fs.directory_exists_path(a, candidate.as_directory_path())) {
+            if (self.tracer.enabled) {
+                const cs = candidate.as_string(a)
+                defer a.free(cs)
+                self.tracer.write1(a, diag_gen.DIRECTORY_0_DOES_NOT_EXIST_SKIPPING_ALL_LOOKUPS_IN_IT, cs)
+            }
+            return cand.continue_searching()
+        }
+        if (!self.esm_mode) {
+            return self.load_node_module_from_directory(a, &r, exts, candidate, consider_pkg_json)
+        }
+        return cand.continue_searching()
+    }
+
+    fn load_module_from_file(inout self: ResolutionState, a: Allocator, inout r: DefaultResolver, exts: types.Extensions, candidate: cand.ResolutionCandidate) cand.Resolved {
+        const replaced = self.load_module_from_file_no_implicit_extensions(a, &r, exts, candidate)
+        if (!replaced.should_continue_searching()) {
+            return replaced
+        }
+        replaced.free(a)
+        if (!self.esm_mode) {
+            return self.try_adding_extensions(a, &r, candidate.path, candidate.directory(), exts, "")
+        }
+        return cand.continue_searching()
+    }
+
+    fn load_module_from_file_no_implicit_extensions(inout self: ResolutionState, a: Allocator, inout r: DefaultResolver, exts: types.Extensions, candidate: cand.ResolutionCandidate) cand.Resolved {
+        const base = tspath.get_base_file_name_from_normalized(candidate.path)
+        if (!strings.contains(base, ".")) {
+            return cand.continue_searching()
+        }
+        const sp = candidate.split_extension(a, r.data.extra_extensions[0..])
+        defer sp.free(a)
+        if (self.tracer.enabled) {
+            const cs = candidate.as_string(a)
+            defer a.free(cs)
+            self.tracer.write2(a, diag_gen.FILE_NAME_0_HAS_A_1_EXTENSION_STRIPPING_IT, cs, sp.extension)
+        }
+        return self.try_adding_extensions(a, &r, sp.extensionless, candidate.directory(), exts, sp.extension)
+    }
+
+    fn try_adding_extensions(inout self: ResolutionState, a: Allocator, inout r: DefaultResolver, extensionless: []u8, directory: []u8, exts: types.Extensions, orig_ext: []u8) cand.Resolved {
+        if (@len(directory) != 0 and !r.fs.directory_exists_path(a, directory)) {
+            return cand.continue_searching()
+        }
+
+        if (strings.compare(orig_ext, ext.EXTENSION_MJS) == 0 or
+            strings.compare(orig_ext, ext.EXTENSION_MTS) == 0 or
+            strings.compare(orig_ext, ext.EXTENSION_DMTS) == 0) {
+            const is_ts = strings.compare(orig_ext, ext.EXTENSION_MTS) == 0 or strings.compare(orig_ext, ext.EXTENSION_DMTS) == 0
+            if (types.extensions_has(exts, types.EXTENSIONS_TYPE_SCRIPT)) {
+                const res = self.try_extension(a, &r, ext.EXTENSION_MTS, extensionless, is_ts)
+                if (!res.should_continue_searching()) { return res }
+                res.free(a)
+            }
+            if (types.extensions_has(exts, types.EXTENSIONS_DECLARATION)) {
+                const res = self.try_extension(a, &r, ext.EXTENSION_DMTS, extensionless, is_ts)
+                if (!res.should_continue_searching()) { return res }
+                res.free(a)
+            }
+            if (types.extensions_has(exts, types.EXTENSIONS_JAVA_SCRIPT)) {
+                const res = self.try_extension(a, &r, ext.EXTENSION_MJS, extensionless, false)
+                if (!res.should_continue_searching()) { return res }
+                res.free(a)
+            }
+            return cand.continue_searching()
+        }
+
+        if (strings.compare(orig_ext, ext.EXTENSION_CJS) == 0 or
+            strings.compare(orig_ext, ext.EXTENSION_CTS) == 0 or
+            strings.compare(orig_ext, ext.EXTENSION_DCTS) == 0) {
+            const is_ts = strings.compare(orig_ext, ext.EXTENSION_CTS) == 0 or strings.compare(orig_ext, ext.EXTENSION_DCTS) == 0
+            if (types.extensions_has(exts, types.EXTENSIONS_TYPE_SCRIPT)) {
+                const res = self.try_extension(a, &r, ext.EXTENSION_CTS, extensionless, is_ts)
+                if (!res.should_continue_searching()) { return res }
+                res.free(a)
+            }
+            if (types.extensions_has(exts, types.EXTENSIONS_DECLARATION)) {
+                const res = self.try_extension(a, &r, ext.EXTENSION_DCTS, extensionless, is_ts)
+                if (!res.should_continue_searching()) { return res }
+                res.free(a)
+            }
+            if (types.extensions_has(exts, types.EXTENSIONS_JAVA_SCRIPT)) {
+                const res = self.try_extension(a, &r, ext.EXTENSION_CJS, extensionless, false)
+                if (!res.should_continue_searching()) { return res }
+                res.free(a)
+            }
+            return cand.continue_searching()
+        }
+
+        if (strings.compare(orig_ext, ext.EXTENSION_JSON) == 0) {
+            if (types.extensions_has(exts, types.EXTENSIONS_DECLARATION)) {
+                const res = self.try_extension(a, &r, ".d.json.ts", extensionless, false)
+                if (!res.should_continue_searching()) { return res }
+                res.free(a)
+            }
+            if (types.extensions_has(exts, types.EXTENSIONS_JSON)) {
+                const res = self.try_extension(a, &r, ext.EXTENSION_JSON, extensionless, false)
+                if (!res.should_continue_searching()) { return res }
+                res.free(a)
+            }
+            return cand.continue_searching()
+        }
+
+        if (strings.compare(orig_ext, ext.EXTENSION_TSX) == 0 or strings.compare(orig_ext, ext.EXTENSION_JSX) == 0) {
+            const is_tsx = strings.compare(orig_ext, ext.EXTENSION_TSX) == 0
+            if (types.extensions_has(exts, types.EXTENSIONS_TYPE_SCRIPT)) {
+                const r1 = self.try_extension(a, &r, ext.EXTENSION_TSX, extensionless, is_tsx)
+                if (!r1.should_continue_searching()) { return r1 }
+                r1.free(a)
+                const r2 = self.try_extension(a, &r, ext.EXTENSION_TS, extensionless, is_tsx)
+                if (!r2.should_continue_searching()) { return r2 }
+                r2.free(a)
+            }
+            if (types.extensions_has(exts, types.EXTENSIONS_DECLARATION)) {
+                const r3 = self.try_extension(a, &r, ext.EXTENSION_DTS, extensionless, is_tsx)
+                if (!r3.should_continue_searching()) { return r3 }
+                r3.free(a)
+            }
+            if (types.extensions_has(exts, types.EXTENSIONS_JAVA_SCRIPT)) {
+                const r4 = self.try_extension(a, &r, ext.EXTENSION_JSX, extensionless, false)
+                if (!r4.should_continue_searching()) { return r4 }
+                r4.free(a)
+                const r5 = self.try_extension(a, &r, ext.EXTENSION_JS, extensionless, false)
+                if (!r5.should_continue_searching()) { return r5 }
+                r5.free(a)
+            }
+            return cand.continue_searching()
+        }
+
+        if (strings.compare(orig_ext, ext.EXTENSION_TS) == 0 or
+            strings.compare(orig_ext, ext.EXTENSION_DTS) == 0 or
+            strings.compare(orig_ext, ext.EXTENSION_JS) == 0 or
+            @len(orig_ext) == 0) {
+            const is_ts = strings.compare(orig_ext, ext.EXTENSION_TS) == 0 or strings.compare(orig_ext, ext.EXTENSION_DTS) == 0
+            if (types.extensions_has(exts, types.EXTENSIONS_TYPE_SCRIPT)) {
+                const r1 = self.try_extension(a, &r, ext.EXTENSION_TS, extensionless, is_ts)
+                if (!r1.should_continue_searching()) { return r1 }
+                r1.free(a)
+                const r2 = self.try_extension(a, &r, ext.EXTENSION_TSX, extensionless, is_ts)
+                if (!r2.should_continue_searching()) { return r2 }
+                r2.free(a)
+            }
+            if (types.extensions_has(exts, types.EXTENSIONS_DECLARATION)) {
+                const r3 = self.try_extension(a, &r, ext.EXTENSION_DTS, extensionless, is_ts)
+                if (!r3.should_continue_searching()) { return r3 }
+                r3.free(a)
+            }
+            if (types.extensions_has(exts, types.EXTENSIONS_JAVA_SCRIPT)) {
+                const r4 = self.try_extension(a, &r, ext.EXTENSION_JS, extensionless, false)
+                if (!r4.should_continue_searching()) { return r4 }
+                r4.free(a)
+                const r5 = self.try_extension(a, &r, ext.EXTENSION_JSX, extensionless, false)
+                if (!r5.should_continue_searching()) { return r5 }
+                r5.free(a)
+            }
+            if (self.is_config_lookup) {
+                const r6 = self.try_extension(a, &r, ext.EXTENSION_JSON, extensionless, false)
+                if (!r6.should_continue_searching()) { return r6 }
+                r6.free(a)
+            }
+            return cand.continue_searching()
+        }
+
+        // Default: check extraExtensions and arbitrary `.d<ext>.ts`.
+        var ei_i: i64 = 0
+        while (ei_i < @len(r.data.extra_extensions)) {
+            if (strings.compare(r.data.extra_extensions[ei_i], orig_ext) == 0) {
+                var res = self.try_extension(a, &r, orig_ext, extensionless, false)
+                if (!res.should_continue_searching()) {
+                    res.resolved_using_extra_extensions = true
+                    return res
+                }
+                res.free(a)
+                break
+            }
+            ei_i = ei_i + 1
+        }
+        if (types.extensions_has(exts, types.EXTENSIONS_DECLARATION)) {
+            const full = a.concat(extensionless, orig_ext)
+            defer a.free(full)
+            if (!ext.is_declaration_file_name(a, full)) {
+                const d_ext = a.concat(".d", orig_ext, ".ts")
+                defer a.free(d_ext)
+                const res = self.try_extension(a, &r, d_ext, extensionless, false)
+                if (!res.should_continue_searching()) { return res }
+                res.free(a)
+            }
+        }
+        return cand.continue_searching()
+    }
+
+    fn try_extension(inout self: ResolutionState, a: Allocator, inout r: DefaultResolver, extension: []u8, extensionless: []u8, resolved_using_ts_ext: bool) cand.Resolved {
+        const full = a.concat(extensionless, extension)
+        defer a.free(full)
+        const c = cand.candidate_from_file_name(a, full)
+        defer c.free(a)
+        const tf = self.try_file(a, &r, c)
+        defer a.free(tf.path)
+        if (tf.ok) {
+            return cand.resolved_file(a, tf.path, extension, !self.candidate_ending_is_from_config and resolved_using_ts_ext, false)
+        }
+        return cand.continue_searching()
+    }
+
+    fn try_file(inout self: ResolutionState, a: Allocator, inout r: DefaultResolver, file_name: cand.ResolutionCandidate) TryFileResult {
+        if (file_name.directory_only) {
+            return TryFileResult{ .path = .empty, .ok = false }
+        }
+        if (@len(r.path_options.module_suffixes) == 0) {
+            if (self.try_file_lookup(a, &r, file_name.path)) {
+                return TryFileResult{ .path = a.concat(file_name.path, ""), .ok = true }
+            }
+            return TryFileResult{ .path = .empty, .ok = false }
+        }
+        const e = ext.try_get_extension_from_path(file_name.path)
+        const stem = ext.remove_extension(file_name.path, e)
+        var i: i64 = 0
+        while (i < @len(r.path_options.module_suffixes)) {
+            const suffixed = a.concat(stem, r.path_options.module_suffixes[i], e)
+            if (self.try_file_lookup(a, &r, suffixed)) {
+                return TryFileResult{ .path = suffixed, .ok = true }
+            }
+            a.free(suffixed)
+            i = i + 1
+        }
+        return TryFileResult{ .path = .empty, .ok = false }
+    }
+
+    fn try_file_lookup(inout self: ResolutionState, a: Allocator, inout r: DefaultResolver, file_name: []u8) bool {
+        if (r.fs.file_exists_path(a, file_name)) {
+            self.tracer.write1(a, diag_gen.FILE_0_EXISTS_USE_IT_AS_A_NAME_RESOLUTION_RESULT, file_name)
+            return true
+        }
+        self.tracer.write1(a, diag_gen.FILE_0_DOES_NOT_EXIST, file_name)
+        return false
+    }
+
+    fn load_node_module_from_directory(inout self: ResolutionState, a: Allocator, inout r: DefaultResolver, exts: types.Extensions, candidate: cand.ResolutionCandidate, consider_pkg_json: bool) cand.Resolved {
+        const cdir = candidate.as_directory_path()
+        var pkg_id = pkgcache.INFO_CACHE_ENTRY_ID_NONE
+        if (consider_pkg_json) {
+            pkg_id = self.get_package_json_info(a, &r, cdir)
+        }
+        return self.load_node_module_from_directory_worker(a, &r, exts, cdir, pkg_id)
+    }
+
+    fn load_node_module_from_directory_worker(inout self: ResolutionState, a: Allocator, inout r: DefaultResolver, exts: types.Extensions, candidate_dir: []u8, pkg_id: pkgcache.InfoCacheEntryId) cand.Resolved {
+        var pkg_file = cand.empty_candidate()
+        defer pkg_file.free(a)
+        var has_pkg_file = false
+        var has_vp = false
+
+        if (pkg_id != pkgcache.INFO_CACHE_ENTRY_ID_NONE) {
+            const si = @as(i64, @as(u32, pkg_id))
+            if (r.data.package_json_cache.entries[si].has_contents) {
+                self.ensure_version_paths(a, &r, pkg_id)
+                has_vp = r.data.package_json_cache.entries[si].contents.version_paths.exists()
+                const pdir = a.concat(r.data.package_json_cache.entries[si].package_directory.name, "")
+                defer a.free(pdir)
+                if (tspath.compare_paths(a, candidate_dir, pdir, r.fs.case_sensitivity) == 0) {
+                    const pf = self.get_package_file(a, &r, exts, pkg_id)
+                    if (pf.ok) {
+                        const old = @replace(&pkg_file, pf.candidate)
+                        old.free(a)
+                        has_pkg_file = true
+                    } else {
+                        pf.candidate.free(a)
+                    }
+                }
+            }
+        }
+
+        const pkg_file_str = if (has_pkg_file) pkg_file.as_string(a) else a.concat("", "")
+        defer a.free(pkg_file_str)
+
+        const idx_name: str = if (self.is_config_lookup) "tsconfig" else "index"
+        const idx_full = join_path(a, candidate_dir, idx_name)
+        defer a.free(idx_full)
+        const index_path = cand.candidate_from_file_name(a, idx_full)
+        defer index_path.free(a)
+
+        if (has_vp and (!has_pkg_file or tspath.contains_path(a, candidate_dir, pkg_file.path, tspath.CASE_INSENSITIVE))) {
+            const mod_path = if (has_pkg_file) pkg_file.path[0..] else index_path.path[0..]
+            const rel_mod = tspath.get_relative_path_from_directory(a, candidate_dir, mod_path, tspath.CASE_INSENSITIVE)
+            defer a.free(rel_mod)
+            const si = @as(i64, @as(u32, pkg_id))
+            const vp_ver = a.concat(r.data.package_json_cache.entries[si].contents.version_paths.version, "")
+            defer a.free(vp_ver)
+            self.tracer.write3(a, diag_gen.X_PACKAGE_JSON_HAS_A_TYPESVERSIONS_ENTRY_0_THAT_MATCHES_COMPILER_VERSION_1_LOOKING_FOR_A_PATTERN_TO_MATCH_MODULE_NAME_2, vp_ver, ver.VERSION, rel_mod)
+            const vp_res = self.try_load_module_using_version_paths(a, &r, exts, rel_mod, candidate_dir, pkg_id, .directory_package_file, "", pkg_id, pkg_file_str)
+            if (!vp_res.should_continue_searching()) {
+                return vp_res
+            }
+            vp_res.free(a)
+        }
+
+        if (has_pkg_file) {
+            const pf_res = self.run_loader(a, &r, exts, pkg_file, .directory_package_file, "", pkg_id, pkg_file_str)
+            if (!pf_res.should_continue_searching()) {
+                return pf_res
+            }
+            pf_res.free(a)
+        }
+
+        if (!self.esm_mode) {
+            if (!r.fs.directory_exists_path(a, candidate_dir)) {
+                return cand.continue_searching()
+            }
+            return self.load_module_from_file(a, &r, exts, index_path)
+        }
+        return cand.continue_searching()
+    }
+
+    fn load_file_name_from_package_json_field(inout self: ResolutionState, a: Allocator, inout r: DefaultResolver, exts: types.Extensions, candidate: cand.ResolutionCandidate, pkg_json_value: []u8) cand.Resolved {
+        if (candidate.directory_only) {
+            return cand.continue_searching()
+        }
+        const fn_s = candidate.path[0..]
+        const is_ts_impl = types.extensions_has(exts, types.EXTENSIONS_TYPE_SCRIPT) and ext.has_implementation_ts_file_extension(a, fn_s)
+        const is_decl = types.extensions_has(exts, types.EXTENSIONS_DECLARATION) and ext.is_declaration_file_name(a, fn_s)
+        if (is_ts_impl or is_decl) {
+            const tf = self.try_file(a, &r, candidate)
+            defer a.free(tf.path)
+            if (tf.ok) {
+                const e = ext.try_extract_ts_extension(tf.path)
+                const using_ts = strings.has_suffix(pkg_json_value, "*") and @len(e) != 0
+                return cand.resolved_file(a, tf.path, e, using_ts, false)
+            }
+            return cand.continue_searching()
+        }
+        if (self.is_config_lookup and types.extensions_has(exts, types.EXTENSIONS_JSON) and tspath.file_extension_is(fn_s, ext.EXTENSION_JSON)) {
+            const tf = self.try_file(a, &r, candidate)
+            defer a.free(tf.path)
+            if (tf.ok) {
+                return cand.resolved_file(a, tf.path, ext.EXTENSION_JSON, false, false)
+            }
+        }
+        return self.load_module_from_file_no_implicit_extensions(a, &r, exts, candidate)
+    }
+
+    fn get_package_file(inout self: ResolutionState, a: Allocator, inout r: DefaultResolver, exts: types.Extensions, pkg_id: pkgcache.InfoCacheEntryId) PackageFileResult {
+        if (pkg_id == pkgcache.INFO_CACHE_ENTRY_ID_NONE) {
+            return PackageFileResult{ .candidate = cand.empty_candidate(), .ok = false }
+        }
+        const si = @as(i64, @as(u32, pkg_id))
+        if (!r.data.package_json_cache.entries[si].has_contents) {
+            return PackageFileResult{ .candidate = cand.empty_candidate(), .ok = false }
+        }
+        const pdir = a.concat(r.data.package_json_cache.entries[si].package_directory.name, "")
+        defer a.free(pdir)
+        if (self.is_config_lookup) {
+            return self.get_package_json_path_field(a, "tsconfig", r.data.package_json_cache.entries[si].contents.fields.paths.tsconfig, pdir)
+        }
+        if (types.extensions_has(exts, types.EXTENSIONS_DECLARATION)) {
+            const r1 = self.get_package_json_path_field(a, "typings", r.data.package_json_cache.entries[si].contents.fields.paths.typings, pdir)
+            if (r1.ok) { return r1 }
+            r1.candidate.free(a)
+            const r2 = self.get_package_json_path_field(a, "types", r.data.package_json_cache.entries[si].contents.fields.paths.types, pdir)
+            if (r2.ok) { return r2 }
+            r2.candidate.free(a)
+        }
+        if ((@as(i32, exts) & (@as(i32, types.EXTENSIONS_IMPLEMENTATION_FILES) | @as(i32, types.EXTENSIONS_DECLARATION))) != 0) {
+            return self.get_package_json_path_field(a, "main", r.data.package_json_cache.entries[si].contents.fields.paths.main, pdir)
+        }
+        return PackageFileResult{ .candidate = cand.empty_candidate(), .ok = false }
+    }
+
+    fn get_package_json_path_field(inout self: ResolutionState, a: Allocator, field_name: str, field: exp.ExpectedStr, directory: []u8) PackageFileResult {
+        if (field.is_present()) {
+            if (!field.is_valid()) {
+                self.tracer.write3(a, diag_gen.EXPECTED_TYPE_OF_0_FIELD_IN_PACKAGE_JSON_TO_BE_1_GOT_2, field_name, "string", field.actual_json_type)
+                self.tracer.write1(a, diag_gen.X_PACKAGE_JSON_DOES_NOT_HAVE_A_0_FIELD, field_name)
+                return PackageFileResult{ .candidate = cand.empty_candidate(), .ok = false }
+            }
+        } else {
+            self.tracer.write1(a, diag_gen.X_PACKAGE_JSON_DOES_NOT_HAVE_A_0_FIELD, field_name)
+            return PackageFileResult{ .candidate = cand.empty_candidate(), .ok = false }
+        }
+        if (@len(field.value) == 0) {
+            self.tracer.write1(a, diag_gen.X_PACKAGE_JSON_HAD_A_FALSY_0_FIELD, field_name)
+            return PackageFileResult{ .candidate = cand.empty_candidate(), .ok = false }
+        }
+        const c = cand.candidate_from_directory_path(a, directory, field.value)
+        if (self.tracer.enabled) {
+            const cs = c.as_string(a)
+            defer a.free(cs)
+            self.tracer.write3(a, diag_gen.X_PACKAGE_JSON_HAS_0_FIELD_1_THAT_REFERENCES_2, field_name, field.value, cs)
+        }
+        return PackageFileResult{ .candidate = c, .ok = true }
+    }
+
+    fn get_package_scope_for_path(inout self: ResolutionState, a: Allocator, inout r: DefaultResolver, directory: []u8) pkgcache.InfoCacheEntryId {
+        var dir = a.concat(directory, "")
+        defer a.free(dir)
+        while (true) {
+            const id = self.get_package_json_info(a, &r, dir)
+            if (id != pkgcache.INFO_CACHE_ENTRY_ID_NONE) {
+                return id
+            }
+            if (@len(r.data.typings_location) != 0 and strings.compare(dir, r.data.typings_location) == 0) {
+                break
+            }
+            const parent = tspath.get_directory_path_from_normalized(dir)
+            if (strings.compare(parent, dir) == 0) {
+                break
+            }
+            const next_dir = a.concat(parent, "")
+            a.free(@replace(&dir, next_dir))
+        }
+        return pkgcache.INFO_CACHE_ENTRY_ID_NONE
+    }
+
+    fn get_package_json_info(inout self: ResolutionState, a: Allocator, inout r: DefaultResolver, directory: []u8) pkgcache.InfoCacheEntryId {
+        const pd = pkgcache.new_package_directory(a, directory, r.fs.case_sensitivity)
+        const existing = r.data.package_json_cache.get(pd.key)
+        if (existing != pkgcache.INFO_CACHE_ENTRY_ID_NONE) {
+            const ei_i = @as(i64, @as(u32, existing))
+            const pj_file = join_path(a, directory, "package.json")
+            defer a.free(pj_file)
+            pd.free(a)
+            if (r.data.package_json_cache.entries[ei_i].has_contents) {
+                self.tracer.write1(a, diag_gen.FILE_0_EXISTS_ACCORDING_TO_EARLIER_CACHED_LOOKUPS, pj_file)
+                return existing
+            }
+            if (r.data.package_json_cache.entries[ei_i].directory_exists) {
+                self.tracer.write1(a, diag_gen.FILE_0_DOES_NOT_EXIST_ACCORDING_TO_EARLIER_CACHED_LOOKUPS, pj_file)
+            }
+            return pkgcache.INFO_CACHE_ENTRY_ID_NONE
+        }
+
+        const pj_file = join_path(a, directory, "package.json")
+        defer a.free(pj_file)
+        const dir_exists = r.fs.directory_exists_path(a, directory)
+        if (dir_exists and r.fs.file_exists_path(a, pj_file)) {
+            const rf = r.fs.read_file_path(a, pj_file)
+            const parsed = pkgcache.parse_package_json(a, rf.contents)
+            self.tracer.write1(a, diag_gen.FOUND_PACKAGE_JSON_AT_0, pj_file)
+            return r.data.package_json_cache.set(a, pkgcache.InfoCacheEntry{
+                .package_directory = pd,
+                .directory_exists = true,
+                .has_contents = true,
+                .contents = parsed,
+            })
+        }
+        if (dir_exists) {
+            self.tracer.write1(a, diag_gen.FILE_0_DOES_NOT_EXIST, pj_file)
+        }
+        _ = r.data.package_json_cache.set(a, pkgcache.InfoCacheEntry{
+            .package_directory = pd,
+            .directory_exists = dir_exists,
+            .has_contents = false,
+            .contents = pkgcache.PackageJson{
+                .fields = pkg.empty_fields(a),
+                .parseable = false,
+                .version_paths = pkgcache.empty_version_paths(),
+                .version_traces = .empty,
+                .version_paths_computed = false,
+            },
+        })
+        return pkgcache.INFO_CACHE_ENTRY_ID_NONE
+    }
+
+    fn get_package_id(inout self: ResolutionState, a: Allocator, inout r: DefaultResolver, resolved_file_name: []u8, pkg_id: pkgcache.InfoCacheEntryId) types.PackageId {
+        if (pkg_id == pkgcache.INFO_CACHE_ENTRY_ID_NONE) {
+            return types.empty_package_id()
+        }
+        const si = @as(i64, @as(u32, pkg_id))
+        if (!r.data.package_json_cache.entries[si].has_contents) {
+            return types.empty_package_id()
+        }
+        if (!r.data.package_json_cache.entries[si].contents.fields.header.name.is_valid() or
+            !r.data.package_json_cache.entries[si].contents.fields.header.version.is_valid()) {
+            return types.empty_package_id()
+        }
+        const name = a.concat(r.data.package_json_cache.entries[si].contents.fields.header.name.value, "")
+        const version = a.concat(r.data.package_json_cache.entries[si].contents.fields.header.version.value, "")
+        const pdir = a.concat(r.data.package_json_cache.entries[si].package_directory.name, "")
+        defer a.free(pdir)
+        var sub_mod: Buf(u8) = .empty
+        if (tspath.contains_path(a, pdir, resolved_file_name, tspath.CASE_SENSITIVE)) {
+            const rel = tspath.get_relative_path_from_directory(a, pdir, resolved_file_name, tspath.CASE_SENSITIVE)
+            a.free(@replace(&sub_mod, rel))
+        }
+        const peers = self.read_package_json_peer_dependencies(a, &r, pkg_id)
+        return types.PackageId{
+            .name = name,
+            .sub_module_name = sub_mod,
+            .version = version,
+            .peer_dependencies = peers,
+        }
+    }
+
+    fn read_package_json_peer_dependencies(inout self: ResolutionState, a: Allocator, inout r: DefaultResolver, pkg_id: pkgcache.InfoCacheEntryId) Buf(u8) {
+        const si = @as(i64, @as(u32, pkg_id))
+        if (r.data.package_json_cache.entries[si].contents.fields.deps.peer_dependencies.is_present()) {
+            if (!r.data.package_json_cache.entries[si].contents.fields.deps.peer_dependencies.is_valid()) {
+                self.tracer.write3(a, diag_gen.EXPECTED_TYPE_OF_0_FIELD_IN_PACKAGE_JSON_TO_BE_1_GOT_2, "peerDependencies", "object", r.data.package_json_cache.entries[si].contents.fields.deps.peer_dependencies.actual_json_type)
+                self.tracer.write1(a, diag_gen.X_PACKAGE_JSON_DOES_NOT_HAVE_A_0_FIELD, "peerDependencies")
+                return .empty
+            }
+        } else {
+            self.tracer.write1(a, diag_gen.X_PACKAGE_JSON_DOES_NOT_HAVE_A_0_FIELD, "peerDependencies")
+            return .empty
+        }
+        // Collect and sort peer dependency names.
+        var names: Buf(Buf(u8)) = .empty
+        defer a.free(names)
+        var ei_i: i64 = 0
+        while (ei_i < @len(r.data.package_json_cache.entries[si].contents.fields.deps.peer_dependencies.value.entries)) {
+            a.push(&names, a.concat(r.data.package_json_cache.entries[si].contents.fields.deps.peer_dependencies.value.entries[ei_i].key, ""))
+            ei_i = ei_i + 1
+        }
+        if (@len(names) == 0) {
+            return .empty
+        }
+        self.tracer.write0(a, diag_gen.X_PACKAGE_JSON_HAS_A_PEERDEPENDENCIES_FIELD)
+
+        const pdir = a.concat(r.data.package_json_cache.entries[si].package_directory.name, "")
+        defer a.free(pdir)
+        const rp = self.real_path(a, &r, pdir)
+        defer a.free(rp)
+        const nm_idx = strings.last_index(rp, "/node_modules/")
+        if (nm_idx == -1) {
+            return .empty
+        }
+        const node_modules = rp[0..nm_idx + 13] // up to "/node_modules"
+        vfs.sort_bufs(a, &names)
+
+        var out: Buf(u8) = .empty
+        var ni: i64 = 0
+        while (ni < @len(names)) {
+            const peer_dir = join_path(a, node_modules, names[ni])
+            const peer_id = self.get_package_json_info(a, &r, peer_dir)
+            a.free(peer_dir)
+            if (peer_id != pkgcache.INFO_CACHE_ENTRY_ID_NONE) {
+                const psi = @as(i64, @as(u32, peer_id))
+                if (r.data.package_json_cache.entries[psi].has_contents) {
+                    const pver = r.data.package_json_cache.entries[psi].contents.fields.header.version.value[0..]
+                    a.append_str(&out, "+")
+                    a.append_str(&out, names[ni])
+                    a.append_str(&out, "@")
+                    a.append_str(&out, pver)
+                    self.tracer.write2(a, diag_gen.FOUND_PEERDEPENDENCY_0_WITH_1_VERSION, names[ni], pver)
+                }
+            } else {
+                self.tracer.write1(a, diag_gen.FAILED_TO_FIND_PEERDEPENDENCY_0, names[ni])
+            }
+            ni = ni + 1
+        }
+        return out
+    }
+
+    fn real_path(inout self: ResolutionState, a: Allocator, inout r: DefaultResolver, p: []u8) Buf(u8) {
+        const rp = r.fs.realpath(a, p)
+        self.tracer.write2(a, diag_gen.RESOLVING_REAL_PATH_FOR_0_RESULT_1, p, rp)
+        return rp
+    }
+
+    fn create_resolved_module_handling_symlink(inout self: ResolutionState, a: Allocator, inout r: DefaultResolver, inout res: cand.Resolved) types.ResolvedModule {
+        const is_ext = res.is_resolved() and cand.contains_lowercase_directory_sequence(res.path, "/node_modules/")
+        if (r.options.preserve_symlinks != ts.TS_TRUE and
+            is_ext and
+            @len(res.original_path) == 0 and
+            !tspath.is_external_module_name_relative(self.name)) {
+            const rp = self.real_path(a, &r, res.path)
+            const eq = tspath.compare_paths(a, res.path, rp, r.fs.case_sensitivity) == 0
+            if (!eq) {
+                const orig = a.concat(res.path, "")
+                a.free(@replace(&res.path, rp))
+                a.free(@replace(&res.original_path, orig))
+            } else {
+                a.free(rp)
+            }
+        }
+        return self.create_resolved_module(a, &r, res, is_ext)
+    }
+
+    fn create_resolved_module(inout self: ResolutionState, a: Allocator, inout r: DefaultResolver, res: cand.Resolved, is_ext: bool) types.ResolvedModule {
+        var rm = types.empty_resolved_module()
+        var diags: Buf(types.DiagAndArgs) = .empty
+        var i: i64 = 0
+        while (i < @len(self.diagnostics)) {
+            a.push(&diags, self.diagnostics[i].clone(a))
+            i = i + 1
+        }
+        a.free(@replace(&rm.resolution_diagnostics, diags))
+        if (!res.should_continue_searching()) {
+            if (res.is_resolved()) {
+                a.free(@replace(&rm.resolved_file_name, a.concat(res.path, "")))
+                const pk = r.fs.case_sensitivity.canonicalize(a, res.path)
+                a.free(@replace(&rm.resolved_path, pk))
+                if (@len(res.original_path) != 0) {
+                    a.free(@replace(&rm.original_path, a.concat(res.original_path, "")))
+                }
+            }
+            rm.is_external_library_import = is_ext
+            rm.resolved_using_ts_extension = res.resolved_using_ts_extension
+            rm.resolved_using_extra_extensions = res.resolved_using_extra_extensions
+            a.free(@replace(&rm.extension, a.concat(res.extension, "")))
+            const old_pid = @replace(&rm.package_id, res.package_id.clone(a))
+            old_pid.free(a)
+        }
+        return rm
+    }
+
+    fn create_resolved_type_reference_directive(inout self: ResolutionState, a: Allocator, inout r: DefaultResolver, res: cand.Resolved, primary: bool) types.ResolvedTypeReferenceDirective {
+        var tr = types.empty_resolved_type_reference_directive()
+        var diags: Buf(types.DiagAndArgs) = .empty
+        var i: i64 = 0
+        while (i < @len(self.diagnostics)) {
+            a.push(&diags, self.diagnostics[i].clone(a))
+            i = i + 1
+        }
+        a.free(@replace(&tr.resolution_diagnostics, diags))
+        if (res.is_resolved()) {
+            a.free(@replace(&tr.resolved_file_name, a.concat(res.path, "")))
+            tr.primary = primary
+            const old_pid = @replace(&tr.package_id, res.package_id.clone(a))
+            old_pid.free(a)
+            tr.is_external_library_import = cand.contains_lowercase_directory_sequence(res.path, "/node_modules/")
+            if (r.options.preserve_symlinks != ts.TS_TRUE) {
+                const rp = self.real_path(a, &r, res.path)
+                const eq = tspath.compare_paths(a, res.path, rp, r.fs.case_sensitivity) == 0
+                if (!eq) {
+                    const orig = a.concat(res.path, "")
+                    a.free(@replace(&tr.resolved_file_name, rp))
+                    a.free(@replace(&tr.original_path, orig))
+                } else {
+                    a.free(rp)
+                }
+            }
+            const pk = r.fs.case_sensitivity.canonicalize(a, tr.resolved_file_name)
+            a.free(@replace(&tr.resolved_path, pk))
+        }
+        return tr
+    }
+}
+
+const TryFileResult = struct {
+    path: Buf(u8)
+    ok: bool
+}
+
+const PackageFileResult = struct {
+    candidate: cand.ResolutionCandidate
+    ok: bool
+}
+
+fn new_resolution_state(a: Allocator, name: []u8, containing_directory: []u8, is_type_ref: bool, resolution_mode: mk.ResolutionMode, options: co.CompilerOptions, path_options: co.CompilerPathOptions, trace_enabled: bool) ResolutionState {
+    var exts: types.Extensions = types.EXTENSIONS_NONE
+    if (is_type_ref) {
+        exts = types.EXTENSIONS_DECLARATION
+    } else if (options.no_dts_resolution == ts.TS_TRUE) {
+        exts = types.EXTENSIONS_IMPLEMENTATION_FILES
+    } else {
+        exts = @as(types.Extensions, @as(i32, types.EXTENSIONS_TYPE_SCRIPT) | @as(i32, types.EXTENSIONS_JAVA_SCRIPT) | @as(i32, types.EXTENSIONS_DECLARATION))
+    }
+    if (!is_type_ref and options.get_resolve_json_module()) {
+        exts = @as(types.Extensions, @as(i32, exts) | @as(i32, types.EXTENSIONS_JSON))
+    }
+
+    const mod_res = options.get_module_resolution_kind()
+    var features = types.NODE_RESOLUTION_FEATURES_NONE
+    var esm_mode = false
+    var conds: Buf(Buf(u8)) = .empty
+    if (mod_res == co.MODULE_RESOLUTION_KIND_NODE16) {
+        features = types.NODE_RESOLUTION_FEATURES_NODE16_DEFAULT
+        esm_mode = resolution_mode == mk.RESOLUTION_MODE_ESM
+        a.free(@replace(&conds, cand.get_conditions(a, options, path_options, resolution_mode)))
+    } else if (mod_res == co.MODULE_RESOLUTION_KIND_NODE_NEXT) {
+        features = types.NODE_RESOLUTION_FEATURES_NODE_NEXT_DEFAULT
+        esm_mode = resolution_mode == mk.RESOLUTION_MODE_ESM
+        a.free(@replace(&conds, cand.get_conditions(a, options, path_options, resolution_mode)))
+    } else if (mod_res == co.MODULE_RESOLUTION_KIND_BUNDLER) {
+        features = cand.get_node_resolution_features(options)
+        a.free(@replace(&conds, cand.get_conditions(a, options, path_options, resolution_mode)))
+    }
+
+    return ResolutionState{
+        .name = a.concat(name, ""),
+        .containing_directory = a.concat(containing_directory, ""),
+        .containing_directory_has_trailing_separator = false,
+        .is_config_lookup = false,
+        .features = features,
+        .esm_mode = esm_mode,
+        .conditions = conds,
+        .extensions = exts,
+        .resolve_package_directory_only = false,
+        .candidate_ending_is_from_config = false,
+        .resolved_package_directory = false,
+        .diagnostics = .empty,
+        .tracer = cand.new_tracer(trace_enabled),
+    }
+}
+
+fn join_path(a: Allocator, dir: []u8, sub: []u8) Buf(u8) {
+    if (tspath.has_trailing_directory_separator(dir)) {
+        return a.concat(dir, sub)
+    }
+    return a.concat(dir, "/", sub)
+}
+
+fn sort_pattern_keys(inout items: Buf(Buf(u8))) void {
+    const n = @len(items)
+    var i: i64 = 1
+    while (i < n) {
+        var j = i
+        while (j > 0 and mutil.compare_pattern_keys(items[j - 1], items[j]) > 0) {
+            @swap(&items, j - 1, j)
+            j = j - 1
+        }
+        i = i + 1
+    }
+}
+
+fn get_automatic_type_directive_names(a: Allocator, options: co.CompilerOptions, path_options: co.CompilerPathOptions, base_directory: []u8, fs: vfs.MemFS) Buf(Buf(u8)) {
+    var result: Buf(Buf(u8)) = .empty
+    if (!path_options.uses_wildcard_types()) {
+        if (path_options.has_types) {
+            var i: i64 = 0
+            while (i < @len(path_options.types)) {
+                a.push(&result, a.concat(path_options.types[i], ""))
+                i = i + 1
+            }
+        }
+        return result
+    }
+
+    var wildcard_matches: Buf(Buf(u8)) = .empty
+    defer a.free(wildcard_matches)
+    const etr = path_options.get_effective_type_roots(a, options, base_directory)
+    defer etr.free(a)
+
+    var ri: i64 = 0
+    while (ri < @len(etr.roots)) {
+        const root = etr.roots[ri][0..]
+        if (fs.directory_exists_path(a, root)) {
+            const entries = fs.get_accessible_entries_path(a, root)
+            defer entries.free(a)
+            var di: i64 = 0
+            while (di < @len(entries.directories)) {
+                const td_dir = join_path(a, root, entries.directories[di])
+                const pj_path = join_path(a, td_dir, "package.json")
+                var is_not_needed = false
+                if (fs.file_exists_path(a, pj_path)) {
+                    const rf = fs.read_file_path(a, pj_path)
+                    const parsed = pkg.parse(a, rf.contents)
+                    is_not_needed = parsed.fields.paths.typings.is_null
+                    parsed.free(a)
+                }
+                if (!is_not_needed) {
+                    const base = tspath.get_base_file_name_from_normalized(td_dir)
+                    if (!strings.has_prefix(base, ".")) {
+                        a.push(&wildcard_matches, a.concat(base, ""))
+                    }
+                }
+                a.free(pj_path)
+                a.free(td_dir)
+                di = di + 1
+            }
+        }
+        ri = ri + 1
+    }
+
+    var seen = map.HashMap(Buf(u8), bool).init()
+    defer a.free(seen)
+    var ti: i64 = 0
+    while (ti < @len(path_options.types)) {
+        if (strings.compare(path_options.types[ti], "*") == 0) {
+            var wi: i64 = 0
+            while (wi < @len(wildcard_matches)) {
+                if (!seen.contains_text(wildcard_matches[wi])) {
+                    seen.put_text(a, wildcard_matches[wi], true)
+                    a.push(&result, a.concat(wildcard_matches[wi], ""))
+                }
+                wi = wi + 1
+            }
+        } else {
+            if (!seen.contains_text(path_options.types[ti])) {
+                seen.put_text(a, path_options.types[ti], true)
+                a.push(&result, a.concat(path_options.types[ti], ""))
+            }
+        }
+        ti = ti + 1
+    }
+    return result
+}

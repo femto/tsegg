@@ -1,0 +1,346 @@
+// End-to-end tests for src/module/resolver.egg against tools/goref/module_resolver.go
+// (test/module_resolver.expected).
+uses io, alloc
+
+const co = @import("tsegg/core/compileroptions")
+const mk = @import("tsegg/core/modulekind")
+const ts = @import("tsegg/core/tristate")
+const diag_gen = @import("tsegg/diagnostics/diagnostics_generated")
+const diag = @import("tsegg/ast/diagnostic")
+const ast = @import("tsegg/ast/ast_generated")
+const core_text = @import("tsegg/core/text")
+const tspath = @import("tsegg/tspath/path")
+const vfs = @import("tsegg/vfs/vfs")
+const types = @import("tsegg/module/types")
+const res = @import("tsegg/module/resolver")
+
+const ModCase = struct {
+    label: str
+    name: str
+    file: str
+    mode: mk.ResolutionMode
+}
+
+const SimpleCase = struct {
+    label: str
+    name: str
+}
+
+fn append_bool(a: Allocator, inout b: Buf(u8), v: bool) void {
+    if (v) {
+        a.append_str(&b, "true")
+    } else {
+        a.append_str(&b, "false")
+    }
+}
+
+fn append_quoted(a: Allocator, inout b: Buf(u8), s: []u8) void {
+    a.append_str(&b, "\"")
+    a.append_str(&b, s)
+    a.append_str(&b, "\"")
+}
+
+fn print_mod(io: Io, a: Allocator, label: str, rm: types.ResolvedModule) void {
+    var l: Buf(u8) = .empty
+    defer a.free(l)
+    if (!rm.is_resolved()) {
+        a.append_str(&l, "  ")
+        a.append_str(&l, label)
+        a.append_str(&l, " -> UNRESOLVED")
+        io.print(l)
+    } else {
+        var pid: Buf(u8) = .empty
+        defer a.free(pid)
+        if (@len(rm.package_id.name) != 0) {
+            const s = rm.package_id.to_string(a)
+            a.free(@replace(&pid, s))
+        }
+        a.append_str(&l, "  ")
+        a.append_str(&l, label)
+        a.append_str(&l, " -> file=")
+        append_quoted(a, &l, rm.resolved_file_name)
+        a.append_str(&l, " ext=")
+        append_quoted(a, &l, rm.extension)
+        a.append_str(&l, " extLib=")
+        append_bool(a, &l, rm.is_external_library_import)
+        a.append_str(&l, " tsExt=")
+        append_bool(a, &l, rm.resolved_using_ts_extension)
+        a.append_str(&l, " orig=")
+        append_quoted(a, &l, rm.original_path)
+        a.append_str(&l, " alt=")
+        append_quoted(a, &l, rm.alternate_result)
+        a.append_str(&l, " pkg=")
+        append_quoted(a, &l, pid)
+        io.print(l)
+    }
+    if (@len(rm.resolution_diagnostics) > 0) {
+        var diags = diag.new_diagnostic_store(a)
+        defer diags.free(a)
+        var di: i64 = 0
+        while (di < @len(rm.resolution_diagnostics)) {
+            const msg_id = rm.resolution_diagnostics[di].message
+            const md = diag_gen.ALL_MESSAGES[@as(i64, @as(u32, msg_id))]
+            var arg_strs: Buf(str) = .empty
+            defer a.free(arg_strs)
+            var j: i64 = 0
+            while (j < @len(rm.resolution_diagnostics[di].args)) {
+                a.push(&arg_strs, a.leak(rm.resolution_diagnostics[di].args[j]))
+                j = j + 1
+            }
+            const d = diag.new_diagnostic(&diags, a, ast.NODE_ID_NONE, core_text.new_text_range(0, 0), msg_id, arg_strs[0..])
+            const localized = diags.localize(a, d)
+            defer a.free(localized)
+            a.resize(&l, 0, 0)
+            a.append_str(&l, "    diag [")
+            a.append_int(&l, @as(i64, md.code))
+            a.append_str(&l, "] ")
+            a.append_str(&l, localized)
+            io.print(l)
+            di = di + 1
+        }
+    }
+}
+
+fn build_fs(a: Allocator) vfs.MemFS {
+    var fs = vfs.new_mem_fs(tspath.CASE_SENSITIVE)
+    fs.add_file(a, "/repo/package.json", "{\"name\":\"my-app\",\"version\":\"1.0.0\",\"type\":\"module\",\"exports\":{\".\":\"./dist/index.js\",\"./util\":\"./dist/util.js\"},\"imports\":{\"#internal\":\"./src/internal.ts\",\"#sub/*\":\"./src/sub/*.ts\",\"#ext\":\"pkg-types\"}}")
+    fs.add_file(a, "/repo/src/index.ts", "export const x = 1;")
+    fs.add_file(a, "/repo/src/util.ts", "export const u = 1;")
+    fs.add_file(a, "/repo/src/internal.ts", "export const i = 1;")
+    fs.add_file(a, "/repo/src/sub/helper.ts", "export const h = 1;")
+    fs.add_file(a, "/repo/src/dir/index.ts", "export const d = 1;")
+    fs.add_file(a, "/repo/src/esm.mts", "export const m = 1;")
+    fs.add_file(a, "/repo/src/cjs.cts", "export const c = 1;")
+    fs.add_file(a, "/repo/src/data.json", "{\"ok\":true}")
+    fs.add_file(a, "/repo/src/style.d.css.ts", "declare const s: string; export default s;")
+    fs.add_file(a, "/repo/src/btn.ios.ts", "export const ios = 1;")
+    fs.add_file(a, "/repo/src/btn.ts", "export const def = 1;")
+    fs.add_file(a, "/repo/gen/generated.ts", "export const g = 1;")
+    fs.add_file(a, "/repo/custom-types/mytype/index.d.ts", "declare const mt: number;")
+
+    fs.add_file(a, "/repo/node_modules/pkg-types/package.json", "{\"name\":\"pkg-types\",\"version\":\"2.0.0\",\"main\":\"./dist/index.js\",\"types\":\"./dist/index.d.ts\",\"peerDependencies\":{\"peer-a\":\"^1.0.0\",\"peer-missing\":\"^1.0.0\"}}")
+    fs.add_file(a, "/repo/node_modules/pkg-types/dist/index.js", "module.exports = {};")
+    fs.add_file(a, "/repo/node_modules/pkg-types/dist/index.d.ts", "export declare const a: number;")
+    fs.add_file(a, "/repo/node_modules/peer-a/package.json", "{\"name\":\"peer-a\",\"version\":\"1.5.0\"}")
+
+    fs.add_file(a, "/repo/node_modules/@types/scope__lib/package.json", "{\"name\":\"@types/scope__lib\",\"version\":\"1.2.3\",\"types\":\"index.d.ts\"}")
+    fs.add_file(a, "/repo/node_modules/@types/scope__lib/index.d.ts", "export declare const scoped: boolean;")
+
+    fs.add_file(a, "/repo/node_modules/@types/node/index.d.ts", "declare module 'fs' {}")
+    fs.add_file(a, "/repo/node_modules/@types/ignored/package.json", "{\"name\":\"@types/ignored\",\"typings\":null}")
+
+    fs.add_file(a, "/repo/node_modules/cond-pkg/package.json", "{\"name\":\"cond-pkg\",\"version\":\"3.0.0\",\"exports\":{\".\":{\"import\":{\"types\":\"./esm/index.d.mts\",\"default\":\"./esm/index.mjs\"},\"require\":{\"types\":\"./cjs/index.d.cts\",\"default\":\"./cjs/index.cjs\"}},\"./feat/*.js\":\"./dist/feat/*.js\",\"./blocked\":null,\"./fallback\":[\"./missing.js\",\"./dist/ok.js\"],\"./ver\":{\"types@>=5.0\":\"./dist/v5.d.ts\",\"default\":\"./dist/old.js\"}}}")
+    fs.add_file(a, "/repo/node_modules/cond-pkg/esm/index.d.mts", "export {};")
+    fs.add_file(a, "/repo/node_modules/cond-pkg/cjs/index.d.cts", "export {};")
+    fs.add_file(a, "/repo/node_modules/cond-pkg/dist/feat/a.d.ts", "export {};")
+    fs.add_file(a, "/repo/node_modules/cond-pkg/dist/ok.d.ts", "export {};")
+    fs.add_file(a, "/repo/node_modules/cond-pkg/dist/v5.d.ts", "export {};")
+
+    fs.add_file(a, "/repo/node_modules/alt-pkg/package.json", "{\"name\":\"alt-pkg\",\"version\":\"1.0.0\",\"types\":\"./index.d.ts\",\"exports\":{\".\":{\"import\":\"./index.mjs\"}}}")
+    fs.add_file(a, "/repo/node_modules/alt-pkg/index.mjs", "export const v = 1;")
+    fs.add_file(a, "/repo/node_modules/alt-pkg/index.d.ts", "export declare const v: number;")
+
+    fs.add_file(a, "/repo/node_modules/tv-pkg/package.json", "{\"name\":\"tv-pkg\",\"version\":\"1.0.0\",\"types\":\"index.d.ts\",\"typesVersions\":{\">=5.0\":{\"*\":[\"ts5/*\"]}}}")
+    fs.add_file(a, "/repo/node_modules/tv-pkg/index.d.ts", "export declare const old: number;")
+    fs.add_file(a, "/repo/node_modules/tv-pkg/ts5/index.d.ts", "export declare const v5: number;")
+    fs.add_file(a, "/repo/node_modules/tv-pkg/ts5/sub.d.ts", "export declare const sub: number;")
+
+    fs.add_file(a, "/repo/node_modules/cfg-pkg/package.json", "{\"name\":\"cfg-pkg\",\"tsconfig\":\"./base.json\"}")
+    fs.add_file(a, "/repo/node_modules/cfg-pkg/base.json", "{\"compilerOptions\":{}}")
+
+    fs.add_file(a, "/real/sym-pkg/package.json", "{\"name\":\"sym-pkg\",\"version\":\"1.0.0\",\"types\":\"index.d.ts\"}")
+    fs.add_file(a, "/real/sym-pkg/index.d.ts", "export declare const s: number;")
+    fs.add_symlink(a, "/repo/node_modules/sym-pkg", "/real/sym-pkg")
+    return fs
+}
+
+fn main(io: Io, a: Allocator) void {
+    const no_extra = [_]str{ "" }
+    var l: Buf(u8) = .empty
+    defer a.free(l)
+
+    io.print("=== NodeNext ESM & CJS")
+    var o_node = co.empty_compiler_options()
+    o_node.module = mk.MODULE_KIND_NODE_NEXT
+    o_node.module_resolution = co.MODULE_RESOLUTION_KIND_NODE_NEXT
+    o_node.out_dir = "/repo/dist"
+    o_node.root_dir = "/repo/src"
+    var r_node = res.new_resolver(a, build_fs(a), "/repo", o_node, co.empty_compiler_path_options(), "", "", no_extra[0..0])
+    defer r_node.free(a)
+
+    const cases = [_]ModCase{
+        ModCase{ .label = "rel-esm-js-to-ts", .name = "./util.js", .file = "/repo/src/index.ts", .mode = mk.RESOLUTION_MODE_ESM },
+        ModCase{ .label = "rel-esm-extensionless", .name = "./util", .file = "/repo/src/index.ts", .mode = mk.RESOLUTION_MODE_ESM },
+        ModCase{ .label = "rel-cjs-extensionless", .name = "./util", .file = "/repo/src/index.ts", .mode = mk.RESOLUTION_MODE_COMMON_JS },
+        ModCase{ .label = "rel-cjs-dir-index", .name = "./dir", .file = "/repo/src/index.ts", .mode = mk.RESOLUTION_MODE_COMMON_JS },
+        ModCase{ .label = "rel-esm-dir-blocked", .name = "./dir", .file = "/repo/src/index.ts", .mode = mk.RESOLUTION_MODE_ESM },
+        ModCase{ .label = "rel-mjs-to-mts", .name = "./esm.mjs", .file = "/repo/src/index.ts", .mode = mk.RESOLUTION_MODE_ESM },
+        ModCase{ .label = "rel-cjs-to-cts", .name = "./cjs.cjs", .file = "/repo/src/index.ts", .mode = mk.RESOLUTION_MODE_COMMON_JS },
+        ModCase{ .label = "rel-json", .name = "./data.json", .file = "/repo/src/index.ts", .mode = mk.RESOLUTION_MODE_ESM },
+        ModCase{ .label = "rel-arbitrary-css", .name = "./style.css", .file = "/repo/src/index.ts", .mode = mk.RESOLUTION_MODE_ESM },
+        ModCase{ .label = "nm-types-with-peers", .name = "pkg-types", .file = "/repo/src/index.ts", .mode = mk.RESOLUTION_MODE_ESM },
+        ModCase{ .label = "nm-scoped-at-types", .name = "@scope/lib", .file = "/repo/src/index.ts", .mode = mk.RESOLUTION_MODE_ESM },
+        ModCase{ .label = "exports-esm", .name = "cond-pkg", .file = "/repo/src/index.ts", .mode = mk.RESOLUTION_MODE_ESM },
+        ModCase{ .label = "exports-cjs", .name = "cond-pkg", .file = "/repo/src/index.ts", .mode = mk.RESOLUTION_MODE_COMMON_JS },
+        ModCase{ .label = "exports-trailer", .name = "cond-pkg/feat/a.js", .file = "/repo/src/index.ts", .mode = mk.RESOLUTION_MODE_ESM },
+        ModCase{ .label = "exports-null-blocked", .name = "cond-pkg/blocked", .file = "/repo/src/index.ts", .mode = mk.RESOLUTION_MODE_ESM },
+        ModCase{ .label = "exports-fallback-arr", .name = "cond-pkg/fallback", .file = "/repo/src/index.ts", .mode = mk.RESOLUTION_MODE_ESM },
+        ModCase{ .label = "exports-versioned", .name = "cond-pkg/ver", .file = "/repo/src/index.ts", .mode = mk.RESOLUTION_MODE_ESM },
+        ModCase{ .label = "exports-alternate", .name = "alt-pkg", .file = "/repo/src/index.ts", .mode = mk.RESOLUTION_MODE_ESM },
+        ModCase{ .label = "imports-internal", .name = "#internal", .file = "/repo/src/index.ts", .mode = mk.RESOLUTION_MODE_ESM },
+        ModCase{ .label = "imports-wildcard", .name = "#sub/helper", .file = "/repo/src/index.ts", .mode = mk.RESOLUTION_MODE_ESM },
+        ModCase{ .label = "imports-external", .name = "#ext", .file = "/repo/src/index.ts", .mode = mk.RESOLUTION_MODE_ESM },
+        ModCase{ .label = "self-name-root", .name = "my-app", .file = "/repo/src/index.ts", .mode = mk.RESOLUTION_MODE_ESM },
+        ModCase{ .label = "self-name-sub", .name = "my-app/util", .file = "/repo/src/index.ts", .mode = mk.RESOLUTION_MODE_ESM },
+        ModCase{ .label = "typesVersions-root", .name = "tv-pkg", .file = "/repo/src/index.ts", .mode = mk.RESOLUTION_MODE_COMMON_JS },
+        ModCase{ .label = "typesVersions-sub", .name = "tv-pkg/sub", .file = "/repo/src/index.ts", .mode = mk.RESOLUTION_MODE_COMMON_JS },
+        ModCase{ .label = "symlink-real", .name = "sym-pkg", .file = "/repo/src/index.ts", .mode = mk.RESOLUTION_MODE_ESM },
+    }
+    for (cases) |tc| {
+        const rr = r_node.resolve_module_name(a, tc.name, tc.file, tc.mode)
+        defer rr.free(a)
+        print_mod(io, a, tc.label, rr.resolved)
+    }
+
+    io.print("=== PreserveSymlinks")
+    var o_pres = co.empty_compiler_options()
+    o_pres.module_resolution = co.MODULE_RESOLUTION_KIND_NODE_NEXT
+    o_pres.preserve_symlinks = ts.TS_TRUE
+    var r_pres = res.new_resolver(a, build_fs(a), "/repo", o_pres, co.empty_compiler_path_options(), "", "", no_extra[0..0])
+    defer r_pres.free(a)
+    const rr_sym = r_pres.resolve_module_name(a, "sym-pkg", "/repo/src/index.ts", mk.RESOLUTION_MODE_ESM)
+    defer rr_sym.free(a)
+    print_mod(io, a, "symlink-preserved", rr_sym.resolved)
+
+    io.print("=== Paths, RootDirs, ModuleSuffixes")
+    var o_bun = co.empty_compiler_options()
+    o_bun.module_resolution = co.MODULE_RESOLUTION_KIND_BUNDLER
+    var po_bun = co.empty_compiler_path_options()
+    var s1: Buf(Buf(u8)) = .empty
+    a.push(&s1, a.concat("./src/*", ""))
+    a.push(&po_bun.paths, co.PathMappingEntry{ .pattern = a.concat("@/*", ""), .substitutions = s1 })
+    var s2: Buf(Buf(u8)) = .empty
+    a.push(&s2, a.concat("./src/util.ts", ""))
+    a.push(&po_bun.paths, co.PathMappingEntry{ .pattern = a.concat("exact-alias", ""), .substitutions = s2 })
+    a.push(&po_bun.root_dirs, a.concat("/repo/src", ""))
+    a.push(&po_bun.root_dirs, a.concat("/repo/gen", ""))
+    a.push(&po_bun.module_suffixes, a.concat(".ios", ""))
+    a.push(&po_bun.module_suffixes, a.concat("", ""))
+    var r_bun = res.new_resolver(a, build_fs(a), "/repo", o_bun, po_bun, "", "", no_extra[0..0])
+    defer r_bun.free(a)
+
+    const bun_cases = [_]SimpleCase{
+        SimpleCase{ .label = "paths-wildcard", .name = "@/util" },
+        SimpleCase{ .label = "paths-exact", .name = "exact-alias" },
+        SimpleCase{ .label = "rootDirs-gen", .name = "./generated" },
+        SimpleCase{ .label = "suffix-ios", .name = "./btn" },
+    }
+    for (bun_cases) |tc| {
+        const rr = r_bun.resolve_module_name(a, tc.name, "/repo/src/index.ts", mk.RESOLUTION_MODE_ESM)
+        defer rr.free(a)
+        print_mod(io, a, tc.label, rr.resolved)
+    }
+
+    io.print("=== TypeReferenceDirectives")
+    const tr_node = r_node.resolve_type_reference_directive(a, "node", "/repo/src/index.ts", mk.RESOLUTION_MODE_ESM)
+    defer tr_node.free(a)
+    a.resize(&l, 0, 0)
+    a.append_str(&l, "  default node -> resolved=")
+    append_bool(a, &l, tr_node.resolved.is_resolved())
+    a.append_str(&l, " primary=")
+    append_bool(a, &l, tr_node.resolved.primary)
+    a.append_str(&l, " file=")
+    append_quoted(a, &l, tr_node.resolved.resolved_file_name)
+    io.print(l)
+
+    var po_ctr = co.empty_compiler_path_options()
+    po_ctr.has_type_roots = true
+    a.push(&po_ctr.type_roots, a.concat("/repo/custom-types", ""))
+    var r_ctr = res.new_resolver(a, build_fs(a), "/repo", o_bun, po_ctr, "", "", no_extra[0..0])
+    defer r_ctr.free(a)
+    const tr_custom = r_ctr.resolve_type_reference_directive(a, "mytype", "/repo/src/index.ts", mk.RESOLUTION_MODE_ESM)
+    defer tr_custom.free(a)
+    a.resize(&l, 0, 0)
+    a.append_str(&l, "  custom mytype -> resolved=")
+    append_bool(a, &l, tr_custom.resolved.is_resolved())
+    a.append_str(&l, " primary=")
+    append_bool(a, &l, tr_custom.resolved.primary)
+    a.append_str(&l, " file=")
+    append_quoted(a, &l, tr_custom.resolved.resolved_file_name)
+    io.print(l)
+
+    io.print("=== ResolveConfig & AutomaticTypeDirectives")
+    var o_cfg = co.empty_compiler_options()
+    o_cfg.module_resolution = co.MODULE_RESOLUTION_KIND_NODE_NEXT
+    var r_cfg = res.new_resolver(a, build_fs(a), "/repo", o_cfg, co.empty_compiler_path_options(), "", "", no_extra[0..0])
+    defer r_cfg.free(a)
+    const cfg_rm = r_cfg.resolve_config(a, "cfg-pkg", "/repo/tsconfig.json")
+    defer cfg_rm.free(a)
+    print_mod(io, a, "resolve-config", cfg_rm)
+
+    var po_auto = co.empty_compiler_path_options()
+    defer po_auto.free(a)
+    po_auto.has_types = true
+    a.push(&po_auto.types, a.concat("custom", ""))
+    a.push(&po_auto.types, a.concat("*", ""))
+    const fs_auto = build_fs(a)
+    defer fs_auto.free(a)
+    const auto_types = res.get_automatic_type_directive_names(a, co.empty_compiler_options(), po_auto, "/repo", fs_auto)
+    defer a.free(auto_types)
+    a.resize(&l, 0, 0)
+    a.append_str(&l, "  autoTypes=[")
+    var ai: i64 = 0
+    while (ai < @len(auto_types)) {
+        if (ai > 0) {
+            a.append_str(&l, ",")
+        }
+        a.append_str(&l, auto_types[ai])
+        ai = ai + 1
+    }
+    a.append_str(&l, "]")
+    io.print(l)
+
+    io.print("=== AmbiguousRootDirDiagnostic")
+    var o_amb = co.empty_compiler_options()
+    o_amb.module = mk.MODULE_KIND_NODE_NEXT
+    o_amb.module_resolution = co.MODULE_RESOLUTION_KIND_NODE_NEXT
+    o_amb.out_dir = "/repo/dist"
+    var r_amb = res.new_resolver(a, build_fs(a), "/repo", o_amb, co.empty_compiler_path_options(), "", "", no_extra[0..0])
+    defer r_amb.free(a)
+    const rr_amb = r_amb.resolve_module_name(a, "my-app", "/repo/src/index.ts", mk.RESOLUTION_MODE_ESM)
+    defer rr_amb.free(a)
+    print_mod(io, a, "self-name-ambiguous-root", rr_amb.resolved)
+
+    io.print("=== TraceResolution")
+    var o_tr = co.empty_compiler_options()
+    o_tr.module_resolution = co.MODULE_RESOLUTION_KIND_NODE_NEXT
+    o_tr.trace_resolution = ts.TS_TRUE
+    var r_tr = res.new_resolver(a, build_fs(a), "/repo", o_tr, co.empty_compiler_path_options(), "", "", no_extra[0..0])
+    defer r_tr.free(a)
+    const tr_res = r_tr.resolve_module_name(a, "pkg-types", "/repo/src/index.ts", mk.RESOLUTION_MODE_ESM)
+    defer tr_res.free(a)
+    var diags = diag.new_diagnostic_store(a)
+    defer diags.free(a)
+    var ti: i64 = 0
+    while (ti < @len(tr_res.traces)) {
+        const msg_id = tr_res.traces[ti].message
+        const md = diag_gen.ALL_MESSAGES[@as(i64, @as(u32, msg_id))]
+        var arg_strs: Buf(str) = .empty
+        defer a.free(arg_strs)
+        var j: i64 = 0
+        while (j < @len(tr_res.traces[ti].args)) {
+            a.push(&arg_strs, a.leak(tr_res.traces[ti].args[j]))
+            j = j + 1
+        }
+        const d = diag.new_diagnostic(&diags, a, ast.NODE_ID_NONE, core_text.new_text_range(0, 0), msg_id, arg_strs[0..])
+        const localized = diags.localize(a, d)
+        defer a.free(localized)
+        a.resize(&l, 0, 0)
+        a.append_str(&l, "  [")
+        a.append_int(&l, @as(i64, md.code))
+        a.append_str(&l, "] ")
+        a.append_str(&l, localized)
+        io.print(l)
+        ti = ti + 1
+    }
+}

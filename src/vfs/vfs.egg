@@ -164,16 +164,20 @@ const MemFS = struct {
         return cur
     }
 
-    fn file_exists(self: MemFS, a: Allocator, p: rooted.RootedFilePath) bool {
-        const rp = self.realpath(a, p.as_string())
+    fn file_exists_path(self: MemFS, a: Allocator, p: []u8) bool {
+        const rp = self.realpath(a, p)
         defer a.free(rp)
         const key = self.canonical_key(a, rp)
         defer a.free(key)
         return self.files.contains_text(key)
     }
 
-    fn read_file(self: MemFS, a: Allocator, p: rooted.RootedFilePath) ReadFileResult {
-        const rp = self.realpath(a, p.as_string())
+    fn file_exists(self: MemFS, a: Allocator, p: rooted.RootedFilePath) bool {
+        return self.file_exists_path(a, p.as_string())
+    }
+
+    fn read_file_path(self: MemFS, a: Allocator, p: []u8) ReadFileResult {
+        const rp = self.realpath(a, p)
         defer a.free(rp)
         const key = self.canonical_key(a, rp)
         defer a.free(key)
@@ -186,22 +190,30 @@ const MemFS = struct {
         return ReadFileResult{ .contents = "", .ok = false }
     }
 
-    fn directory_exists(self: MemFS, a: Allocator, p: rooted.RootedDirectoryPath) bool {
-        const rp = self.realpath(a, p.as_string())
+    fn read_file(self: MemFS, a: Allocator, p: rooted.RootedFilePath) ReadFileResult {
+        return self.read_file_path(a, p.as_string())
+    }
+
+    fn directory_exists_path(self: MemFS, a: Allocator, p: []u8) bool {
+        const rp = self.realpath(a, p)
         defer a.free(rp)
         const key = self.canonical_key(a, rp)
         defer a.free(key)
         return self.dirs.contains_text(key)
     }
 
-    fn get_accessible_entries(self: MemFS, a: Allocator, p: rooted.RootedDirectoryPath) Entries {
+    fn directory_exists(self: MemFS, a: Allocator, p: rooted.RootedDirectoryPath) bool {
+        return self.directory_exists_path(a, p.as_string())
+    }
+
+    fn get_accessible_entries_path(self: MemFS, a: Allocator, p: []u8) Entries {
         var entries = Entries{
             .files = .empty,
             .directories = .empty,
             .symlinks = map.HashMap(Buf(u8), bool).init(),
             .has_symlinks = true,
         }
-        const rp = self.realpath(a, p.as_string())
+        const rp = self.realpath(a, p)
         defer a.free(rp)
         const dir_key = self.canonical_key(a, rp)
         defer a.free(dir_key)
@@ -296,6 +308,10 @@ const MemFS = struct {
         sort_bufs(a, &entries.files)
         sort_bufs(a, &entries.directories)
         return entries
+    }
+
+    fn get_accessible_entries(self: MemFS, a: Allocator, p: rooted.RootedDirectoryPath) Entries {
+        return self.get_accessible_entries_path(a, p.as_string())
     }
 }
 

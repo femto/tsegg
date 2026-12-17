@@ -67,6 +67,8 @@ declare const i_disjoint_lit: "a" & "b";
 declare const i_unknown: string & unknown;
 declare const i_any: string & any;
 declare const i_obj: { a: number } & { b: string };
+declare const i_null_obj: null & { a: number };
+declare const i_void_str: void & string;
 
 declare const arr_basic: number[];
 declare const arr_ro: readonly string[];
@@ -79,6 +81,7 @@ declare const obj_props: { readonly x: number; y?: string; [k: string]: unknown 
 declare const fn_basic: (a: number, b?: string, ...rest: boolean[]) => void;
 declare const fn_in_union: (() => void) | null;
 declare const ctor_basic: new (x: number) => object;
+declare const fn_gen: <T extends string>(x: T) => T;
 `
 
 	fs := vfstest.FromMap(map[string]string{
@@ -105,9 +108,10 @@ declare const ctor_basic: new (x: number) => object;
 		if !ast.IsVariableStatement(stmt) {
 			continue
 		}
-		decl := stmt.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes[0]
-		name := decl.Name().Text()
-		t := c.GetTypeAtLocation(decl)
-		fmt.Printf("%s: %s [%s]\n", name, c.TypeToString(t), t.Flags().String())
+		for _, decl := range stmt.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
+			name := decl.Name().Text()
+			t := c.GetTypeAtLocation(decl)
+			fmt.Printf("%s: %s [%s]\n", name, c.TypeToString(t), t.Flags().String())
+		}
 	}
 }

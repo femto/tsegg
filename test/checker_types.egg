@@ -107,12 +107,16 @@ fn main(a: Allocator, io: Io) void {
     const i_unknown = ts.get_intersection_type(a, [_]types.TypeId{ ts.string_type, ts.unknown_type }[0..])
     const i_any = ts.get_intersection_type(a, [_]types.TypeId{ ts.string_type, ts.any_type }[0..])
     const i_obj = ts.get_intersection_type(a, [_]types.TypeId{ obj_a, obj_b }[0..])
+    const i_null_obj = ts.get_intersection_type(a, [_]types.TypeId{ ts.null_type, obj_a }[0..])
+    const i_void_str = ts.get_intersection_type(a, [_]types.TypeId{ ts.void_type, ts.string_type }[0..])
     print_type(a, io, ts, "i_never", i_never)
     print_type(a, io, ts, "i_lit", i_lit)
     print_type(a, io, ts, "i_disjoint_lit", i_disjoint_lit)
     print_type(a, io, ts, "i_unknown", i_unknown)
     print_type(a, io, ts, "i_any", i_any)
     print_type(a, io, ts, "i_obj", i_obj)
+    print_type(a, io, ts, "i_null_obj", i_null_obj)
+    print_type(a, io, ts, "i_void_str", i_void_str)
 
     const u_sn = ts.get_union_type(a, [_]types.TypeId{ ts.string_type, ts.number_type }[0..])
     const arr_basic = ts.new_array_type(a, ts.number_type, false)
@@ -170,4 +174,13 @@ fn main(a: Allocator, io: Io) void {
         ts.non_primitive_type)
     const ctor_basic = ts.new_function_type(a, ctor_sig)
     print_type(a, io, ts, "ctor_basic", ctor_basic)
+
+    const tp_t = ts.new_type_parameter(a, "T", ts.string_type, types.TYPE_ID_NONE)
+    const gen_sig = ts.new_signature(a, tf.SIGNATURE_KIND_CALL, [_]types.TypeId{ tp_t }[0..],
+        [_]types.SignatureParam{
+            types.SignatureParam{ .name = "x", .type_id = tp_t, .is_optional = false, .is_rest = false },
+        }[0..],
+        tp_t)
+    const fn_gen = ts.new_function_type(a, gen_sig)
+    print_type(a, io, ts, "fn_gen", fn_gen)
 }

@@ -1,0 +1,186 @@
+uses alloc
+uses io
+
+const tf = @import("tsegg/checker/typeflags")
+const types = @import("tsegg/checker/types")
+const jsnum = @import("tsegg/jsnum/jsnum")
+
+fn print_type(a: Allocator, io: Io, ts: types.TypeStore, name: str, id: types.TypeId) void {
+    const s = types.type_to_string(a, ts, id)
+    defer a.free(s)
+    const fl = tf.type_flags_string(a, ts.flags(id))
+    defer a.free(fl)
+    io.print(name, ": ", s, " [", fl, "]")
+}
+
+fn main(a: Allocator, io: Io) void {
+    io.print("=== type flags")
+    const flag_samples = [_]tf.TypeFlags{
+        tf.TYPE_FLAGS_NONE,
+        tf.TYPE_FLAGS_STRING,
+        tf.TYPE_FLAGS_BOOLEAN | tf.TYPE_FLAGS_UNION,
+        tf.TYPE_FLAGS_STRING_LITERAL,
+        tf.TYPE_FLAGS_UNION,
+        tf.TYPE_FLAGS_INTERSECTION,
+        tf.TYPE_FLAGS_OBJECT,
+    }
+    var i: i64 = 0
+    while (i < @len(flag_samples)) {
+        const fs = tf.type_flags_string(a, flag_samples[i])
+        defer a.free(fs)
+        io.print(fs)
+        i = i + 1
+    }
+
+    var ts = types.new_type_store(a)
+    defer ts.free(a)
+
+    io.print("=== checker types")
+    print_type(a, io, ts, "t_any", ts.any_type)
+    print_type(a, io, ts, "t_unknown", ts.unknown_type)
+    print_type(a, io, ts, "t_string", ts.string_type)
+    print_type(a, io, ts, "t_number", ts.number_type)
+    print_type(a, io, ts, "t_bigint", ts.bigint_type)
+    print_type(a, io, ts, "t_boolean", ts.boolean_type)
+    print_type(a, io, ts, "t_symbol", ts.es_symbol_type)
+    print_type(a, io, ts, "t_void", ts.void_type)
+    print_type(a, io, ts, "t_undef", ts.undefined_type)
+    print_type(a, io, ts, "t_null", ts.null_type)
+    print_type(a, io, ts, "t_never", ts.never_type)
+    print_type(a, io, ts, "t_object", ts.non_primitive_type)
+
+    const l_str = ts.get_string_literal_type(a, "hello\nworld")
+    const l_num = ts.get_number_literal_type(a, @as(jsnum.Number, 42.0))
+    const l_neg = ts.get_number_literal_type(a, @as(jsnum.Number, -3.5))
+    const l_big = ts.get_bigint_literal_type(a, true, "99")
+    const l_true = ts.get_boolean_literal_type(true)
+    const l_false = ts.get_boolean_literal_type(false)
+    print_type(a, io, ts, "l_str", l_str)
+    print_type(a, io, ts, "l_num", l_num)
+    print_type(a, io, ts, "l_neg", l_neg)
+    print_type(a, io, ts, "l_big", l_big)
+    print_type(a, io, ts, "l_true", l_true)
+    print_type(a, io, ts, "l_false", l_false)
+
+    // Verify literal interning deduplication
+    if (ts.get_string_literal_type(a, "hello\nworld") != l_str) {
+        @panic("string literal not interned")
+    }
+    if (ts.get_number_literal_type(a, @as(jsnum.Number, 42.0)) != l_num) {
+        @panic("number literal not interned")
+    }
+
+    const lit_a = ts.get_string_literal_type(a, "a")
+    const lit_b = ts.get_string_literal_type(a, "b")
+    const lit_ok = ts.get_string_literal_type(a, "ok")
+    const lit_1 = ts.get_number_literal_type(a, @as(jsnum.Number, 1.0))
+
+    const u_basic = ts.get_union_type(a, [_]types.TypeId{ ts.number_type, ts.string_type }[0..])
+    const u_bool = ts.get_union_type(a, [_]types.TypeId{ l_true, l_false }[0..])
+    const u_never = ts.get_union_type(a, [_]types.TypeId{ ts.string_type, ts.never_type }[0..])
+    const u_any = ts.get_union_type(a, [_]types.TypeId{ ts.string_type, ts.any_type }[0..])
+    const u_unknown = ts.get_union_type(a, [_]types.TypeId{ ts.string_type, ts.unknown_type }[0..])
+    const u_subsume = ts.get_union_type(a, [_]types.TypeId{ lit_a, ts.string_type, lit_1, ts.number_type }[0..])
+    const u_nullable = ts.get_union_type(a, [_]types.TypeId{ ts.string_type, ts.null_type, ts.undefined_type }[0..])
+    print_type(a, io, ts, "u_basic", u_basic)
+    print_type(a, io, ts, "u_bool", u_bool)
+    print_type(a, io, ts, "u_never", u_never)
+    print_type(a, io, ts, "u_any", u_any)
+    print_type(a, io, ts, "u_unknown", u_unknown)
+    print_type(a, io, ts, "u_subsume", u_subsume)
+    print_type(a, io, ts, "u_nullable", u_nullable)
+
+    const obj_a = ts.new_object_type(a, tf.OBJECT_FLAGS_ANONYMOUS, "",
+        [_]types.TypeId{ types.TYPE_ID_NONE }[0..0], [_]types.TypeId{ types.TYPE_ID_NONE }[0..0],
+        [_]types.PropertyInfo{ types.PropertyInfo{ .name = "a", .type_id = ts.number_type, .is_optional = false, .is_readonly = false } }[0..],
+        [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0], [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0],
+        [_]types.IndexInfo{ types.IndexInfo{ .param_name = "", .key_type = types.TYPE_ID_NONE, .value_type = types.TYPE_ID_NONE, .is_readonly = false } }[0..0])
+    const obj_b = ts.new_object_type(a, tf.OBJECT_FLAGS_ANONYMOUS, "",
+        [_]types.TypeId{ types.TYPE_ID_NONE }[0..0], [_]types.TypeId{ types.TYPE_ID_NONE }[0..0],
+        [_]types.PropertyInfo{ types.PropertyInfo{ .name = "b", .type_id = ts.string_type, .is_optional = false, .is_readonly = false } }[0..],
+        [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0], [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0],
+        [_]types.IndexInfo{ types.IndexInfo{ .param_name = "", .key_type = types.TYPE_ID_NONE, .value_type = types.TYPE_ID_NONE, .is_readonly = false } }[0..0])
+
+    const i_never = ts.get_intersection_type(a, [_]types.TypeId{ ts.string_type, ts.number_type }[0..])
+    const i_lit = ts.get_intersection_type(a, [_]types.TypeId{ ts.string_type, lit_ok }[0..])
+    const i_disjoint_lit = ts.get_intersection_type(a, [_]types.TypeId{ lit_a, lit_b }[0..])
+    const i_unknown = ts.get_intersection_type(a, [_]types.TypeId{ ts.string_type, ts.unknown_type }[0..])
+    const i_any = ts.get_intersection_type(a, [_]types.TypeId{ ts.string_type, ts.any_type }[0..])
+    const i_obj = ts.get_intersection_type(a, [_]types.TypeId{ obj_a, obj_b }[0..])
+    const i_null_obj = ts.get_intersection_type(a, [_]types.TypeId{ ts.null_type, obj_a }[0..])
+    const i_void_str = ts.get_intersection_type(a, [_]types.TypeId{ ts.void_type, ts.string_type }[0..])
+    print_type(a, io, ts, "i_never", i_never)
+    print_type(a, io, ts, "i_lit", i_lit)
+    print_type(a, io, ts, "i_disjoint_lit", i_disjoint_lit)
+    print_type(a, io, ts, "i_unknown", i_unknown)
+    print_type(a, io, ts, "i_any", i_any)
+    print_type(a, io, ts, "i_obj", i_obj)
+    print_type(a, io, ts, "i_null_obj", i_null_obj)
+    print_type(a, io, ts, "i_void_str", i_void_str)
+
+    const u_sn = ts.get_union_type(a, [_]types.TypeId{ ts.string_type, ts.number_type }[0..])
+    const arr_basic = ts.new_array_type(a, ts.number_type, false)
+    const arr_ro = ts.new_array_type(a, ts.string_type, true)
+    const arr_union = ts.new_array_type(a, u_sn, false)
+    const num_or_undef = ts.get_union_type(a, [_]types.TypeId{ ts.number_type, ts.undefined_type }[0..])
+    const str_or_undef = ts.get_union_type(a, [_]types.TypeId{ ts.string_type, ts.undefined_type }[0..])
+    const tup_basic = ts.new_tuple_type(a,
+        [_]types.TypeId{ ts.string_type, num_or_undef, ts.boolean_type }[0..],
+        [_]tf.ElementFlags{ tf.ELEMENT_FLAGS_REQUIRED, tf.ELEMENT_FLAGS_OPTIONAL, tf.ELEMENT_FLAGS_REST }[0..],
+        false)
+    const tup_ro = ts.new_tuple_type(a,
+        [_]types.TypeId{ ts.number_type, ts.string_type }[0..],
+        [_]tf.ElementFlags{ tf.ELEMENT_FLAGS_REQUIRED, tf.ELEMENT_FLAGS_REQUIRED }[0..],
+        true)
+    print_type(a, io, ts, "arr_basic", arr_basic)
+    print_type(a, io, ts, "arr_ro", arr_ro)
+    print_type(a, io, ts, "arr_union", arr_union)
+    print_type(a, io, ts, "tup_basic", tup_basic)
+    print_type(a, io, ts, "tup_ro", tup_ro)
+
+    print_type(a, io, ts, "obj_empty", ts.empty_object_type)
+    const obj_props = ts.new_object_type(a, tf.OBJECT_FLAGS_ANONYMOUS, "",
+        [_]types.TypeId{ types.TYPE_ID_NONE }[0..0], [_]types.TypeId{ types.TYPE_ID_NONE }[0..0],
+        [_]types.PropertyInfo{
+            types.PropertyInfo{ .name = "x", .type_id = ts.number_type, .is_optional = false, .is_readonly = true },
+            types.PropertyInfo{ .name = "y", .type_id = str_or_undef, .is_optional = true, .is_readonly = false },
+        }[0..],
+        [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0], [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0],
+        [_]types.IndexInfo{ types.IndexInfo{ .param_name = "k", .key_type = ts.string_type, .value_type = ts.unknown_type, .is_readonly = false } }[0..])
+    print_type(a, io, ts, "obj_props", obj_props)
+
+    const bool_arr = ts.new_array_type(a, ts.boolean_type, false)
+    const fn_sig = ts.new_signature(a, tf.SIGNATURE_KIND_CALL, [_]types.TypeId{ types.TYPE_ID_NONE }[0..0],
+        [_]types.SignatureParam{
+            types.SignatureParam{ .name = "a", .type_id = ts.number_type, .is_optional = false, .is_rest = false },
+            types.SignatureParam{ .name = "b", .type_id = str_or_undef, .is_optional = true, .is_rest = false },
+            types.SignatureParam{ .name = "rest", .type_id = bool_arr, .is_optional = false, .is_rest = true },
+        }[0..],
+        ts.void_type)
+    const fn_basic = ts.new_function_type(a, fn_sig)
+    print_type(a, io, ts, "fn_basic", fn_basic)
+
+    const void_sig = ts.new_signature(a, tf.SIGNATURE_KIND_CALL, [_]types.TypeId{ types.TYPE_ID_NONE }[0..0],
+        [_]types.SignatureParam{ types.SignatureParam{ .name = "", .type_id = types.TYPE_ID_NONE, .is_optional = false, .is_rest = false } }[0..0],
+        ts.void_type)
+    const void_fn = ts.new_function_type(a, void_sig)
+    const fn_in_union = ts.get_union_type(a, [_]types.TypeId{ void_fn, ts.null_type }[0..])
+    print_type(a, io, ts, "fn_in_union", fn_in_union)
+
+    const ctor_sig = ts.new_signature(a, tf.SIGNATURE_KIND_CONSTRUCT, [_]types.TypeId{ types.TYPE_ID_NONE }[0..0],
+        [_]types.SignatureParam{
+            types.SignatureParam{ .name = "x", .type_id = ts.number_type, .is_optional = false, .is_rest = false },
+        }[0..],
+        ts.non_primitive_type)
+    const ctor_basic = ts.new_function_type(a, ctor_sig)
+    print_type(a, io, ts, "ctor_basic", ctor_basic)
+
+    const tp_t = ts.new_type_parameter(a, "T", ts.string_type, types.TYPE_ID_NONE)
+    const gen_sig = ts.new_signature(a, tf.SIGNATURE_KIND_CALL, [_]types.TypeId{ tp_t }[0..],
+        [_]types.SignatureParam{
+            types.SignatureParam{ .name = "x", .type_id = tp_t, .is_optional = false, .is_rest = false },
+        }[0..],
+        tp_t)
+    const fn_gen = ts.new_function_type(a, gen_sig)
+    print_type(a, io, ts, "fn_gen", fn_gen)
+}

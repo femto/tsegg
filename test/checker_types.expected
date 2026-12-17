@@ -1,0 +1,53 @@
+=== type flags
+None
+String
+Boolean|Union
+StringLiteral
+Union
+Intersection
+Object
+=== checker types
+t_any: any [Any]
+t_unknown: unknown [Unknown]
+t_string: string [String]
+t_number: number [Number]
+t_bigint: bigint [BigInt]
+t_boolean: boolean [Boolean|Union]
+t_symbol: symbol [ESSymbol]
+t_void: void [Void]
+t_undef: undefined [Undefined]
+t_null: null [Null]
+t_never: never [Never]
+t_object: object [NonPrimitive]
+l_str: "hello\nworld" [StringLiteral]
+l_num: 42 [NumberLiteral]
+l_neg: -3.5 [NumberLiteral]
+l_big: -99n [BigIntLiteral]
+l_true: true [BooleanLiteral]
+l_false: false [BooleanLiteral]
+u_basic: string | number [Union]
+u_bool: boolean [Boolean|Union]
+u_never: string [String]
+u_any: any [Any]
+u_unknown: unknown [Unknown]
+u_subsume: string | number [Union]
+u_nullable: string | null | undefined [Union]
+i_never: never [Never]
+i_lit: "ok" [StringLiteral]
+i_disjoint_lit: never [Never]
+i_unknown: string [String]
+i_any: any [Any]
+i_obj: { a: number; } & { b: string; } [Intersection]
+i_null_obj: never [Never]
+i_void_str: never [Never]
+arr_basic: number[] [Object]
+arr_ro: readonly string[] [Object]
+arr_union: (string | number)[] [Object]
+tup_basic: [string, (number | undefined)?, ...boolean[]] [Object]
+tup_ro: readonly [number, string] [Object]
+obj_empty: {} [Object]
+obj_props: { [k: string]: unknown; readonly x: number; y?: string | undefined; } [Object]
+fn_basic: (a: number, b?: string | undefined, ...rest: boolean[]) => void [Object]
+fn_in_union: (() => void) | null [Union]
+ctor_basic: new (x: number) => object [Object]
+fn_gen: <T extends string>(x: T) => T [Object]

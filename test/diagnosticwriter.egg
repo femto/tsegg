@@ -1,0 +1,135 @@
+// Tests src/diagnosticwriter/diagnosticwriter.egg against tools/goref/diagnosticwriter.go
+// (test/diagnosticwriter.expected).
+uses io, alloc
+
+const ast = @import("tsegg/ast/ast_generated")
+const diag = @import("tsegg/ast/diagnostic")
+const core_text = @import("tsegg/core/text")
+const diag_gen = @import("tsegg/diagnostics/diagnostics_generated")
+const dw = @import("tsegg/diagnosticwriter/diagnosticwriter")
+
+fn print_escaped(io: Io, a: Allocator, s: []u8) void {
+    var out: Buf(u8) = .empty
+    defer a.free(out)
+    var i: i64 = 0
+    while (i < @len(s)) {
+        if (s[i] == 0x1b) {
+            a.append_str(&out, "\\e")
+        } else {
+            a.push(&out, s[i])
+        }
+        i = i + 1
+    }
+    if (@len(out) > 0 and out[@len(out) - 1] == '\n') {
+        io.print(out[0..@len(out) - 1])
+    } else if (@len(out) > 0) {
+        io.print(out)
+    }
+}
+
+fn main(io: Io, a: Allocator) void {
+    const opts = dw.default_formatting_options("/repo")
+    const text_a: str = "\tconst x = \"😀\";\nconst y: number = bad;\nline3\nline4\nline5\nline6\nline7\n"
+    const text_b: str = "export const z = 1;\n"
+
+    const node_a: ast.NodeId = 1
+    const node_b: ast.NodeId = 2
+    var files = dw.new_file_table(a)
+    defer files.free(a)
+    _ = files.add_file(a, node_a, "/repo/src/a.ts", text_a)
+    _ = files.add_file(a, node_b, "/repo/src/b.ts", text_b)
+
+    var diags = diag.new_diagnostic_store(a)
+    defer diags.free(a)
+    const no_args = [_]str{ "" }
+
+    const chain2 = diag.new_compiler_diagnostic(&diags, a, diag_gen.IDENTIFIER_EXPECTED, no_args[0..0])
+    const chain1 = diag.new_diagnostic_chain(&diags, a, chain2, diag_gen.X_0_EXPECTED, [_]str{ ";" }[0..])
+    const rel = diag.new_diagnostic(&diags, a, node_b, core_text.new_text_range(13, 14), diag_gen.IDENTIFIER_EXPECTED, no_args[0..0])
+    const d1 = diag.new_diagnostic(&diags, a, node_a, core_text.new_text_range(12, 16), diag_gen.TYPE_0_IS_NOT_ASSIGNABLE_TO_TYPE_1, [_]str{ "string", "number" }[0..])
+    _ = diags.set_message_chain(a, d1, [_]diag.DiagnosticId{ chain1 }[0..])
+    _ = diags.set_related_info(a, d1, [_]diag.DiagnosticId{ rel }[0..])
+
+    const d2 = diag.new_diagnostic(&diags, a, node_a, core_text.new_text_range(35, 35), diag_gen.X_0_EXPECTED, [_]str{ ";" }[0..])
+    const d3 = diag.new_diagnostic(&diags, a, node_a, core_text.new_text_range(18, @len(text_a) - 2), diag_gen.UNEXPECTED_TOKEN, no_args[0..0])
+    const d_global = diag.new_compiler_diagnostic(&diags, a, diag_gen.CANNOT_FIND_GLOBAL_TYPE_0, [_]str{ "Array" }[0..])
+    const d_bin = diag.new_diagnostic(&diags, a, node_b, core_text.new_text_range(0, 5), diag_gen.FILE_APPEARS_TO_BE_BINARY, no_args[0..0])
+    const d_warn = diag.new_diagnostic(&diags, a, node_b, core_text.new_text_range(0, 6), diag_gen.IDENTIFIER_EXPECTED, no_args[0..0])
+    diags.set_category(d_warn, .warning)
+    const d_b = diag.new_diagnostic(&diags, a, node_b, core_text.new_text_range(13, 14), diag_gen.IDENTIFIER_EXPECTED, no_args[0..0])
+
+    var buf: Buf(u8) = .empty
+    defer a.free(buf)
+
+    io.print("=== WriteFormatDiagnostics")
+    dw.write_format_diagnostics(a, &buf, diags, files, [_]diag.DiagnosticId{ d1, d_global }[0..], opts)
+    print_escaped(io, a, buf)
+
+    io.print("=== FormatDiagnosticsWithColorAndContext")
+    a.resize(&buf, 0, 0)
+    dw.format_diagnostics_with_color_and_context(a, &buf, diags, files, [_]diag.DiagnosticId{ d1, d2, d3, d_bin, d_warn }[0..], opts)
+    print_escaped(io, a, buf)
+
+    io.print("=== WriteErrorSummaryText (0 errors)")
+    a.resize(&buf, 0, 0)
+    dw.write_error_summary_text(a, &buf, diags, files, [_]diag.DiagnosticId{ d_warn }[0..], opts)
+    var line: Buf(u8) = .empty
+    defer a.free(line)
+    a.append_str(&line, "len=")
+    a.append_int(&line, @len(buf))
+    io.print(line)
+
+    io.print("=== WriteErrorSummaryText (1 global)")
+    a.resize(&buf, 0, 0)
+    dw.write_error_summary_text(a, &buf, diags, files, [_]diag.DiagnosticId{ d_global }[0..], opts)
+    print_escaped(io, a, buf)
+
+    io.print("=== WriteErrorSummaryText (1 file)")
+    a.resize(&buf, 0, 0)
+    dw.write_error_summary_text(a, &buf, diags, files, [_]diag.DiagnosticId{ d2 }[0..], opts)
+    print_escaped(io, a, buf)
+
+    io.print("=== WriteErrorSummaryText (2 in 1 file)")
+    a.resize(&buf, 0, 0)
+    dw.write_error_summary_text(a, &buf, diags, files, [_]diag.DiagnosticId{ d1, d2 }[0..], opts)
+    print_escaped(io, a, buf)
+
+    io.print("=== WriteErrorSummaryText (multi-file)")
+    a.resize(&buf, 0, 0)
+    dw.write_error_summary_text(a, &buf, diags, files, [_]diag.DiagnosticId{ d_b, d1, d2 }[0..], opts)
+    print_escaped(io, a, buf)
+
+    io.print("=== Status & TryClearScreen")
+    const d_watch = diag.new_compiler_diagnostic(&diags, a, diag_gen.STARTING_COMPILATION_IN_WATCH_MODE, no_args[0..0])
+    a.resize(&buf, 0, 0)
+    dw.format_diagnostics_status_with_color_and_time(a, &buf, "12:00:00", diags, d_watch, opts)
+    a.append_str(&buf, "\n")
+    print_escaped(io, a, buf)
+
+    a.resize(&buf, 0, 0)
+    dw.format_diagnostics_status_and_time(a, &buf, "12:00:00", diags, d_watch, opts)
+    a.append_str(&buf, "\n")
+    print_escaped(io, a, buf)
+
+    a.resize(&buf, 0, 0)
+    const cleared = dw.try_clear_screen(a, &buf, diags, d_watch, false, false, false)
+    a.resize(&line, 0, 0)
+    a.append_str(&line, "cleared=")
+    if (cleared) {
+        a.append_str(&line, "true")
+    } else {
+        a.append_str(&line, "false")
+    }
+    a.append_str(&line, " out=\"")
+    var ci: i64 = 0
+    while (ci < @len(buf)) {
+        if (buf[ci] == 0x1b) {
+            a.append_str(&line, "\\\\e")
+        } else {
+            a.push(&line, buf[ci])
+        }
+        ci = ci + 1
+    }
+    a.append_str(&line, "\"")
+    io.print(line)
+}

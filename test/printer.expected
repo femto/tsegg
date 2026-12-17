@@ -1,0 +1,78 @@
+=== variables and literals
+const a = 1, b = "hi\n", c = 'ok', d = 42n, r = /ab+/g;
+let { x, y: z = 2 } = obj;
+var [p, , ...rest] = arr;
+const t = `hello ${a + 1}!`;
+=== functions and expressions
+export async function* gen(a, b = 1, ...rest) {
+    const f = (x) => x + 1;
+    const g = function named(u, v) {
+        return u ? v : - -a;
+    };
+    yield* rest;
+    return await f(a?.b?.[0]?.(new Foo(1, 2), import.meta.url));
+}
+=== control flow
+function cf(n, items) {
+    if (n > 0) {
+        while (n > 0) {
+            n--;
+        }
+    }
+    else if (n < 0) {
+        do {
+            n++;
+        } while (n < 0);
+    }
+    else {
+        for (let i = 0; i < 3; i++) {
+            if (i === 1)
+                continue;
+        }
+    }
+    for (const k in items) {
+        switch (k) {
+            case "a":
+                break;
+            default:
+                throw new Error(k);
+        }
+    }
+    try {
+        return items;
+    }
+    catch (e) {
+        return null;
+    }
+    finally {
+        debugger;
+    }
+}
+=== classes
+export class Child extends Base {
+    #secret = 1;
+    static {
+        console.log("init");
+    }
+    constructor(x) {
+        super(x);
+        this.#secret = x;
+    }
+    get val() {
+        return this.#secret;
+    }
+    set val(v) {
+        this.#secret = v;
+    }
+    async run(a) {
+        return a;
+    }
+}
+=== modules
+import "side-effect";
+import def, { a, b as c } from "./m.js";
+import * as ns from "./ns.js" with { type: "json" };
+export * from "./re.js";
+export * as rns from "./re2.js";
+export { a, c as d } from "./m.js";
+export default def;

@@ -1,0 +1,38 @@
+// Port of tsc/internal/printer/emitflags.go.
+
+const EmitFlags = distinct u32
+
+const EF_NONE: EmitFlags = 0
+const EF_SINGLE_LINE: EmitFlags = 1 << 0
+const EF_MULTI_LINE: EmitFlags = 1 << 1
+const EF_NO_LEADING_SOURCE_MAP: EmitFlags = 1 << 2
+const EF_NO_TRAILING_SOURCE_MAP: EmitFlags = 1 << 3
+const EF_NO_NESTED_SOURCE_MAPS: EmitFlags = 1 << 4
+const EF_NO_TOKEN_LEADING_SOURCE_MAPS: EmitFlags = 1 << 5
+const EF_NO_TOKEN_TRAILING_SOURCE_MAPS: EmitFlags = 1 << 6
+const EF_NO_LEADING_COMMENTS: EmitFlags = 1 << 7
+const EF_NO_TRAILING_COMMENTS: EmitFlags = 1 << 8
+const EF_NO_NESTED_COMMENTS: EmitFlags = 1 << 9
+const EF_HELPER_NAME: EmitFlags = 1 << 10
+const EF_EXPORT_NAME: EmitFlags = 1 << 11
+const EF_LOCAL_NAME: EmitFlags = 1 << 12
+const EF_INDENTED: EmitFlags = 1 << 13
+const EF_NO_INDENTATION: EmitFlags = 1 << 14
+const EF_REUSE_TEMP_VARIABLE_SCOPE: EmitFlags = 1 << 15
+const EF_CUSTOM_PROLOGUE: EmitFlags = 1 << 16
+const EF_NO_ASCII_ESCAPING: EmitFlags = 1 << 17
+const EF_EXTERNAL_HELPERS: EmitFlags = 1 << 18
+const EF_START_ON_NEW_LINE: EmitFlags = 1 << 19
+const EF_INDIRECT_CALL: EmitFlags = 1 << 20
+const EF_ASYNC_FUNCTION_BODY: EmitFlags = 1 << 21
+const EF_NO_LEXICAL_ARGUMENTS: EmitFlags = 1 << 22
+const EF_TRANSFORM_PRIVATE_STATIC_ELEMENTS: EmitFlags = 1 << 23
+const EF_NO_LEXICAL_THIS: EmitFlags = 1 << 24
+
+const EF_NO_SOURCE_MAP: EmitFlags = 12 // EF_NO_LEADING_SOURCE_MAP | EF_NO_TRAILING_SOURCE_MAP
+const EF_NO_TOKEN_SOURCE_MAPS: EmitFlags = 96 // EF_NO_TOKEN_LEADING_SOURCE_MAPS | EF_NO_TOKEN_TRAILING_SOURCE_MAPS
+const EF_NO_COMMENTS: EmitFlags = 384 // EF_NO_LEADING_COMMENTS | EF_NO_TRAILING_COMMENTS
+
+fn emit_flags_has(flags: EmitFlags, flag: EmitFlags) bool {
+    return (@as(u32, flags) & @as(u32, flag)) != 0
+}

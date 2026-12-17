@@ -1,0 +1,227 @@
+// Port of tsc/internal/printer/textwriter.go.
+uses alloc
+
+const core = @import("../core/core.egg")
+const su = @import("../stringutil/util.egg")
+
+const DEFAULT_INDENT_SIZE: i64 = 4
+
+fn utf16_len(s: []u8) i64 {
+    var count: i64 = 0
+    var i: i64 = 0
+    while (i < @len(s)) {
+        const d = su.decode_rune(s[i..])
+        if (d.r > 0xFFFF) {
+            count = count + 2
+        } else {
+            count = count + 1
+        }
+        i = i + d.size
+    }
+    return count
+}
+
+const TextWriter = struct {
+    new_line: str
+    indent_size: i64
+    buf: Buf(u8)
+    last_written_start: i64
+    indent: i64
+    line_start: bool
+    line_count: i64
+    line_pos: i64
+    has_trailing_comment_state: bool
+
+    fn free(sink self: TextWriter, a: Allocator) void {
+        a.free(self.buf)
+    }
+
+    fn clear(inout self: TextWriter, a: Allocator) void {
+        a.resize(&self.buf, 0, 0)
+        self.last_written_start = 0
+        self.indent = 0
+        self.line_start = true
+        self.line_count = 0
+        self.line_pos = 0
+        self.has_trailing_comment_state = false
+    }
+
+    fn increase_indent(inout self: TextWriter) void {
+        self.indent = self.indent + 1
+    }
+
+    fn decrease_indent(inout self: TextWriter) void {
+        self.indent = self.indent - 1
+    }
+
+    fn get_column(self: TextWriter) i64 {
+        if (self.line_start) {
+            return self.indent * self.indent_size
+        }
+        return utf16_len(self.buf[self.line_pos..])
+    }
+
+    fn get_indent(self: TextWriter) i64 {
+        return self.indent
+    }
+
+    fn get_line(self: TextWriter) i64 {
+        return self.line_count
+    }
+
+    fn get_text_pos(self: TextWriter) i64 {
+        return @len(self.buf)
+    }
+
+    fn text(self: TextWriter) []u8 from self {
+        return self.buf[0..]
+    }
+
+    fn is_at_start_of_line(self: TextWriter) bool {
+        return self.line_start
+    }
+
+    fn has_trailing_comment(self: TextWriter) bool {
+        return self.has_trailing_comment_state
+    }
+
+    fn has_trailing_whitespace(self: TextWriter) bool {
+        if (@len(self.buf) == 0 or self.last_written_start >= @len(self.buf)) {
+            return false
+        }
+        const slice = self.buf[self.last_written_start..]
+        var i: i64 = 0
+        var last_r: i32 = 0
+        while (i < @len(slice)) {
+            const d = su.decode_rune(slice[i..])
+            last_r = d.r
+            i = i + d.size
+        }
+        return su.is_white_space_like(last_r)
+    }
+
+    fn update_line_count_and_pos_for(inout self: TextWriter, a: Allocator, s: []u8) void {
+        const starts = core.compute_ecma_line_starts(a, s)
+        defer a.free(starts)
+        const count = @len(starts)
+        if (count > 1) {
+            self.line_count = self.line_count + count - 1
+            const cur_len = @len(self.buf)
+            self.line_pos = cur_len - @len(s) + starts[count - 1]
+            self.line_start = (self.line_pos - cur_len) == 0
+            return
+        }
+        self.line_start = false
+    }
+
+    fn raw_write(inout self: TextWriter, a: Allocator, s: []u8) void {
+        if (@len(s) != 0) {
+            self.last_written_start = @len(self.buf)
+            a.append_str(&self.buf, s)
+            self.has_trailing_comment_state = false
+        }
+        self.update_line_count_and_pos_for(a, s)
+    }
+
+    fn write_text(inout self: TextWriter, a: Allocator, s: []u8) void {
+        if (@len(s) != 0) {
+            if (self.line_start) {
+                var n = self.indent * self.indent_size
+                while (n > 0) {
+                    a.push(&self.buf, ' ')
+                    n = n - 1
+                }
+                self.line_start = false
+            }
+            self.last_written_start = @len(self.buf)
+            a.append_str(&self.buf, s)
+            self.update_line_count_and_pos_for(a, s)
+        }
+    }
+
+    fn write(inout self: TextWriter, a: Allocator, s: []u8) void {
+        if (@len(s) != 0) {
+            self.has_trailing_comment_state = false
+        }
+        self.write_text(a, s)
+    }
+
+    fn write_comment(inout self: TextWriter, a: Allocator, s: []u8) void {
+        if (@len(s) != 0) {
+            self.has_trailing_comment_state = true
+        }
+        self.write_text(a, s)
+    }
+
+    fn write_keyword(inout self: TextWriter, a: Allocator, s: []u8) void {
+        self.write(a, s)
+    }
+
+    fn write_line_raw(inout self: TextWriter, a: Allocator) void {
+        self.last_written_start = @len(self.buf)
+        a.append_str(&self.buf, self.new_line)
+        self.line_count = self.line_count + 1
+        self.line_pos = @len(self.buf)
+        self.line_start = true
+        self.has_trailing_comment_state = false
+    }
+
+    fn write_line(inout self: TextWriter, a: Allocator) void {
+        if (!self.line_start) {
+            self.write_line_raw(a)
+        }
+    }
+
+    fn write_line_force(inout self: TextWriter, a: Allocator, force: bool) void {
+        if (!self.line_start or force) {
+            self.write_line_raw(a)
+        }
+    }
+
+    fn write_literal(inout self: TextWriter, a: Allocator, s: []u8) void {
+        self.write(a, s)
+    }
+
+    fn write_operator(inout self: TextWriter, a: Allocator, s: []u8) void {
+        self.write(a, s)
+    }
+
+    fn write_parameter(inout self: TextWriter, a: Allocator, s: []u8) void {
+        self.write(a, s)
+    }
+
+    fn write_property(inout self: TextWriter, a: Allocator, s: []u8) void {
+        self.write(a, s)
+    }
+
+    fn write_punctuation(inout self: TextWriter, a: Allocator, s: []u8) void {
+        self.write(a, s)
+    }
+
+    fn write_space(inout self: TextWriter, a: Allocator, s: []u8) void {
+        self.write(a, s)
+    }
+
+    fn write_string_literal(inout self: TextWriter, a: Allocator, s: []u8) void {
+        self.write(a, s)
+    }
+
+    fn write_trailing_semicolon(inout self: TextWriter, a: Allocator, s: []u8) void {
+        self.write(a, s)
+    }
+}
+
+fn new_text_writer(new_line: str, indent_size: i64) TextWriter {
+    const ind = if (indent_size <= 0) DEFAULT_INDENT_SIZE else indent_size
+    return TextWriter{
+        .new_line = new_line,
+        .indent_size = ind,
+        .buf = .empty,
+        .last_written_start = 0,
+        .indent = 0,
+        .line_start = true,
+        .line_count = 0,
+        .line_pos = 0,
+        .has_trailing_comment_state = false,
+    }
+}

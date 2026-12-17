@@ -1,0 +1,1278 @@
+// Core TypeScript type representation, TypeStore arena, union/intersection normalization, and TypeToString.
+// Ported from tsc/internal/checker/types.go & tsc/internal/checker/checker.go.
+uses alloc
+
+const tf = @import("typeflags.egg")
+const jsnum = @import("../jsnum/jsnum.egg")
+const jsnum_str = @import("../jsnum/string.egg")
+
+const TypeId = distinct u32
+const TYPE_ID_NONE: TypeId = 0
+
+const SignatureId = distinct u32
+const SIGNATURE_ID_NONE: SignatureId = 0
+
+const Span = struct {
+    start: u32
+    len: u32
+}
+
+fn empty_span() Span {
+    return Span{ .start = 0, .len = 0 }
+}
+
+const TypeKind = distinct u8
+const TYPE_KIND_INTRINSIC: TypeKind = 0
+const TYPE_KIND_STRING_LITERAL: TypeKind = 1
+const TYPE_KIND_NUMBER_LITERAL: TypeKind = 2
+const TYPE_KIND_BIG_INT_LITERAL: TypeKind = 3
+const TYPE_KIND_BOOLEAN_LITERAL: TypeKind = 4
+const TYPE_KIND_UNIQUE_ES_SYMBOL: TypeKind = 5
+const TYPE_KIND_TYPE_PARAMETER: TypeKind = 6
+const TYPE_KIND_OBJECT: TypeKind = 7
+const TYPE_KIND_ARRAY: TypeKind = 8
+const TYPE_KIND_TUPLE: TypeKind = 9
+const TYPE_KIND_UNION: TypeKind = 10
+const TYPE_KIND_INTERSECTION: TypeKind = 11
+
+const PropertyInfo = struct {
+    name: str
+    type_id: TypeId
+    is_optional: bool
+    is_readonly: bool
+}
+
+const IndexInfo = struct {
+    param_name: str
+    key_type: TypeId
+    value_type: TypeId
+    is_readonly: bool
+}
+
+const SignatureParam = struct {
+    name: str
+    type_id: TypeId
+    is_optional: bool
+    is_rest: bool
+}
+
+const SignatureData = struct {
+    kind: tf.SignatureKind
+    type_params: Span // into TypeStore.type_id_pool
+    params: Span      // into TypeStore.param_pool
+    return_type: TypeId
+}
+
+const TypeHeader = struct {
+    flags: tf.TypeFlags
+    object_flags: tf.ObjectFlags
+    kind: TypeKind
+    data_idx: u32
+}
+
+const IntrinsicData = struct {
+    name: str
+    is_error: bool
+}
+
+const StringLiteralData = struct {
+    text: str
+}
+
+const NumberLiteralData = struct {
+    value: jsnum.Number
+}
+
+const BigIntLiteralData = struct {
+    negative: bool
+    base10: str
+}
+
+const BooleanLiteralData = struct {
+    value: bool
+}
+
+const UniqueSymbolData = struct {
+    name: str
+}
+
+const TypeParameterData = struct {
+    name: str
+    constraint: TypeId
+    default_type: TypeId
+}
+
+const ObjectTypeData = struct {
+    name: str // non-empty for named interface/class types, empty for anonymous object literals
+    type_params: Span // into type_id_pool
+    type_args: Span   // into type_id_pool
+    props: Span       // into prop_pool
+    call_sigs: Span   // into sig_id_pool
+    construct_sigs: Span // into sig_id_pool
+    index_infos: Span // into index_info_pool
+}
+
+const ArrayTypeData = struct {
+    element_type: TypeId
+    is_readonly: bool
+}
+
+const TupleTypeData = struct {
+    element_types: Span // into type_id_pool
+    element_flags: Span // into elem_flag_pool
+    is_readonly: bool
+}
+
+const UnionOrIntersectionData = struct {
+    types: Span // into type_id_pool
+}
+
+const TypeStore = struct {
+    headers: Buf(TypeHeader)
+    intrinsics: Buf(IntrinsicData)
+    string_literals: Buf(StringLiteralData)
+    number_literals: Buf(NumberLiteralData)
+    bigint_literals: Buf(BigIntLiteralData)
+    boolean_literals: Buf(BooleanLiteralData)
+    unique_symbols: Buf(UniqueSymbolData)
+    type_params: Buf(TypeParameterData)
+    objects: Buf(ObjectTypeData)
+    arrays: Buf(ArrayTypeData)
+    tuples: Buf(TupleTypeData)
+    unions_intersections: Buf(UnionOrIntersectionData)
+
+    signatures: Buf(SignatureData)
+    type_id_pool: Buf(TypeId)
+    sig_id_pool: Buf(SignatureId)
+    prop_pool: Buf(PropertyInfo)
+    index_info_pool: Buf(IndexInfo)
+    param_pool: Buf(SignatureParam)
+    elem_flag_pool: Buf(tf.ElementFlags)
+
+    // Well-known singleton TypeIds
+    any_type: TypeId
+    error_type: TypeId
+    unknown_type: TypeId
+    undefined_type: TypeId
+    null_type: TypeId
+    void_type: TypeId
+    never_type: TypeId
+    string_type: TypeId
+    number_type: TypeId
+    bigint_type: TypeId
+    es_symbol_type: TypeId
+    non_primitive_type: TypeId
+    false_type: TypeId
+    true_type: TypeId
+    boolean_type: TypeId
+    empty_object_type: TypeId
+
+    // Interned literal TypeIds
+    interned_strings: Buf(TypeId)
+    interned_numbers: Buf(TypeId)
+    interned_bigints: Buf(TypeId)
+
+    fn free(sink self: TypeStore, a: Allocator) void {
+        a.free(self.headers)
+        a.free(self.intrinsics)
+        a.free(self.string_literals)
+        a.free(self.number_literals)
+        a.free(self.bigint_literals)
+        a.free(self.boolean_literals)
+        a.free(self.unique_symbols)
+        a.free(self.type_params)
+        a.free(self.objects)
+        a.free(self.arrays)
+        a.free(self.tuples)
+        a.free(self.unions_intersections)
+        a.free(self.signatures)
+        a.free(self.type_id_pool)
+        a.free(self.sig_id_pool)
+        a.free(self.prop_pool)
+        a.free(self.index_info_pool)
+        a.free(self.param_pool)
+        a.free(self.elem_flag_pool)
+        a.free(self.interned_strings)
+        a.free(self.interned_numbers)
+        a.free(self.interned_bigints)
+    }
+
+    fn alloc_header(inout self: TypeStore, a: Allocator, flags: tf.TypeFlags, object_flags: tf.ObjectFlags, kind: TypeKind, data_idx: u32) TypeId {
+        const id = @as(TypeId, @as(u32, @len(self.headers)))
+        a.push(&self.headers, TypeHeader{
+            .flags = flags,
+            .object_flags = object_flags,
+            .kind = kind,
+            .data_idx = data_idx,
+        })
+        return id
+    }
+
+    fn flags(self: TypeStore, id: TypeId) tf.TypeFlags {
+        if (id == TYPE_ID_NONE) {
+            return tf.TYPE_FLAGS_NONE
+        }
+        return self.headers[@as(i64, @as(u32, id))].flags
+    }
+
+    fn object_flags(self: TypeStore, id: TypeId) tf.ObjectFlags {
+        if (id == TYPE_ID_NONE) {
+            return tf.OBJECT_FLAGS_NONE
+        }
+        return self.headers[@as(i64, @as(u32, id))].object_flags
+    }
+
+    fn kind(self: TypeStore, id: TypeId) TypeKind {
+        return self.headers[@as(i64, @as(u32, id))].kind
+    }
+
+    fn data_idx(self: TypeStore, id: TypeId) i64 {
+        return @as(i64, self.headers[@as(i64, @as(u32, id))].data_idx)
+    }
+
+    fn push_type_ids(inout self: TypeStore, a: Allocator, ids: []TypeId) Span {
+        if (@len(ids) == 0) {
+            return empty_span()
+        }
+        const start = @as(u32, @len(self.type_id_pool))
+        var i: i64 = 0
+        while (i < @len(ids)) {
+            a.push(&self.type_id_pool, ids[i])
+            i = i + 1
+        }
+        return Span{ .start = start, .len = @as(u32, @len(ids)) }
+    }
+
+    fn type_ids_of(self: TypeStore, sp: Span) []TypeId from self {
+        const s = @as(i64, sp.start)
+        const e = s + @as(i64, sp.len)
+        return self.type_id_pool[s..e]
+    }
+
+    fn push_sig_ids(inout self: TypeStore, a: Allocator, ids: []SignatureId) Span {
+        if (@len(ids) == 0) {
+            return empty_span()
+        }
+        const start = @as(u32, @len(self.sig_id_pool))
+        var i: i64 = 0
+        while (i < @len(ids)) {
+            a.push(&self.sig_id_pool, ids[i])
+            i = i + 1
+        }
+        return Span{ .start = start, .len = @as(u32, @len(ids)) }
+    }
+
+    fn sig_ids_of(self: TypeStore, sp: Span) []SignatureId from self {
+        const s = @as(i64, sp.start)
+        const e = s + @as(i64, sp.len)
+        return self.sig_id_pool[s..e]
+    }
+
+    fn push_props(inout self: TypeStore, a: Allocator, props: []PropertyInfo) Span {
+        if (@len(props) == 0) {
+            return empty_span()
+        }
+        const start = @as(u32, @len(self.prop_pool))
+        var i: i64 = 0
+        while (i < @len(props)) {
+            a.push(&self.prop_pool, props[i])
+            i = i + 1
+        }
+        return Span{ .start = start, .len = @as(u32, @len(props)) }
+    }
+
+    fn props_of(self: TypeStore, sp: Span) []PropertyInfo from self {
+        const s = @as(i64, sp.start)
+        const e = s + @as(i64, sp.len)
+        return self.prop_pool[s..e]
+    }
+
+    fn push_index_infos(inout self: TypeStore, a: Allocator, infos: []IndexInfo) Span {
+        if (@len(infos) == 0) {
+            return empty_span()
+        }
+        const start = @as(u32, @len(self.index_info_pool))
+        var i: i64 = 0
+        while (i < @len(infos)) {
+            a.push(&self.index_info_pool, infos[i])
+            i = i + 1
+        }
+        return Span{ .start = start, .len = @as(u32, @len(infos)) }
+    }
+
+    fn index_infos_of(self: TypeStore, sp: Span) []IndexInfo from self {
+        const s = @as(i64, sp.start)
+        const e = s + @as(i64, sp.len)
+        return self.index_info_pool[s..e]
+    }
+
+    fn push_params(inout self: TypeStore, a: Allocator, params: []SignatureParam) Span {
+        if (@len(params) == 0) {
+            return empty_span()
+        }
+        const start = @as(u32, @len(self.param_pool))
+        var i: i64 = 0
+        while (i < @len(params)) {
+            a.push(&self.param_pool, params[i])
+            i = i + 1
+        }
+        return Span{ .start = start, .len = @as(u32, @len(params)) }
+    }
+
+    fn params_of(self: TypeStore, sp: Span) []SignatureParam from self {
+        const s = @as(i64, sp.start)
+        const e = s + @as(i64, sp.len)
+        return self.param_pool[s..e]
+    }
+
+    fn push_elem_flags(inout self: TypeStore, a: Allocator, fl: []tf.ElementFlags) Span {
+        if (@len(fl) == 0) {
+            return empty_span()
+        }
+        const start = @as(u32, @len(self.elem_flag_pool))
+        var i: i64 = 0
+        while (i < @len(fl)) {
+            a.push(&self.elem_flag_pool, fl[i])
+            i = i + 1
+        }
+        return Span{ .start = start, .len = @as(u32, @len(fl)) }
+    }
+
+    fn elem_flags_of(self: TypeStore, sp: Span) []tf.ElementFlags from self {
+        const s = @as(i64, sp.start)
+        const e = s + @as(i64, sp.len)
+        return self.elem_flag_pool[s..e]
+    }
+
+    fn new_intrinsic(inout self: TypeStore, a: Allocator, flags: tf.TypeFlags, name: str, is_error: bool) TypeId {
+        const idx = @as(u32, @len(self.intrinsics))
+        a.push(&self.intrinsics, IntrinsicData{ .name = name, .is_error = is_error })
+        return self.alloc_header(a, flags, tf.OBJECT_FLAGS_NONE, TYPE_KIND_INTRINSIC, idx)
+    }
+
+    fn get_string_literal_type(inout self: TypeStore, a: Allocator, text: str) TypeId {
+        var i: i64 = 0
+        while (i < @len(self.interned_strings)) {
+            const tid = self.interned_strings[i]
+            if (self.string_literals[self.data_idx(tid)].text == text) {
+                return tid
+            }
+            i = i + 1
+        }
+        const idx = @as(u32, @len(self.string_literals))
+        a.push(&self.string_literals, StringLiteralData{ .text = text })
+        const tid = self.alloc_header(a, tf.TYPE_FLAGS_STRING_LITERAL, tf.OBJECT_FLAGS_NONE, TYPE_KIND_STRING_LITERAL, idx)
+        a.push(&self.interned_strings, tid)
+        return tid
+    }
+
+    fn get_number_literal_type(inout self: TypeStore, a: Allocator, value: jsnum.Number) TypeId {
+        const norm = if (@as(f64, value) == 0.0) @as(jsnum.Number, 0.0) else value
+        var i: i64 = 0
+        while (i < @len(self.interned_numbers)) {
+            const tid = self.interned_numbers[i]
+            if (@as(f64, self.number_literals[self.data_idx(tid)].value) == @as(f64, norm)) {
+                return tid
+            }
+            i = i + 1
+        }
+        const idx = @as(u32, @len(self.number_literals))
+        a.push(&self.number_literals, NumberLiteralData{ .value = norm })
+        const tid = self.alloc_header(a, tf.TYPE_FLAGS_NUMBER_LITERAL, tf.OBJECT_FLAGS_NONE, TYPE_KIND_NUMBER_LITERAL, idx)
+        a.push(&self.interned_numbers, tid)
+        return tid
+    }
+
+    fn get_bigint_literal_type(inout self: TypeStore, a: Allocator, negative: bool, base10: str) TypeId {
+        const is_neg = negative and base10 != "0"
+        var i: i64 = 0
+        while (i < @len(self.interned_bigints)) {
+            const tid = self.interned_bigints[i]
+            const d = self.bigint_literals[self.data_idx(tid)]
+            if (d.negative == is_neg and d.base10 == base10) {
+                return tid
+            }
+            i = i + 1
+        }
+        const idx = @as(u32, @len(self.bigint_literals))
+        a.push(&self.bigint_literals, BigIntLiteralData{ .negative = is_neg, .base10 = base10 })
+        const tid = self.alloc_header(a, tf.TYPE_FLAGS_BIG_INT_LITERAL, tf.OBJECT_FLAGS_NONE, TYPE_KIND_BIG_INT_LITERAL, idx)
+        a.push(&self.interned_bigints, tid)
+        return tid
+    }
+
+    fn get_boolean_literal_type(self: TypeStore, value: bool) TypeId {
+        return if (value) self.true_type else self.false_type
+    }
+
+    fn new_unique_symbol_type(inout self: TypeStore, a: Allocator, name: str) TypeId {
+        const idx = @as(u32, @len(self.unique_symbols))
+        a.push(&self.unique_symbols, UniqueSymbolData{ .name = name })
+        return self.alloc_header(a, tf.TYPE_FLAGS_UNIQUE_ES_SYMBOL, tf.OBJECT_FLAGS_NONE, TYPE_KIND_UNIQUE_ES_SYMBOL, idx)
+    }
+
+    fn new_type_parameter(inout self: TypeStore, a: Allocator, name: str, constraint: TypeId, default_type: TypeId) TypeId {
+        const idx = @as(u32, @len(self.type_params))
+        a.push(&self.type_params, TypeParameterData{
+            .name = name,
+            .constraint = constraint,
+            .default_type = default_type,
+        })
+        return self.alloc_header(a, tf.TYPE_FLAGS_TYPE_PARAMETER, tf.OBJECT_FLAGS_NONE, TYPE_KIND_TYPE_PARAMETER, idx)
+    }
+
+    fn new_signature(inout self: TypeStore, a: Allocator, kind: tf.SignatureKind, type_params: []TypeId, params: []SignatureParam, return_type: TypeId) SignatureId {
+        const id = @as(SignatureId, @as(u32, @len(self.signatures)))
+        const tp_span = self.push_type_ids(a, type_params)
+        const p_span = self.push_params(a, params)
+        a.push(&self.signatures, SignatureData{
+            .kind = kind,
+            .type_params = tp_span,
+            .params = p_span,
+            .return_type = return_type,
+        })
+        return id
+    }
+
+    fn signature(self: TypeStore, id: SignatureId) SignatureData {
+        return self.signatures[@as(i64, @as(u32, id))]
+    }
+
+    fn new_object_type(
+        inout self: TypeStore,
+        a: Allocator,
+        obj_flags: tf.ObjectFlags,
+        name: str,
+        type_params: []TypeId,
+        type_args: []TypeId,
+        props: []PropertyInfo,
+        call_sigs: []SignatureId,
+        construct_sigs: []SignatureId,
+        index_infos: []IndexInfo,
+    ) TypeId {
+        const idx = @as(u32, @len(self.objects))
+        const tp_span = self.push_type_ids(a, type_params)
+        const ta_span = self.push_type_ids(a, type_args)
+        const pr_span = self.push_props(a, props)
+        const cs_span = self.push_sig_ids(a, call_sigs)
+        const ks_span = self.push_sig_ids(a, construct_sigs)
+        const ii_span = self.push_index_infos(a, index_infos)
+        a.push(&self.objects, ObjectTypeData{
+            .name = name,
+            .type_params = tp_span,
+            .type_args = ta_span,
+            .props = pr_span,
+            .call_sigs = cs_span,
+            .construct_sigs = ks_span,
+            .index_infos = ii_span,
+        })
+        return self.alloc_header(a, tf.TYPE_FLAGS_OBJECT, obj_flags, TYPE_KIND_OBJECT, idx)
+    }
+
+    fn new_function_type(inout self: TypeStore, a: Allocator, sig: SignatureId) TypeId {
+        const sigs = [_]SignatureId{ sig }
+        if (self.signature(sig).kind == tf.SIGNATURE_KIND_CONSTRUCT) {
+            return self.new_object_type(
+                a,
+                tf.OBJECT_FLAGS_ANONYMOUS,
+                "",
+                [_]TypeId{ TYPE_ID_NONE }[0..0],
+                [_]TypeId{ TYPE_ID_NONE }[0..0],
+                [_]PropertyInfo{ PropertyInfo{ .name = "", .type_id = TYPE_ID_NONE, .is_optional = false, .is_readonly = false } }[0..0],
+                [_]SignatureId{ SIGNATURE_ID_NONE }[0..0],
+                sigs[0..],
+                [_]IndexInfo{ IndexInfo{ .param_name = "", .key_type = TYPE_ID_NONE, .value_type = TYPE_ID_NONE, .is_readonly = false } }[0..0],
+            )
+        }
+        return self.new_object_type(
+            a,
+            tf.OBJECT_FLAGS_ANONYMOUS,
+            "",
+            [_]TypeId{ TYPE_ID_NONE }[0..0],
+            [_]TypeId{ TYPE_ID_NONE }[0..0],
+            [_]PropertyInfo{ PropertyInfo{ .name = "", .type_id = TYPE_ID_NONE, .is_optional = false, .is_readonly = false } }[0..0],
+            sigs[0..],
+            [_]SignatureId{ SIGNATURE_ID_NONE }[0..0],
+            [_]IndexInfo{ IndexInfo{ .param_name = "", .key_type = TYPE_ID_NONE, .value_type = TYPE_ID_NONE, .is_readonly = false } }[0..0],
+        )
+    }
+
+    fn new_array_type(inout self: TypeStore, a: Allocator, element_type: TypeId, is_readonly: bool) TypeId {
+        const idx = @as(u32, @len(self.arrays))
+        a.push(&self.arrays, ArrayTypeData{
+            .element_type = element_type,
+            .is_readonly = is_readonly,
+        })
+        return self.alloc_header(a, tf.TYPE_FLAGS_OBJECT, tf.OBJECT_FLAGS_REFERENCE, TYPE_KIND_ARRAY, idx)
+    }
+
+    fn new_tuple_type(inout self: TypeStore, a: Allocator, element_types: []TypeId, element_flags: []tf.ElementFlags, is_readonly: bool) TypeId {
+        const idx = @as(u32, @len(self.tuples))
+        const et_span = self.push_type_ids(a, element_types)
+        const ef_span = self.push_elem_flags(a, element_flags)
+        a.push(&self.tuples, TupleTypeData{
+            .element_types = et_span,
+            .element_flags = ef_span,
+            .is_readonly = is_readonly,
+        })
+        return self.alloc_header(a, tf.TYPE_FLAGS_OBJECT, tf.OBJECT_FLAGS_TUPLE | tf.OBJECT_FLAGS_REFERENCE, TYPE_KIND_TUPLE, idx)
+    }
+
+    fn union_or_intersection_types(self: TypeStore, id: TypeId) []TypeId from self {
+        const d = self.unions_intersections[self.data_idx(id)]
+        return self.type_ids_of(d.types)
+    }
+
+    // Compare two types for canonical ordering in unions/intersections (mirrors tsc's compareTypes).
+    fn compare_types(self: TypeStore, t1: TypeId, t2: TypeId) i64 {
+        if (t1 == t2) {
+            return 0
+        }
+        const f1 = @as(u32, self.flags(t1))
+        const f2 = @as(u32, self.flags(t2))
+        if (f1 != f2) {
+            return if (f1 < f2) -1 else 1
+        }
+        // Same flags: order booleans false < true, otherwise by TypeId
+        if (self.kind(t1) == TYPE_KIND_BOOLEAN_LITERAL and self.kind(t2) == TYPE_KIND_BOOLEAN_LITERAL) {
+            const b1 = self.boolean_literals[self.data_idx(t1)].value
+            const b2 = self.boolean_literals[self.data_idx(t2)].value
+            if (b1 != b2) {
+                return if (!b1) -1 else 1
+            }
+        }
+        const id1 = @as(u32, t1)
+        const id2 = @as(u32, t2)
+        return if (id1 < id2) -1 else 1
+    }
+
+    fn get_union_type(inout self: TypeStore, a: Allocator, types_in: []TypeId) TypeId {
+        if (@len(types_in) == 0) {
+            return self.never_type
+        }
+        if (@len(types_in) == 1) {
+            return types_in[0]
+        }
+
+        // Flatten nested unions and collect flags
+        var flat: Buf(TypeId) = .empty
+        defer a.free(flat)
+        var has_any = false
+        var has_unknown = false
+        var has_string = false
+        var has_number = false
+        var has_bigint = false
+        var has_boolean = false
+        var has_symbol = false
+        var has_false = false
+        var has_true = false
+
+        var i: i64 = 0
+        while (i < @len(types_in)) {
+            const t = types_in[i]
+            if (t == TYPE_ID_NONE) {
+                i = i + 1
+                continue
+            }
+            const fl = self.flags(t)
+            if (tf.type_flags_has(fl, tf.TYPE_FLAGS_UNION) and !tf.type_flags_has(fl, tf.TYPE_FLAGS_BOOLEAN)) {
+                const sub = self.union_or_intersection_types(t)
+                var j: i64 = 0
+                while (j < @len(sub)) {
+                    a.push(&flat, sub[j])
+                    j = j + 1
+                }
+            } else {
+                a.push(&flat, t)
+            }
+            i = i + 1
+        }
+
+        // First pass: check absorbing / base primitive flags
+        i = 0
+        while (i < @len(flat)) {
+            const t = flat[i]
+            const fl = self.flags(t)
+            if (tf.type_flags_has(fl, tf.TYPE_FLAGS_ANY)) {
+                has_any = true
+            } else if (tf.type_flags_has(fl, tf.TYPE_FLAGS_UNKNOWN)) {
+                has_unknown = true
+            } else if (tf.type_flags_has(fl, tf.TYPE_FLAGS_STRING)) {
+                has_string = true
+            } else if (tf.type_flags_has(fl, tf.TYPE_FLAGS_NUMBER)) {
+                has_number = true
+            } else if (tf.type_flags_has(fl, tf.TYPE_FLAGS_BIG_INT)) {
+                has_bigint = true
+            } else if (tf.type_flags_has(fl, tf.TYPE_FLAGS_BOOLEAN)) {
+                has_boolean = true
+            } else if (tf.type_flags_has(fl, tf.TYPE_FLAGS_ES_SYMBOL)) {
+                has_symbol = true
+            } else if (t == self.false_type) {
+                has_false = true
+            } else if (t == self.true_type) {
+                has_true = true
+            }
+            i = i + 1
+        }
+
+        if (has_any) {
+            return self.any_type
+        }
+        if (has_unknown) {
+            return self.unknown_type
+        }
+        if (has_false and has_true) {
+            has_boolean = true
+        }
+
+        // Filter out `never` and literals subsumed by their base primitive
+        var reduced: Buf(TypeId) = .empty
+        defer a.free(reduced)
+        if (has_boolean) {
+            a.push(&reduced, self.boolean_type)
+        }
+        i = 0
+        while (i < @len(flat)) {
+            const t = flat[i]
+            const fl = self.flags(t)
+            if (tf.type_flags_has(fl, tf.TYPE_FLAGS_NEVER)) {
+                i = i + 1
+                continue
+            }
+            if (has_string and tf.type_flags_has(fl, tf.TYPE_FLAGS_STRING_LITERAL)) {
+                i = i + 1
+                continue
+            }
+            if (has_number and tf.type_flags_has(fl, tf.TYPE_FLAGS_NUMBER_LITERAL)) {
+                i = i + 1
+                continue
+            }
+            if (has_bigint and tf.type_flags_has(fl, tf.TYPE_FLAGS_BIG_INT_LITERAL)) {
+                i = i + 1
+                continue
+            }
+            if (has_boolean and tf.type_flags_has(fl, tf.TYPE_FLAGS_BOOLEAN_LIKE)) {
+                i = i + 1
+                continue
+            }
+            if (has_symbol and tf.type_flags_has(fl, tf.TYPE_FLAGS_UNIQUE_ES_SYMBOL)) {
+                i = i + 1
+                continue
+            }
+            a.push(&reduced, t)
+            i = i + 1
+        }
+
+        if (@len(reduced) == 0) {
+            return self.never_type
+        }
+
+        // Insertion sort by compare_types and deduplicate
+        var k: i64 = 1
+        while (k < @len(reduced)) {
+            var m = k
+            while (m > 0 and self.compare_types(reduced[m - 1], reduced[m]) > 0) {
+                @swap(&reduced, m - 1, m)
+                m = m - 1
+            }
+            k = k + 1
+        }
+
+        var uniq: Buf(TypeId) = .empty
+        defer a.free(uniq)
+        i = 0
+        while (i < @len(reduced)) {
+            if (@len(uniq) == 0 or uniq[@len(uniq) - 1] != reduced[i]) {
+                a.push(&uniq, reduced[i])
+            }
+            i = i + 1
+        }
+
+        if (@len(uniq) == 1) {
+            return uniq[0]
+        }
+
+        const idx = @as(u32, @len(self.unions_intersections))
+        const span = self.push_type_ids(a, uniq[0..])
+        a.push(&self.unions_intersections, UnionOrIntersectionData{ .types = span })
+        return self.alloc_header(a, tf.TYPE_FLAGS_UNION, tf.OBJECT_FLAGS_NONE, TYPE_KIND_UNION, idx)
+    }
+
+    fn get_intersection_type(inout self: TypeStore, a: Allocator, types_in: []TypeId) TypeId {
+        if (@len(types_in) == 0) {
+            return self.unknown_type
+        }
+        if (@len(types_in) == 1) {
+            return types_in[0]
+        }
+
+        // Flatten nested intersections
+        var flat: Buf(TypeId) = .empty
+        defer a.free(flat)
+        var i: i64 = 0
+        while (i < @len(types_in)) {
+            const t = types_in[i]
+            if (t == TYPE_ID_NONE) {
+                i = i + 1
+                continue
+            }
+            if (tf.type_flags_has(self.flags(t), tf.TYPE_FLAGS_INTERSECTION)) {
+                const sub = self.union_or_intersection_types(t)
+                var j: i64 = 0
+                while (j < @len(sub)) {
+                    a.push(&flat, sub[j])
+                    j = j + 1
+                }
+            } else {
+                a.push(&flat, t)
+            }
+            i = i + 1
+        }
+
+        // Check absorbing any / never, drop unknown, detect disjoint domains & literal narrowing
+        var has_any = false
+        var has_never = false
+        var has_string_lit = false
+        var has_number_lit = false
+        var has_bigint_lit = false
+        var has_bool_lit = false
+        var has_unique_sym = false
+        var domain_mask: u32 = 0
+        var unit_type: TypeId = TYPE_ID_NONE
+
+        i = 0
+        while (i < @len(flat)) {
+            const t = flat[i]
+            const fl = self.flags(t)
+            if (tf.type_flags_has(fl, tf.TYPE_FLAGS_ANY)) {
+                has_any = true
+            } else if (tf.type_flags_has(fl, tf.TYPE_FLAGS_NEVER)) {
+                has_never = true
+            } else if (tf.type_flags_has(fl, tf.TYPE_FLAGS_UNKNOWN)) {
+                // identity for intersection
+            } else {
+                if (tf.type_flags_has(fl, tf.TYPE_FLAGS_STRING_LITERAL)) { has_string_lit = true }
+                if (tf.type_flags_has(fl, tf.TYPE_FLAGS_NUMBER_LITERAL)) { has_number_lit = true }
+                if (tf.type_flags_has(fl, tf.TYPE_FLAGS_BIG_INT_LITERAL)) { has_bigint_lit = true }
+                if (tf.type_flags_has(fl, tf.TYPE_FLAGS_BOOLEAN_LITERAL)) { has_bool_lit = true }
+                if (tf.type_flags_has(fl, tf.TYPE_FLAGS_UNIQUE_ES_SYMBOL)) { has_unique_sym = true }
+
+                var d: u32 = 0
+                if (tf.type_flags_has(fl, tf.TYPE_FLAGS_STRING_LIKE)) { d = 1 << 0 }
+                else if (tf.type_flags_has(fl, tf.TYPE_FLAGS_NUMBER_LIKE)) { d = 1 << 1 }
+                else if (tf.type_flags_has(fl, tf.TYPE_FLAGS_BIG_INT_LIKE)) { d = 1 << 2 }
+                else if (tf.type_flags_has(fl, tf.TYPE_FLAGS_BOOLEAN_LIKE)) { d = 1 << 3 }
+                else if (tf.type_flags_has(fl, tf.TYPE_FLAGS_ES_SYMBOL_LIKE)) { d = 1 << 4 }
+                else if (tf.type_flags_has(fl, tf.TYPE_FLAGS_UNDEFINED)) { d = 1 << 5 }
+                else if (tf.type_flags_has(fl, tf.TYPE_FLAGS_NULL)) { d = 1 << 6 }
+                else if (tf.type_flags_has(fl, tf.TYPE_FLAGS_NON_PRIMITIVE)) { d = 1 << 7 }
+                if (d != 0) {
+                    if (domain_mask != 0 and domain_mask != d) {
+                        has_never = true
+                    }
+                    domain_mask = domain_mask | d
+                }
+
+                if (tf.type_flags_has(fl, tf.TYPE_FLAGS_UNIT)) {
+                    if (unit_type != TYPE_ID_NONE and unit_type != t) {
+                        has_never = true
+                    }
+                    unit_type = t
+                }
+            }
+            i = i + 1
+        }
+
+        if (has_never) {
+            return self.never_type
+        }
+        if (has_any) {
+            return self.any_type
+        }
+
+        // Filter out unknown and base primitives narrowed by a literal (e.g. string & "a" -> "a")
+        var uniq: Buf(TypeId) = .empty
+        defer a.free(uniq)
+        i = 0
+        while (i < @len(flat)) {
+            const t = flat[i]
+            const fl = self.flags(t)
+            if (tf.type_flags_has(fl, tf.TYPE_FLAGS_UNKNOWN)) {
+                i = i + 1
+                continue
+            }
+            if (has_string_lit and tf.type_flags_has(fl, tf.TYPE_FLAGS_STRING)) {
+                i = i + 1
+                continue
+            }
+            if (has_number_lit and tf.type_flags_has(fl, tf.TYPE_FLAGS_NUMBER)) {
+                i = i + 1
+                continue
+            }
+            if (has_bigint_lit and tf.type_flags_has(fl, tf.TYPE_FLAGS_BIG_INT)) {
+                i = i + 1
+                continue
+            }
+            if (has_bool_lit and tf.type_flags_has(fl, tf.TYPE_FLAGS_BOOLEAN)) {
+                i = i + 1
+                continue
+            }
+            if (has_unique_sym and tf.type_flags_has(fl, tf.TYPE_FLAGS_ES_SYMBOL)) {
+                i = i + 1
+                continue
+            }
+
+            var dup = false
+            var j: i64 = 0
+            while (j < @len(uniq)) {
+                if (uniq[j] == t) {
+                    dup = true
+                    break
+                }
+                j = j + 1
+            }
+            if (!dup) {
+                a.push(&uniq, t)
+            }
+            i = i + 1
+        }
+
+        if (@len(uniq) == 0) {
+            return self.unknown_type
+        }
+        if (@len(uniq) == 1) {
+            return uniq[0]
+        }
+
+        const idx = @as(u32, @len(self.unions_intersections))
+        const span = self.push_type_ids(a, uniq[0..])
+        a.push(&self.unions_intersections, UnionOrIntersectionData{ .types = span })
+        return self.alloc_header(a, tf.TYPE_FLAGS_INTERSECTION, tf.OBJECT_FLAGS_NONE, TYPE_KIND_INTERSECTION, idx)
+    }
+}
+
+fn new_type_store(a: Allocator) TypeStore {
+    var ts = TypeStore{
+        .headers = .empty,
+        .intrinsics = .empty,
+        .string_literals = .empty,
+        .number_literals = .empty,
+        .bigint_literals = .empty,
+        .boolean_literals = .empty,
+        .unique_symbols = .empty,
+        .type_params = .empty,
+        .objects = .empty,
+        .arrays = .empty,
+        .tuples = .empty,
+        .unions_intersections = .empty,
+        .signatures = .empty,
+        .type_id_pool = .empty,
+        .sig_id_pool = .empty,
+        .prop_pool = .empty,
+        .index_info_pool = .empty,
+        .param_pool = .empty,
+        .elem_flag_pool = .empty,
+        .any_type = TYPE_ID_NONE,
+        .error_type = TYPE_ID_NONE,
+        .unknown_type = TYPE_ID_NONE,
+        .undefined_type = TYPE_ID_NONE,
+        .null_type = TYPE_ID_NONE,
+        .void_type = TYPE_ID_NONE,
+        .never_type = TYPE_ID_NONE,
+        .string_type = TYPE_ID_NONE,
+        .number_type = TYPE_ID_NONE,
+        .bigint_type = TYPE_ID_NONE,
+        .es_symbol_type = TYPE_ID_NONE,
+        .non_primitive_type = TYPE_ID_NONE,
+        .false_type = TYPE_ID_NONE,
+        .true_type = TYPE_ID_NONE,
+        .boolean_type = TYPE_ID_NONE,
+        .empty_object_type = TYPE_ID_NONE,
+        .interned_strings = .empty,
+        .interned_numbers = .empty,
+        .interned_bigints = .empty,
+    }
+    // Slot 0 is sentinel TYPE_ID_NONE / SIGNATURE_ID_NONE
+    a.push(&ts.headers, TypeHeader{ .flags = tf.TYPE_FLAGS_NONE, .object_flags = tf.OBJECT_FLAGS_NONE, .kind = TYPE_KIND_INTRINSIC, .data_idx = 0 })
+    a.push(&ts.signatures, SignatureData{ .kind = tf.SIGNATURE_KIND_CALL, .type_params = empty_span(), .params = empty_span(), .return_type = TYPE_ID_NONE })
+
+    ts.any_type = ts.new_intrinsic(a, tf.TYPE_FLAGS_ANY, "any", false)
+    ts.error_type = ts.new_intrinsic(a, tf.TYPE_FLAGS_ANY, "error", true)
+    ts.unknown_type = ts.new_intrinsic(a, tf.TYPE_FLAGS_UNKNOWN, "unknown", false)
+    ts.undefined_type = ts.new_intrinsic(a, tf.TYPE_FLAGS_UNDEFINED, "undefined", false)
+    ts.null_type = ts.new_intrinsic(a, tf.TYPE_FLAGS_NULL, "null", false)
+    ts.void_type = ts.new_intrinsic(a, tf.TYPE_FLAGS_VOID, "void", false)
+    ts.never_type = ts.new_intrinsic(a, tf.TYPE_FLAGS_NEVER, "never", false)
+    ts.string_type = ts.new_intrinsic(a, tf.TYPE_FLAGS_STRING, "string", false)
+    ts.number_type = ts.new_intrinsic(a, tf.TYPE_FLAGS_NUMBER, "number", false)
+    ts.bigint_type = ts.new_intrinsic(a, tf.TYPE_FLAGS_BIG_INT, "bigint", false)
+    ts.es_symbol_type = ts.new_intrinsic(a, tf.TYPE_FLAGS_ES_SYMBOL, "symbol", false)
+    ts.non_primitive_type = ts.new_intrinsic(a, tf.TYPE_FLAGS_NON_PRIMITIVE, "object", false)
+
+    const f_idx = @as(u32, @len(ts.boolean_literals))
+    a.push(&ts.boolean_literals, BooleanLiteralData{ .value = false })
+    ts.false_type = ts.alloc_header(a, tf.TYPE_FLAGS_BOOLEAN_LITERAL, tf.OBJECT_FLAGS_NONE, TYPE_KIND_BOOLEAN_LITERAL, f_idx)
+
+    const t_idx = @as(u32, @len(ts.boolean_literals))
+    a.push(&ts.boolean_literals, BooleanLiteralData{ .value = true })
+    ts.true_type = ts.alloc_header(a, tf.TYPE_FLAGS_BOOLEAN_LITERAL, tf.OBJECT_FLAGS_NONE, TYPE_KIND_BOOLEAN_LITERAL, t_idx)
+
+    const bool_span = ts.push_type_ids(a, [_]TypeId{ ts.false_type, ts.true_type }[0..])
+    const b_idx = @as(u32, @len(ts.unions_intersections))
+    a.push(&ts.unions_intersections, UnionOrIntersectionData{ .types = bool_span })
+    ts.boolean_type = ts.alloc_header(a, tf.TYPE_FLAGS_BOOLEAN | tf.TYPE_FLAGS_UNION, tf.OBJECT_FLAGS_NONE, TYPE_KIND_UNION, b_idx)
+
+    ts.empty_object_type = ts.new_object_type(
+        a,
+        tf.OBJECT_FLAGS_ANONYMOUS,
+        "",
+        [_]TypeId{ TYPE_ID_NONE }[0..0],
+        [_]TypeId{ TYPE_ID_NONE }[0..0],
+        [_]PropertyInfo{ PropertyInfo{ .name = "", .type_id = TYPE_ID_NONE, .is_optional = false, .is_readonly = false } }[0..0],
+        [_]SignatureId{ SIGNATURE_ID_NONE }[0..0],
+        [_]SignatureId{ SIGNATURE_ID_NONE }[0..0],
+        [_]IndexInfo{ IndexInfo{ .param_name = "", .key_type = TYPE_ID_NONE, .value_type = TYPE_ID_NONE, .is_readonly = false } }[0..0],
+    )
+    return ts
+}
+
+// TypeToString formatting
+
+fn is_single_call_or_construct_function(ts: TypeStore, id: TypeId) bool {
+    if (ts.kind(id) != TYPE_KIND_OBJECT) {
+        return false
+    }
+    const obj = ts.objects[ts.data_idx(id)]
+    if (@len(obj.name) != 0) {
+        return false
+    }
+    if (obj.props.len != 0 or obj.index_infos.len != 0) {
+        return false
+    }
+    return (obj.call_sigs.len == 1 and obj.construct_sigs.len == 0) or (obj.call_sigs.len == 0 and obj.construct_sigs.len == 1)
+}
+
+fn needs_parens_in_array(ts: TypeStore, id: TypeId) bool {
+    const fl = ts.flags(id)
+    if (tf.type_flags_has(fl, tf.TYPE_FLAGS_BOOLEAN)) {
+        return false
+    }
+    if (tf.type_flags_has(fl, tf.TYPE_FLAGS_UNION_OR_INTERSECTION)) {
+        return true
+    }
+    return is_single_call_or_construct_function(ts, id)
+}
+
+fn append_escaped_string(a: Allocator, inout out: Buf(u8), s: str) void {
+    a.push(&out, '"')
+    var i: i64 = 0
+    while (i < @len(s)) {
+        const c = s[i]
+        if (c == '"') {
+            a.append_str(&out, "\\\"")
+        } else if (c == '\\') {
+            a.append_str(&out, "\\\\")
+        } else if (c == '\n') {
+            a.append_str(&out, "\\n")
+        } else if (c == '\r') {
+            a.append_str(&out, "\\r")
+        } else if (c == '\t') {
+            a.append_str(&out, "\\t")
+        } else {
+            a.push(&out, c)
+        }
+        i = i + 1
+    }
+    a.push(&out, '"')
+}
+
+fn write_signature(a: Allocator, ts: TypeStore, sig_id: SignatureId, arrow_style: bool, inout out: Buf(u8)) void {
+    const sig = ts.signature(sig_id)
+    if (sig.kind == tf.SIGNATURE_KIND_CONSTRUCT) {
+        a.append_str(&out, "new ")
+    }
+    const tps = ts.type_ids_of(sig.type_params)
+    if (@len(tps) > 0) {
+        a.push(&out, '<')
+        var i: i64 = 0
+        while (i < @len(tps)) {
+            if (i > 0) {
+                a.append_str(&out, ", ")
+            }
+            write_type(a, ts, tps[i], &out)
+            i = i + 1
+        }
+        a.push(&out, '>')
+    }
+    a.push(&out, '(')
+    const params = ts.params_of(sig.params)
+    var i: i64 = 0
+    while (i < @len(params)) {
+        if (i > 0) {
+            a.append_str(&out, ", ")
+        }
+        const p = params[i]
+        if (p.is_rest) {
+            a.append_str(&out, "...")
+        }
+        a.append_str(&out, p.name)
+        if (p.is_optional) {
+            a.push(&out, '?')
+        }
+        a.append_str(&out, ": ")
+        write_type(a, ts, p.type_id, &out)
+        i = i + 1
+    }
+    a.push(&out, ')')
+    if (arrow_style) {
+        a.append_str(&out, " => ")
+    } else {
+        a.append_str(&out, ": ")
+    }
+    write_type(a, ts, sig.return_type, &out)
+}
+
+fn write_type(a: Allocator, ts: TypeStore, id: TypeId, inout out: Buf(u8)) void {
+    if (id == TYPE_ID_NONE) {
+        a.append_str(&out, "any")
+        return
+    }
+    const fl = ts.flags(id)
+    if (tf.type_flags_has(fl, tf.TYPE_FLAGS_BOOLEAN)) {
+        a.append_str(&out, "boolean")
+        return
+    }
+    switch (ts.kind(id)) {
+        TYPE_KIND_INTRINSIC => {
+            const d = ts.intrinsics[ts.data_idx(id)]
+            a.append_str(&out, if (d.is_error) "any" else d.name)
+        }
+        TYPE_KIND_STRING_LITERAL => {
+            append_escaped_string(a, &out, ts.string_literals[ts.data_idx(id)].text)
+        }
+        TYPE_KIND_NUMBER_LITERAL => {
+            const s = jsnum_str.to_string(a, ts.number_literals[ts.data_idx(id)].value)
+            defer a.free(s)
+            a.append_str(&out, s[0..])
+        }
+        TYPE_KIND_BIG_INT_LITERAL => {
+            const d = ts.bigint_literals[ts.data_idx(id)]
+            if (d.negative) {
+                a.push(&out, '-')
+            }
+            a.append_str(&out, d.base10)
+            a.push(&out, 'n')
+        }
+        TYPE_KIND_BOOLEAN_LITERAL => {
+            a.append_str(&out, if (ts.boolean_literals[ts.data_idx(id)].value) "true" else "false")
+        }
+        TYPE_KIND_UNIQUE_ES_SYMBOL => {
+            a.append_str(&out, "unique symbol")
+        }
+        TYPE_KIND_TYPE_PARAMETER => {
+            a.append_str(&out, ts.type_params[ts.data_idx(id)].name)
+        }
+        TYPE_KIND_ARRAY => {
+            const arr = ts.arrays[ts.data_idx(id)]
+            if (arr.is_readonly) {
+                a.append_str(&out, "readonly ")
+            }
+            const parens = needs_parens_in_array(ts, arr.element_type)
+            if (parens) {
+                a.push(&out, '(')
+            }
+            write_type(a, ts, arr.element_type, &out)
+            if (parens) {
+                a.push(&out, ')')
+            }
+            a.append_str(&out, "[]")
+        }
+        TYPE_KIND_TUPLE => {
+            const tup = ts.tuples[ts.data_idx(id)]
+            if (tup.is_readonly) {
+                a.append_str(&out, "readonly ")
+            }
+            a.push(&out, '[')
+            const elems = ts.type_ids_of(tup.element_types)
+            const eflags = ts.elem_flags_of(tup.element_flags)
+            var i: i64 = 0
+            while (i < @len(elems)) {
+                if (i > 0) {
+                    a.append_str(&out, ", ")
+                }
+                const ef = if (i < @len(eflags)) eflags[i] else tf.ELEMENT_FLAGS_REQUIRED
+                const is_rest = (@as(u8, ef) & @as(u8, tf.ELEMENT_FLAGS_REST)) != 0
+                const is_opt = (@as(u8, ef) & @as(u8, tf.ELEMENT_FLAGS_OPTIONAL)) != 0
+                if (is_rest) {
+                    a.append_str(&out, "...")
+                }
+                const parens = (is_rest or is_opt) and needs_parens_in_array(ts, elems[i])
+                if (parens) {
+                    a.push(&out, '(')
+                }
+                write_type(a, ts, elems[i], &out)
+                if (parens) {
+                    a.push(&out, ')')
+                }
+                if (is_rest) {
+                    a.append_str(&out, "[]")
+                } else if (is_opt) {
+                    a.push(&out, '?')
+                }
+                i = i + 1
+            }
+            a.push(&out, ']')
+        }
+        TYPE_KIND_OBJECT => {
+            const obj = ts.objects[ts.data_idx(id)]
+            if (@len(obj.name) != 0) {
+                a.append_str(&out, obj.name)
+                const targs = ts.type_ids_of(obj.type_args)
+                if (@len(targs) > 0) {
+                    a.push(&out, '<')
+                    var i: i64 = 0
+                    while (i < @len(targs)) {
+                        if (i > 0) {
+                            a.append_str(&out, ", ")
+                        }
+                        write_type(a, ts, targs[i], &out)
+                        i = i + 1
+                    }
+                    a.push(&out, '>')
+                }
+                return
+            }
+            if (is_single_call_or_construct_function(ts, id)) {
+                const cs = ts.sig_ids_of(obj.call_sigs)
+                if (@len(cs) == 1) {
+                    write_signature(a, ts, cs[0], true, &out)
+                } else {
+                    const ks = ts.sig_ids_of(obj.construct_sigs)
+                    write_signature(a, ts, ks[0], true, &out)
+                }
+                return
+            }
+            const props = ts.props_of(obj.props)
+            const cs = ts.sig_ids_of(obj.call_sigs)
+            const ks = ts.sig_ids_of(obj.construct_sigs)
+            const iis = ts.index_infos_of(obj.index_infos)
+            if (@len(props) == 0 and @len(cs) == 0 and @len(ks) == 0 and @len(iis) == 0) {
+                a.append_str(&out, "{}")
+                return
+            }
+            a.append_str(&out, "{ ")
+            var first = true
+            var i: i64 = 0
+            while (i < @len(cs)) {
+                if (!first) { a.push(&out, ' ') }
+                first = false
+                write_signature(a, ts, cs[i], false, &out)
+                a.push(&out, ';')
+                i = i + 1
+            }
+            i = 0
+            while (i < @len(ks)) {
+                if (!first) { a.push(&out, ' ') }
+                first = false
+                write_signature(a, ts, ks[i], false, &out)
+                a.push(&out, ';')
+                i = i + 1
+            }
+            i = 0
+            while (i < @len(iis)) {
+                if (!first) { a.push(&out, ' ') }
+                first = false
+                const ii = iis[i]
+                if (ii.is_readonly) {
+                    a.append_str(&out, "readonly ")
+                }
+                const pname = if (@len(ii.param_name) != 0) ii.param_name else "x"
+                a.push(&out, '[')
+                a.append_str(&out, pname)
+                a.append_str(&out, ": ")
+                write_type(a, ts, ii.key_type, &out)
+                a.append_str(&out, "]: ")
+                write_type(a, ts, ii.value_type, &out)
+                a.push(&out, ';')
+                i = i + 1
+            }
+            i = 0
+            while (i < @len(props)) {
+                if (!first) { a.push(&out, ' ') }
+                first = false
+                const p = props[i]
+                if (p.is_readonly) {
+                    a.append_str(&out, "readonly ")
+                }
+                a.append_str(&out, p.name)
+                if (p.is_optional) {
+                    a.push(&out, '?')
+                }
+                a.append_str(&out, ": ")
+                write_type(a, ts, p.type_id, &out)
+                a.push(&out, ';')
+                i = i + 1
+            }
+            a.append_str(&out, " }")
+        }
+        TYPE_KIND_UNION => {
+            const members = ts.union_or_intersection_types(id)
+            // TypeScript formats non-nullable members first, then null, then undefined.
+            var emitted: i64 = 0
+            var has_null = false
+            var has_undef = false
+            var i: i64 = 0
+            while (i < @len(members)) {
+                const m = members[i]
+                const mfl = ts.flags(m)
+                if (tf.type_flags_has(mfl, tf.TYPE_FLAGS_NULL)) {
+                    has_null = true
+                } else if (tf.type_flags_has(mfl, tf.TYPE_FLAGS_UNDEFINED)) {
+                    has_undef = true
+                } else {
+                    if (emitted > 0) {
+                        a.append_str(&out, " | ")
+                    }
+                    const parens = is_single_call_or_construct_function(ts, m)
+                    if (parens) { a.push(&out, '(') }
+                    write_type(a, ts, m, &out)
+                    if (parens) { a.push(&out, ')') }
+                    emitted = emitted + 1
+                }
+                i = i + 1
+            }
+            if (has_null) {
+                if (emitted > 0) { a.append_str(&out, " | ") }
+                a.append_str(&out, "null")
+                emitted = emitted + 1
+            }
+            if (has_undef) {
+                if (emitted > 0) { a.append_str(&out, " | ") }
+                a.append_str(&out, "undefined")
+            }
+        }
+        TYPE_KIND_INTERSECTION => {
+            const members = ts.union_or_intersection_types(id)
+            var i: i64 = 0
+            while (i < @len(members)) {
+                if (i > 0) {
+                    a.append_str(&out, " & ")
+                }
+                const m = members[i]
+                const mfl = ts.flags(m)
+                const parens = (tf.type_flags_has(mfl, tf.TYPE_FLAGS_UNION) and !tf.type_flags_has(mfl, tf.TYPE_FLAGS_BOOLEAN)) or is_single_call_or_construct_function(ts, m)
+                if (parens) { a.push(&out, '(') }
+                write_type(a, ts, m, &out)
+                if (parens) { a.push(&out, ')') }
+                i = i + 1
+            }
+        }
+        else => {}
+    }
+}
+
+fn type_to_string(a: Allocator, ts: TypeStore, id: TypeId) Buf(u8) {
+    var out: Buf(u8) = .empty
+    write_type(a, ts, id, &out)
+    return out
+}

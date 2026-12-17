@@ -216,6 +216,7 @@ const Printer = struct {
         const sl = f.string_literal(n)
         const single_quote = (@as(u32, sl.token_flags) & @as(u32, tf.TOKEN_FLAGS_SINGLE_QUOTE)) != 0
         const q: u8 = if (single_quote) '\'' else '"'
+        const hex = "0123456789ABCDEF"
         var out: Buf(u8) = .empty
         defer a.free(out)
         a.push(&out, q)
@@ -225,20 +226,46 @@ const Printer = struct {
             if (c == q) {
                 a.push(&out, '\\')
                 a.push(&out, q)
+                i = i + 1
             } else if (c == '\\') {
                 a.append_str(&out, "\\\\")
-            } else if (c == '\n') {
-                a.append_str(&out, "\\n")
-            } else if (c == '\r') {
-                a.append_str(&out, "\\r")
-            } else if (c == '\t') {
-                a.append_str(&out, "\\t")
+                i = i + 1
             } else if (c == 0) {
                 a.append_str(&out, "\\0")
+                i = i + 1
+            } else if (c == 0x08) {
+                a.append_str(&out, "\\b")
+                i = i + 1
+            } else if (c == '\t') {
+                a.append_str(&out, "\\t")
+                i = i + 1
+            } else if (c == '\n') {
+                a.append_str(&out, "\\n")
+                i = i + 1
+            } else if (c == 0x0B) {
+                a.append_str(&out, "\\v")
+                i = i + 1
+            } else if (c == 0x0C) {
+                a.append_str(&out, "\\f")
+                i = i + 1
+            } else if (c == '\r') {
+                a.append_str(&out, "\\r")
+                i = i + 1
+            } else if (c < 0x20) {
+                a.append_str(&out, "\\u00")
+                a.push(&out, hex[@as(i64, c >> 4)])
+                a.push(&out, hex[@as(i64, c & 0x0F)])
+                i = i + 1
+            } else if (c == 0xE2 and i + 2 < @len(sl.text) and sl.text[i + 1] == 0x80 and sl.text[i + 2] == 0xA8) {
+                a.append_str(&out, "\\u2028")
+                i = i + 3
+            } else if (c == 0xE2 and i + 2 < @len(sl.text) and sl.text[i + 1] == 0x80 and sl.text[i + 2] == 0xA9) {
+                a.append_str(&out, "\\u2029")
+                i = i + 3
             } else {
                 a.push(&out, c)
+                i = i + 1
             }
-            i = i + 1
         }
         a.push(&out, q)
         self.writer.write_string_literal(a, out)
@@ -254,7 +281,25 @@ const Printer = struct {
         if (@len(raw_text) != 0) {
             self.writer.write_literal(a, raw_text)
         } else {
-            self.writer.write_literal(a, text)
+            var escaped: Buf(u8) = .empty
+            defer a.free(escaped)
+            var i: i64 = 0
+            while (i < @len(text)) {
+                const c = text[i]
+                if (c == '`') {
+                    a.append_str(&escaped, "\\`")
+                } else if (c == '\\') {
+                    a.append_str(&escaped, "\\\\")
+                } else if (c == '$' and i + 1 < @len(text) and text[i + 1] == '{') {
+                    a.append_str(&escaped, "\\$")
+                } else if (c == '\r') {
+                    a.append_str(&escaped, "\\r")
+                } else {
+                    a.push(&escaped, c)
+                }
+                i = i + 1
+            }
+            self.writer.write_literal(a, escaped)
         }
         self.writer.write_literal(a, close)
     }
@@ -299,9 +344,7 @@ const Printer = struct {
                 while (i < @len(elems)) {
                     if (i > 0) {
                         self.writer.write_punctuation(a, ",")
-                        if (f.kind(elems[i]) != kind_gen.KIND_OMITTED_EXPRESSION) {
-                            self.write_space(a)
-                        }
+                        self.write_space(a)
                     }
                     self.emit(a, f, elems[i])
                     i = i + 1
@@ -525,32 +568,9 @@ const Printer = struct {
     fn emit_arrow_function(inout self: Printer, a: Allocator, f: ast.AstStore, n: ast.NodeId) void {
         const af = f.arrow_function(n)
         self.emit_modifiers(a, f, af.modifiers)
-        const params = f.node_list_nodes(af.parameters)
-        var omit_parens = false
-        if (@len(params) == 1) {
-            const p = f.parameter_declaration(params[0])
-            if (p.modifiers == ast.NODE_LIST_ID_NONE and
-                p.dot_dot_dot_token == ast.NODE_ID_NONE and
-                p.question_token == ast.NODE_ID_NONE and
-                p.type_ == ast.NODE_ID_NONE and
-                p.initializer == ast.NODE_ID_NONE and
-                f.kind(p.name) == kind_gen.KIND_IDENTIFIER and
-                af.type_parameters == ast.NODE_LIST_ID_NONE and
-                af.type_ == ast.NODE_ID_NONE) {
-                // Match Go printer: omit parens if the original source had no parens?
-                // Actually Go's emitParametersForArrow checks if single param has no parens in source or always parens?
-                // In Go printer.go: always emits '(' ... ')' unless single identifier without parens in source;
-                // wait: Go's emitParametersForArrow actually emits parens unconditionally except when... let's keep parens!
-                omit_parens = false
-            }
-        }
-        if (omit_parens) {
-            self.emit_parameter(a, f, params[0])
-        } else {
-            self.writer.write_punctuation(a, "(")
-            self.emit_comma_list(a, f, af.parameters)
-            self.writer.write_punctuation(a, ")")
-        }
+        self.writer.write_punctuation(a, "(")
+        self.emit_comma_list(a, f, af.parameters)
+        self.writer.write_punctuation(a, ")")
         self.write_space(a)
         self.writer.write_punctuation(a, "=>")
         self.write_space(a)

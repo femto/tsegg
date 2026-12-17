@@ -16,7 +16,7 @@ func main() {
 	}{
 		{
 			name: "variables and literals",
-			src:  "const a = 1, b = \"hi\\n\", c = 'ok', d = 42n, r = /ab+/g;\nlet { x, y: z = 2 } = obj;\nvar [p, , ...rest] = arr;\nconst t = `hello ${a + 1}!`;\n",
+			src:  "const a = 1, b = \"hi\\n\\b\\f\\v\\u0007\\u2028\\u2029\", c = 'ok', d = 42n, r = /ab+/g;\nlet { x, y: z = 2 } = obj;\nvar [p, , ...rest] = arr;\nconst elided = [1, , 2];\nconst raw = `a\\`b\\\\c\\${d}`;\nconst t = `hello ${a + 1}!`;\n",
 		},
 		{
 			name: "functions and expressions",

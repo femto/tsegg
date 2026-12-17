@@ -1,7 +1,9 @@
 === variables and literals
-const a = 1, b = "hi\n", c = 'ok', d = 42n, r = /ab+/g;
+const a = 1, b = "hi\n\b\f\v\u0007\u2028\u2029", c = 'ok', d = 42n, r = /ab+/g;
 let { x, y: z = 2 } = obj;
 var [p, , ...rest] = arr;
+const elided = [1, , 2];
+const raw = `a\`b\\c\${d}`;
 const t = `hello ${a + 1}!`;
 === functions and expressions
 export async function* gen(a, b = 1, ...rest) {

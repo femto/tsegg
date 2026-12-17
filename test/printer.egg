@@ -10,6 +10,7 @@ const rp = @import("tsegg/tspath/rooted_path")
 const parser = @import("tsegg/parser/parser")
 const pr = @import("tsegg/printer/printer")
 const tw = @import("tsegg/printer/textwriter")
+const ef = @import("tsegg/printer/emitflags")
 
 const Case = struct {
     name: str
@@ -20,7 +21,7 @@ fn main(io: Io, a: Allocator) void {
     const cases = [_]Case{
         Case{
             .name = "variables and literals",
-            .src = "const a = 1, b = \"hi\\n\", c = 'ok', d = 42n, r = /ab+/g;\nlet { x, y: z = 2 } = obj;\nvar [p, , ...rest] = arr;\nconst t = `hello ${a + 1}!`;\n",
+            .src = "const a = 1, b = \"hi\\n\\b\\f\\v\\u0007\\u2028\\u2029\", c = 'ok', d = 42n, r = /ab+/g;\nlet { x, y: z = 2 } = obj;\nvar [p, , ...rest] = arr;\nconst elided = [1, , 2];\nconst raw = `a\\`b\\\\c\\${d}`;\nconst t = `hello ${a + 1}!`;\n",
         },
         Case{
             .name = "functions and expressions",
@@ -81,5 +82,19 @@ fn main(io: Io, a: Allocator) void {
     w.write_line(a)
     if (w.get_line() != 1 or !w.is_at_start_of_line()) {
         @panic("expected line 1 at start of line")
+    }
+    w.write_symbol(a, "sym", 0)
+    if (w.get_column() != 7) {
+        @panic("expected column 7 after write_symbol")
+    }
+
+    // Exercise EmitFlags composite masks and emit_flags_has.
+    if (!ef.emit_flags_has(ef.EF_NO_SOURCE_MAP, ef.EF_NO_LEADING_SOURCE_MAP) or
+        !ef.emit_flags_has(ef.EF_NO_SOURCE_MAP, ef.EF_NO_TRAILING_SOURCE_MAP) or
+        ef.emit_flags_has(ef.EF_NO_SOURCE_MAP, ef.EF_SINGLE_LINE) or
+        !ef.emit_flags_has(ef.EF_NO_TOKEN_SOURCE_MAPS, ef.EF_NO_TOKEN_LEADING_SOURCE_MAPS) or
+        !ef.emit_flags_has(ef.EF_NO_COMMENTS, ef.EF_NO_LEADING_COMMENTS) or
+        !ef.emit_flags_has(ef.EF_NO_COMMENTS, ef.EF_NO_TRAILING_COMMENTS)) {
+        @panic("EmitFlags composite mask mismatch")
     }
 }

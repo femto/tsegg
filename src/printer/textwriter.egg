@@ -1,7 +1,7 @@
 // Port of tsc/internal/printer/textwriter.go.
 uses alloc
 
-const core = @import("../core/core.egg")
+const ast = @import("../ast/ast_generated.egg")
 const su = @import("../stringutil/util.egg")
 
 const DEFAULT_INDENT_SIZE: i64 = 4
@@ -100,14 +100,36 @@ const TextWriter = struct {
         return su.is_white_space_like(last_r)
     }
 
-    fn update_line_count_and_pos_for(inout self: TextWriter, a: Allocator, s: []u8) void {
-        const starts = core.compute_ecma_line_starts(a, s)
-        defer a.free(starts)
-        const count = @len(starts)
-        if (count > 1) {
-            self.line_count = self.line_count + count - 1
+    fn update_line_count_and_pos_for(inout self: TextWriter, s: []u8) void {
+        var breaks: i64 = 0
+        var last_line_start: i64 = 0
+        var i: i64 = 0
+        while (i < @len(s)) {
+            const c = s[i]
+            if (c == '\r') {
+                if (i + 1 < @len(s) and s[i + 1] == '\n') {
+                    i = i + 2
+                } else {
+                    i = i + 1
+                }
+                breaks = breaks + 1
+                last_line_start = i
+            } else if (c == '\n') {
+                i = i + 1
+                breaks = breaks + 1
+                last_line_start = i
+            } else if (c == 0xE2 and i + 2 < @len(s) and s[i + 1] == 0x80 and (s[i + 2] == 0xA8 or s[i + 2] == 0xA9)) {
+                i = i + 3
+                breaks = breaks + 1
+                last_line_start = i
+            } else {
+                i = i + 1
+            }
+        }
+        if (breaks > 0) {
+            self.line_count = self.line_count + breaks
             const cur_len = @len(self.buf)
-            self.line_pos = cur_len - @len(s) + starts[count - 1]
+            self.line_pos = cur_len - @len(s) + last_line_start
             self.line_start = (self.line_pos - cur_len) == 0
             return
         }
@@ -120,7 +142,7 @@ const TextWriter = struct {
             a.append_str(&self.buf, s)
             self.has_trailing_comment_state = false
         }
-        self.update_line_count_and_pos_for(a, s)
+        self.update_line_count_and_pos_for(s)
     }
 
     fn write_text(inout self: TextWriter, a: Allocator, s: []u8) void {
@@ -135,7 +157,7 @@ const TextWriter = struct {
             }
             self.last_written_start = @len(self.buf)
             a.append_str(&self.buf, s)
-            self.update_line_count_and_pos_for(a, s)
+            self.update_line_count_and_pos_for(s)
         }
     }
 
@@ -203,6 +225,11 @@ const TextWriter = struct {
     }
 
     fn write_string_literal(inout self: TextWriter, a: Allocator, s: []u8) void {
+        self.write(a, s)
+    }
+
+    fn write_symbol(inout self: TextWriter, a: Allocator, s: []u8, symbol: ast.SymbolId) void {
+        _ = symbol
         self.write(a, s)
     }
 

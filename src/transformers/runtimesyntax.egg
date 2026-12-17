@@ -222,6 +222,31 @@ fn make_constant_number_expr(inout f: ast.AstStore, a: Allocator, val: jsnum.Num
     return f.new_numeric_literal(a, a.leak(s), tf.TOKEN_FLAGS_NONE)
 }
 
+fn str_equals_bytes(s: str, b: []u8) bool {
+    if (@len(s) != @len(b)) {
+        return false
+    }
+    var i: i64 = 0
+    while (i < @len(s)) {
+        if (s[i] != b[i]) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn has_name_in_bytes(list: []str, name: []u8) bool {
+    var i: i64 = 0
+    while (i < @len(list)) {
+        if (str_equals_bytes(list[i], name)) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
 fn has_name_in(list: []str, name: str) bool {
     var i: i64 = 0
     while (i < @len(list)) {
@@ -254,6 +279,10 @@ const RuntimeSyntaxTransformer = struct {
         return has_name_in(self.declared_names[0..], name) or has_name_in(self.reserved_names[0..], name)
     }
 
+    fn is_name_used_bytes(self: RuntimeSyntaxTransformer, name: []u8) bool {
+        return has_name_in_bytes(self.declared_names[0..], name) or has_name_in_bytes(self.reserved_names[0..], name)
+    }
+
     fn record_declared_name(inout self: RuntimeSyntaxTransformer, a: Allocator, name: str) bool {
         if (self.has_declared_name(name)) {
             return false
@@ -269,14 +298,13 @@ const RuntimeSyntaxTransformer = struct {
     }
 
     fn alloc_temp_name(inout self: RuntimeSyntaxTransformer, a: Allocator) str {
-        const letters = "abcdefghijklmnopqrstuvwxyz"
+        const short_temps = [_]str{
+            "_a", "_b", "_c", "_d", "_e", "_f", "_g", "_h", "_i", "_j", "_k", "_l", "_m",
+            "_n", "_o", "_p", "_q", "_r", "_s", "_t", "_u", "_v", "_w", "_x", "_y", "_z",
+        }
         var idx: i64 = 0
-        while (idx < 26) {
-            var buf: Buf(u8) = .empty
-            defer a.free(buf)
-            a.push(&buf, '_')
-            a.push(&buf, letters[idx])
-            const candidate = a.leak(buf)
+        while (idx < @len(short_temps)) {
+            const candidate = short_temps[idx]
             if (!self.is_name_used(candidate)) {
                 self.record_reserved_name(a, candidate)
                 return candidate
@@ -291,8 +319,8 @@ const RuntimeSyntaxTransformer = struct {
             defer a.free(buf)
             a.push(&buf, '_')
             a.append_str(&buf, ns[0..])
-            const candidate = a.leak(buf)
-            if (!self.is_name_used(candidate)) {
+            if (!self.is_name_used_bytes(buf[0..])) {
+                const candidate = a.leak(buf)
                 self.record_reserved_name(a, candidate)
                 return candidate
             }

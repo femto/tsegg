@@ -298,9 +298,10 @@ const RuntimeSyntaxTransformer = struct {
     }
 
     fn alloc_temp_name(inout self: RuntimeSyntaxTransformer, a: Allocator) str {
+        // Matches tsc's NameGenerator.makeTempVariableName: _a.._z skipping _i and _n, then _0, _1, ...
         const short_temps = [_]str{
-            "_a", "_b", "_c", "_d", "_e", "_f", "_g", "_h", "_i", "_j", "_k", "_l", "_m",
-            "_n", "_o", "_p", "_q", "_r", "_s", "_t", "_u", "_v", "_w", "_x", "_y", "_z",
+            "_a", "_b", "_c", "_d", "_e", "_f", "_g", "_h", "_j", "_k", "_l", "_m",
+            "_o", "_p", "_q", "_r", "_s", "_t", "_u", "_v", "_w", "_x", "_y", "_z",
         }
         var idx: i64 = 0
         while (idx < @len(short_temps)) {
@@ -311,7 +312,7 @@ const RuntimeSyntaxTransformer = struct {
             }
             idx = idx + 1
         }
-        var n: i64 = 1
+        var n: i64 = 0
         while (n < 1000000) {
             const ns = jsnum_str.to_string(a, @as(jsnum.Number, @as(f64, n)))
             defer a.free(ns)

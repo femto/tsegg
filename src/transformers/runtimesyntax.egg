@@ -60,9 +60,6 @@ fn find_super_statement_index(f: ast.AstStore, stmts: []ast.NodeId, start: i64) 
     var i = start
     while (i < @len(stmts)) {
         const s = stmts[i]
-        if (contains_super_call(f, s)) {
-            return i
-        }
         if (f.kind(s) == kind_gen.KIND_TRY_STATEMENT) {
             const tb = f.try_statement(s).try_block
             if (tb != ast.NODE_ID_NONE and f.kind(tb) == kind_gen.KIND_BLOCK) {
@@ -70,10 +67,23 @@ fn find_super_statement_index(f: ast.AstStore, stmts: []ast.NodeId, start: i64) 
                     return i
                 }
             }
+            if (contains_super_call(f, s)) {
+                return i
+            }
+        } else if (contains_super_call(f, s)) {
+            return i
         }
         i = i + 1
     }
     return -1
+}
+
+fn try_block_has_super(f: ast.AstStore, try_node: ast.NodeId) bool {
+    const tb = f.try_statement(try_node).try_block
+    if (tb == ast.NODE_ID_NONE or f.kind(tb) != kind_gen.KIND_BLOCK) {
+        return false
+    }
+    return find_super_statement_index(f, f.node_list_nodes(f.block(tb).statements), 0) >= 0
 }
 
 fn create_expression_from_entity_name(inout f: ast.AstStore, a: Allocator, n: ast.NodeId) ast.NodeId {
@@ -212,26 +222,36 @@ fn make_constant_number_expr(inout f: ast.AstStore, a: Allocator, val: jsnum.Num
     return f.new_numeric_literal(a, a.leak(s), tf.TOKEN_FLAGS_NONE)
 }
 
+fn has_name_in(list: []str, name: str) bool {
+    var i: i64 = 0
+    while (i < @len(list)) {
+        if (list[i] == name) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
 const RuntimeSyntaxTransformer = struct {
     opts: RuntimeSyntaxOptions
     current_namespace: str
     in_block_scope: bool
     in_source_file_scope: bool
     declared_names: Buf(str)
+    reserved_names: Buf(str)
 
     fn free(sink self: RuntimeSyntaxTransformer, a: Allocator) void {
         a.free(self.declared_names)
+        a.free(self.reserved_names)
     }
 
     fn has_declared_name(self: RuntimeSyntaxTransformer, name: str) bool {
-        var i: i64 = 0
-        while (i < @len(self.declared_names)) {
-            if (self.declared_names[i] == name) {
-                return true
-            }
-            i = i + 1
-        }
-        return false
+        return has_name_in(self.declared_names[0..], name)
+    }
+
+    fn is_name_used(self: RuntimeSyntaxTransformer, name: str) bool {
+        return has_name_in(self.declared_names[0..], name) or has_name_in(self.reserved_names[0..], name)
     }
 
     fn record_declared_name(inout self: RuntimeSyntaxTransformer, a: Allocator, name: str) bool {
@@ -240,6 +260,94 @@ const RuntimeSyntaxTransformer = struct {
         }
         a.push(&self.declared_names, name)
         return true
+    }
+
+    fn record_reserved_name(inout self: RuntimeSyntaxTransformer, a: Allocator, name: str) void {
+        if (!has_name_in(self.reserved_names[0..], name)) {
+            a.push(&self.reserved_names, name)
+        }
+    }
+
+    fn alloc_temp_name(inout self: RuntimeSyntaxTransformer, a: Allocator) str {
+        const letters = "abcdefghijklmnopqrstuvwxyz"
+        var idx: i64 = 0
+        while (idx < 26) {
+            var buf: Buf(u8) = .empty
+            defer a.free(buf)
+            a.push(&buf, '_')
+            a.push(&buf, letters[idx])
+            const candidate = a.leak(buf)
+            if (!self.is_name_used(candidate)) {
+                self.record_reserved_name(a, candidate)
+                return candidate
+            }
+            idx = idx + 1
+        }
+        var n: i64 = 1
+        while (n < 1000000) {
+            const ns = jsnum_str.to_string(a, @as(jsnum.Number, @as(f64, n)))
+            defer a.free(ns)
+            var buf: Buf(u8) = .empty
+            defer a.free(buf)
+            a.push(&buf, '_')
+            a.append_str(&buf, ns[0..])
+            const candidate = a.leak(buf)
+            if (!self.is_name_used(candidate)) {
+                self.record_reserved_name(a, candidate)
+                return candidate
+            }
+            n = n + 1
+        }
+        return "_tmp"
+    }
+
+    fn collect_scope_binding_names(inout self: RuntimeSyntaxTransformer, f: ast.AstStore, a: Allocator, stmts: []ast.NodeId) void {
+        var i: i64 = 0
+        while (i < @len(stmts)) {
+            const s = stmts[i]
+            switch (f.kind(s)) {
+                kind_gen.KIND_VARIABLE_STATEMENT => {
+                    const vs = f.variable_statement(s)
+                    if (vs.declaration_list != ast.NODE_ID_NONE) {
+                        const decls = f.node_list_nodes(f.variable_declaration_list(vs.declaration_list).declarations)
+                        var j: i64 = 0
+                        while (j < @len(decls)) {
+                            const vd = f.variable_declaration(decls[j])
+                            if (vd.name != ast.NODE_ID_NONE and f.kind(vd.name) == kind_gen.KIND_IDENTIFIER) {
+                                self.record_reserved_name(a, f.identifier(vd.name).text)
+                            }
+                            j = j + 1
+                        }
+                    }
+                }
+                kind_gen.KIND_FUNCTION_DECLARATION => {
+                    const nm = f.function_declaration(s).name
+                    if (nm != ast.NODE_ID_NONE and f.kind(nm) == kind_gen.KIND_IDENTIFIER) {
+                        self.record_reserved_name(a, f.identifier(nm).text)
+                    }
+                }
+                kind_gen.KIND_CLASS_DECLARATION => {
+                    const nm = f.class_declaration(s).name
+                    if (nm != ast.NODE_ID_NONE and f.kind(nm) == kind_gen.KIND_IDENTIFIER) {
+                        self.record_reserved_name(a, f.identifier(nm).text)
+                    }
+                }
+                kind_gen.KIND_ENUM_DECLARATION => {
+                    const nm = f.enum_declaration(s).name
+                    if (nm != ast.NODE_ID_NONE and f.kind(nm) == kind_gen.KIND_IDENTIFIER) {
+                        self.record_reserved_name(a, f.identifier(nm).text)
+                    }
+                }
+                kind_gen.KIND_MODULE_DECLARATION => {
+                    const nm = f.module_declaration(s).name
+                    if (nm != ast.NODE_ID_NONE and f.kind(nm) == kind_gen.KIND_IDENTIFIER) {
+                        self.record_reserved_name(a, f.identifier(nm).text)
+                    }
+                }
+                else => {}
+            }
+            i = i + 1
+        }
     }
 
     fn is_export_of_namespace(self: RuntimeSyntaxTransformer, f: ast.AstStore, mods: ast.NodeListId) bool {
@@ -536,6 +644,14 @@ const RuntimeSyntaxTransformer = struct {
         }
         a.free(self.declared_names)
         self.declared_names = .empty
+        var saved_reserved: Buf(str) = .empty
+        si = 0
+        while (si < @len(self.reserved_names)) {
+            a.push(&saved_reserved, self.reserved_names[si])
+            si = si + 1
+        }
+        a.free(self.reserved_names)
+        self.reserved_names = .empty
         self.current_namespace = ns_name
         self.in_block_scope = false
 
@@ -553,6 +669,7 @@ const RuntimeSyntaxTransformer = struct {
                     a.push(&snap, orig[i])
                     i = i + 1
                 }
+                self.collect_scope_binding_names(f, a, snap[0..])
                 i = 0
                 while (i < @len(snap)) {
                     self.visit_statement_into(&f, a, snap[i], &body_stmts)
@@ -567,6 +684,8 @@ const RuntimeSyntaxTransformer = struct {
         // Restore outer scope
         a.free(self.declared_names)
         self.declared_names = saved_names
+        a.free(self.reserved_names)
+        self.reserved_names = saved_reserved
         self.current_namespace = saved_ns
         self.in_block_scope = saved_block
         self.in_source_file_scope = saved_sf_scope
@@ -684,19 +803,20 @@ const RuntimeSyntaxTransformer = struct {
                         if (f.kind(init) == kind_gen.KIND_IDENTIFIER) {
                             self.flatten_namespace_binding(&f, a, vd.name, init, &expr)
                         } else {
-                            // Evaluate non-identifier RHS once into a temp variable
-                            const tmp_id = f.new_identifier(a, "_a")
+                            // Evaluate non-identifier RHS once into a collision-free temp variable
+                            const tmp_name = self.alloc_temp_name(a)
+                            const tmp_id = f.new_identifier(a, tmp_name)
                             const tmp_decl = f.new_variable_declaration(a, tmp_id, ast.NODE_ID_NONE, ast.NODE_ID_NONE, ast.NODE_ID_NONE)
                             const tmp_list = f.new_variable_declaration_list(a, f.new_node_list(a, [_]ast.NodeId{ tmp_decl }[0..]), nf.NODE_FLAGS_NONE)
                             a.push(&out, f.new_variable_statement(a, ast.NODE_LIST_ID_NONE, tmp_list))
-                            const tmp_ref = f.new_identifier(a, "_a")
+                            const tmp_ref = f.new_identifier(a, tmp_name)
                             const tmp_assign = make_assign(&f, a, tmp_ref, init)
                             if (expr == ast.NODE_ID_NONE) {
                                 expr = tmp_assign
                             } else {
                                 expr = make_comma(&f, a, expr, tmp_assign)
                             }
-                            const tmp_ref2 = f.new_identifier(a, "_a")
+                            const tmp_ref2 = f.new_identifier(a, tmp_name)
                             self.flatten_namespace_binding(&f, a, vd.name, tmp_ref2, &expr)
                         }
                     }
@@ -919,7 +1039,7 @@ const RuntimeSyntaxTransformer = struct {
                 i = i + 1
             }
             const super_stmt = snap_stmts[super_idx]
-            if (f.kind(super_stmt) == kind_gen.KIND_TRY_STATEMENT) {
+            if (f.kind(super_stmt) == kind_gen.KIND_TRY_STATEMENT and try_block_has_super(f, super_stmt)) {
                 a.push(&out_stmts, self.insert_after_super_in_try(&f, a, super_stmt, assigns[0..]))
             } else {
                 self.visit_statement_into(&f, a, super_stmt, &out_stmts)
@@ -970,7 +1090,7 @@ const RuntimeSyntaxTransformer = struct {
         i = 0
         while (i < @len(snap)) {
             if (i == idx) {
-                if (f.kind(snap[i]) == kind_gen.KIND_TRY_STATEMENT) {
+                if (f.kind(snap[i]) == kind_gen.KIND_TRY_STATEMENT and try_block_has_super(f, snap[i])) {
                     a.push(&out, self.insert_after_super_in_try(&f, a, snap[i], assigns))
                 } else {
                     self.visit_statement_into(&f, a, snap[i], &out)
@@ -1256,6 +1376,7 @@ fn transform_runtime_syntax(inout f: ast.AstStore, a: Allocator, sf_id: ast.Node
         .in_block_scope = false,
         .in_source_file_scope = true,
         .declared_names = .empty,
+        .reserved_names = .empty,
     }
     defer tx.free(a)
     return tx.transform_source_file(&f, a, sf_id)

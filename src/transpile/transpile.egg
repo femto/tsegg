@@ -1,0 +1,117 @@
+// Port of tsc/internal/transpile/transpile.go (single-file TS -> JS transpile pipeline).
+uses alloc
+
+const ast = @import("../ast/ast_generated.egg")
+const hand = @import("../ast/ast.egg")
+const ast_util = @import("../ast/utilities.egg")
+const diag = @import("../ast/diagnostic.egg")
+const kind_gen = @import("../ast/kind_generated.egg")
+const po = @import("../ast/parseoptions.egg")
+const tf = @import("../ast/tokenflags.egg")
+const rp = @import("../tspath/rooted_path.egg")
+const core = @import("../core/compileroptions.egg")
+const sk = @import("../core/scriptkind.egg")
+const parser = @import("../parser/parser.egg")
+const printer = @import("../printer/printer.egg")
+const typeeraser = @import("../transformers/typeeraser.egg")
+const runtimesyntax = @import("../transformers/runtimesyntax.egg")
+
+const TranspileOptions = struct {
+    file_name: str
+    verbatim_module_syntax: bool
+    preserve_const_enums: bool
+    always_strict: bool
+    report_diagnostics: bool
+}
+
+fn default_transpile_options() TranspileOptions {
+    return TranspileOptions{
+        .file_name = "module.ts",
+        .verbatim_module_syntax = true,
+        .preserve_const_enums = true,
+        .always_strict = true,
+        .report_diagnostics = false,
+    }
+}
+
+const TranspileOutput = struct {
+    output_text: Buf(u8)
+    diagnostics: diag.DiagnosticStore
+
+    fn free(sink self: TranspileOutput, a: Allocator) void {
+        a.free(self.output_text)
+        self.diagnostics.free(a)
+    }
+}
+
+fn transpile_module(a: Allocator, input: str, opts: TranspileOptions) TranspileOutput {
+    const file_name = if (@len(opts.file_name) == 0) "/module.ts" else opts.file_name
+    const parse_opts = po.SourceFileParseOptions{
+        .file_name = @as(rp.RootedFilePath, file_name),
+        .path_key = "",
+        .external_module_indicator_options = po.ExternalModuleIndicatorOptions{
+            .jsx = false,
+            .force = false,
+        },
+    }
+    var factory = ast.new_ast_store(a)
+    var diags = diag.new_diagnostic_store(a)
+    const parsed = parser.parse_source_file(a, factory, diags, parse_opts, input, sk.SCRIPT_KIND_TS)
+    factory = parsed.factory
+    diags = parsed.diags
+    defer factory.free(a)
+
+    const erased_sf = typeeraser.transform_type_erasure(&factory, a, parsed.file, typeeraser.TypeEraserOptions{
+        .verbatim_module_syntax = opts.verbatim_module_syntax,
+        .preserve_const_enums = opts.preserve_const_enums,
+    })
+
+    var final_sf = runtimesyntax.transform_runtime_syntax(&factory, a, erased_sf, runtimesyntax.RuntimeSyntaxOptions{
+        .preserve_const_enums = opts.preserve_const_enums,
+    })
+    if (opts.always_strict and !ast_util.is_external_module(factory, parsed.file)) {
+        const sf_data = factory.source_file(final_sf)
+        const cur_stmts = factory.node_list_nodes(sf_data.statements)
+        var has_strict = false
+        if (@len(cur_stmts) > 0 and factory.kind(cur_stmts[0]) == kind_gen.KIND_EXPRESSION_STATEMENT) {
+            const expr = factory.expression_statement(cur_stmts[0]).expression
+            if (expr != ast.NODE_ID_NONE and factory.kind(expr) == kind_gen.KIND_STRING_LITERAL and factory.string_literal(expr).text == "use strict") {
+                has_strict = true
+            }
+        }
+        if (!has_strict) {
+            var snap: Buf(ast.NodeId) = .empty
+            defer a.free(snap)
+            var i: i64 = 0
+            while (i < @len(cur_stmts)) {
+                a.push(&snap, cur_stmts[i])
+                i = i + 1
+            }
+            var with_strict: Buf(ast.NodeId) = .empty
+            defer a.free(with_strict)
+            const lit = factory.new_string_literal(a, "use strict", tf.TOKEN_FLAGS_NONE)
+            a.push(&with_strict, factory.new_expression_statement(a, lit))
+            i = 0
+            while (i < @len(snap)) {
+                a.push(&with_strict, snap[i])
+                i = i + 1
+            }
+            const new_list = factory.new_node_list(a, with_strict[0..])
+            final_sf = hand.new_source_file(&factory, a, sf_data.parse_options, sf_data.text, new_list, sf_data.end_of_file_token)
+        }
+    }
+
+    var p = printer.new_printer(printer.default_printer_options())
+    defer p.free(a)
+    const out_text = p.emit_source_file(a, factory, final_sf)
+
+    if (!opts.report_diagnostics) {
+        diags.free(a)
+        diags = diag.new_diagnostic_store(a)
+    }
+
+    return TranspileOutput{
+        .output_text = out_text,
+        .diagnostics = diags,
+    }
+}

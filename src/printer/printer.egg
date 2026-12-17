@@ -125,6 +125,8 @@ const Printer = struct {
             kind_gen.KIND_NEW_EXPRESSION => { self.emit_new_expression(a, f, n) }
             kind_gen.KIND_TAGGED_TEMPLATE_EXPRESSION => { self.emit_tagged_template(a, f, n) }
             kind_gen.KIND_PARENTHESIZED_EXPRESSION => { self.emit_parenthesized(a, f, n) }
+            kind_gen.KIND_PARTIALLY_EMITTED_EXPRESSION => { self.emit(a, f, f.partially_emitted_expression(n).expression) }
+            kind_gen.KIND_NOT_EMITTED_STATEMENT => {}
             kind_gen.KIND_FUNCTION_EXPRESSION => { self.emit_function_expression(a, f, n) }
             kind_gen.KIND_ARROW_FUNCTION => { self.emit_arrow_function(a, f, n) }
             kind_gen.KIND_DELETE_EXPRESSION => {
@@ -554,8 +556,8 @@ const Printer = struct {
         if (fe.asterisk_token != ast.NODE_ID_NONE) {
             self.writer.write_punctuation(a, "*")
         }
+        self.write_space(a)
         if (fe.name != ast.NODE_ID_NONE) {
-            self.write_space(a)
             self.emit(a, f, fe.name)
         }
         self.writer.write_punctuation(a, "(")

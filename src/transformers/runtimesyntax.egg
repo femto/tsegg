@@ -17,10 +17,16 @@ const RuntimeSyntaxOptions = struct {
     preserve_const_enums: bool
 }
 
-fn dummy_eval_entity(n: ast.NodeId, loc: ast.NodeId) evaluator.Result {
-    _ = n
-    _ = loc
-    return evaluator.new_result(.none, false, false, false)
+fn is_function_or_class_boundary(k: kind_gen.Kind) bool {
+    return k == kind_gen.KIND_FUNCTION_DECLARATION or
+        k == kind_gen.KIND_FUNCTION_EXPRESSION or
+        k == kind_gen.KIND_ARROW_FUNCTION or
+        k == kind_gen.KIND_METHOD_DECLARATION or
+        k == kind_gen.KIND_GET_ACCESSOR or
+        k == kind_gen.KIND_SET_ACCESSOR or
+        k == kind_gen.KIND_CONSTRUCTOR or
+        k == kind_gen.KIND_CLASS_DECLARATION or
+        k == kind_gen.KIND_CLASS_EXPRESSION
 }
 
 fn contains_super_call(f: ast.AstStore, n: ast.NodeId) bool {
@@ -28,80 +34,18 @@ fn contains_super_call(f: ast.AstStore, n: ast.NodeId) bool {
         return false
     }
     const k = f.kind(n)
-    switch (k) {
-        kind_gen.KIND_CALL_EXPRESSION => {
-            const ce = f.call_expression(n)
-            if (ce.expression != ast.NODE_ID_NONE and f.kind(ce.expression) == kind_gen.KIND_SUPER_KEYWORD) {
-                return true
-            }
-            if (contains_super_call(f, ce.expression)) {
-                return true
-            }
-            const args = f.node_list_nodes(ce.arguments)
-            var i: i64 = 0
-            while (i < @len(args)) {
-                if (contains_super_call(f, args[i])) {
-                    return true
-                }
-                i = i + 1
-            }
-            return false
-        }
-        kind_gen.KIND_EXPRESSION_STATEMENT => {
-            return contains_super_call(f, f.expression_statement(n).expression)
-        }
-        kind_gen.KIND_PARENTHESIZED_EXPRESSION => {
-            return contains_super_call(f, f.parenthesized_expression(n).expression)
-        }
-        kind_gen.KIND_PARTIALLY_EMITTED_EXPRESSION => {
-            return contains_super_call(f, f.partially_emitted_expression(n).expression)
-        }
-        kind_gen.KIND_BINARY_EXPRESSION => {
-            const be = f.binary_expression(n)
-            return contains_super_call(f, be.left) or contains_super_call(f, be.right)
-        }
-        kind_gen.KIND_CONDITIONAL_EXPRESSION => {
-            const ce = f.conditional_expression(n)
-            return contains_super_call(f, ce.condition) or contains_super_call(f, ce.when_true) or contains_super_call(f, ce.when_false)
-        }
-        kind_gen.KIND_PREFIX_UNARY_EXPRESSION => {
-            return contains_super_call(f, f.prefix_unary_expression(n).operand)
-        }
-        kind_gen.KIND_POSTFIX_UNARY_EXPRESSION => {
-            return contains_super_call(f, f.postfix_unary_expression(n).operand)
-        }
-        kind_gen.KIND_AWAIT_EXPRESSION => {
-            return contains_super_call(f, f.await_expression(n).expression)
-        }
-        kind_gen.KIND_VOID_EXPRESSION => {
-            return contains_super_call(f, f.void_expression(n).expression)
-        }
-        kind_gen.KIND_PROPERTY_ACCESS_EXPRESSION => {
-            return contains_super_call(f, f.property_access_expression(n).expression)
-        }
-        kind_gen.KIND_ELEMENT_ACCESS_EXPRESSION => {
-            const ea = f.element_access_expression(n)
-            return contains_super_call(f, ea.expression) or contains_super_call(f, ea.argument_expression)
-        }
-        kind_gen.KIND_VARIABLE_STATEMENT => {
-            const dl = f.variable_statement(n).declaration_list
-            if (dl == ast.NODE_ID_NONE) {
-                return false
-            }
-            const decls = f.node_list_nodes(f.variable_declaration_list(dl).declarations)
-            var i: i64 = 0
-            while (i < @len(decls)) {
-                if (contains_super_call(f, f.variable_declaration(decls[i]).initializer)) {
-                    return true
-                }
-                i = i + 1
-            }
-            return false
-        }
-        else => {
-            return false
+    if (is_function_or_class_boundary(k)) {
+        return false
+    }
+    if (k == kind_gen.KIND_CALL_EXPRESSION) {
+        const ce = f.call_expression(n)
+        if (ce.expression != ast.NODE_ID_NONE and f.kind(ce.expression) == kind_gen.KIND_SUPER_KEYWORD) {
+            return true
         }
     }
+    return f.for_each_child(n, fn(child: ast.NodeId) bool {
+        return contains_super_call(f, child)
+    })
 }
 
 fn is_prologue_directive(f: ast.AstStore, n: ast.NodeId) bool {
@@ -164,6 +108,95 @@ fn make_prop_access(inout f: ast.AstStore, a: Allocator, obj_name: str, prop_nam
     const obj = f.new_identifier(a, obj_name)
     const prop = f.new_identifier(a, prop_name)
     return f.new_property_access_expression(a, obj, ast.NODE_ID_NONE, prop, nf.NODE_FLAGS_NONE)
+}
+
+const EnumMemberEntry = struct {
+    name: str
+    has_num: bool
+    num: jsnum.Number
+    has_str: bool
+    str_val: str
+}
+
+fn find_enum_member(entries: []EnumMemberEntry, name: str) i64 {
+    var i: i64 = 0
+    while (i < @len(entries)) {
+        if (entries[i].name == name) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn enum_member_name_text(f: ast.AstStore, name_node: ast.NodeId) str {
+    switch (f.kind(name_node)) {
+        kind_gen.KIND_IDENTIFIER => { return f.identifier(name_node).text }
+        kind_gen.KIND_STRING_LITERAL => { return f.string_literal(name_node).text }
+        kind_gen.KIND_NUMERIC_LITERAL => { return f.numeric_literal(name_node).text }
+        else => { return "" }
+    }
+}
+
+fn qualify_enum_refs(inout f: ast.AstStore, a: Allocator, n: ast.NodeId, enum_name: str, entries: []EnumMemberEntry) ast.NodeId {
+    if (n == ast.NODE_ID_NONE) {
+        return ast.NODE_ID_NONE
+    }
+    switch (f.kind(n)) {
+        kind_gen.KIND_IDENTIFIER => {
+            const txt = f.identifier(n).text
+            if (find_enum_member(entries, txt) >= 0) {
+                return make_prop_access(&f, a, enum_name, txt)
+            }
+            return n
+        }
+        kind_gen.KIND_BINARY_EXPRESSION => {
+            const be = f.binary_expression(n)
+            const l = qualify_enum_refs(&f, a, be.left, enum_name, entries)
+            const r = qualify_enum_refs(&f, a, be.right, enum_name, entries)
+            return f.new_binary_expression(a, be.modifiers, l, ast.NODE_ID_NONE, be.operator_token, r)
+        }
+        kind_gen.KIND_PREFIX_UNARY_EXPRESSION => {
+            const pu = f.prefix_unary_expression(n)
+            return f.new_prefix_unary_expression(a, pu.operator, qualify_enum_refs(&f, a, pu.operand, enum_name, entries))
+        }
+        kind_gen.KIND_PARENTHESIZED_EXPRESSION => {
+            const expr = f.parenthesized_expression(n).expression
+            return f.new_parenthesized_expression(a, qualify_enum_refs(&f, a, expr, enum_name, entries))
+        }
+        kind_gen.KIND_CONDITIONAL_EXPRESSION => {
+            const ce = f.conditional_expression(n)
+            return f.new_conditional_expression(a,
+                qualify_enum_refs(&f, a, ce.condition, enum_name, entries),
+                ce.question_token,
+                qualify_enum_refs(&f, a, ce.when_true, enum_name, entries),
+                ce.colon_token,
+                qualify_enum_refs(&f, a, ce.when_false, enum_name, entries))
+        }
+        kind_gen.KIND_CALL_EXPRESSION => {
+            const ce = f.call_expression(n)
+            const expr = qualify_enum_refs(&f, a, ce.expression, enum_name, entries)
+            const orig_args = f.node_list_nodes(ce.arguments)
+            var snap: Buf(ast.NodeId) = .empty
+            defer a.free(snap)
+            var i: i64 = 0
+            while (i < @len(orig_args)) {
+                a.push(&snap, orig_args[i])
+                i = i + 1
+            }
+            var new_args: Buf(ast.NodeId) = .empty
+            defer a.free(new_args)
+            i = 0
+            while (i < @len(snap)) {
+                a.push(&new_args, qualify_enum_refs(&f, a, snap[i], enum_name, entries))
+                i = i + 1
+            }
+            return f.new_call_expression(a, expr, ce.question_dot_token, ast.NODE_LIST_ID_NONE, f.new_node_list(a, new_args[0..]), f.flags(n))
+        }
+        else => {
+            return n
+        }
+    }
 }
 
 fn make_constant_number_expr(inout f: ast.AstStore, a: Allocator, val: jsnum.Number) ast.NodeId {
@@ -340,18 +373,30 @@ const RuntimeSyntaxTransformer = struct {
 
         var body_stmts: Buf(ast.NodeId) = .empty
         defer a.free(body_stmts)
+        var member_vals: Buf(EnumMemberEntry) = .empty
+        defer a.free(member_vals)
         var has_auto_num = true
         var next_auto_num: jsnum.Number = @as(jsnum.Number, 0.0)
 
         i = 0
         while (i < @len(members)) {
             const mem = f.enum_member(members[i])
+            const mem_name = enum_member_name_text(f, mem.name)
             var value_expr = ast.NODE_ID_NONE
             var use_reverse = false
+            var entry = EnumMemberEntry{
+                .name = mem_name,
+                .has_num = false,
+                .num = @as(jsnum.Number, 0.0),
+                .has_str = false,
+                .str_val = "",
+            }
 
             if (mem.initializer == ast.NODE_ID_NONE) {
                 if (has_auto_num) {
                     value_expr = make_constant_number_expr(&f, a, next_auto_num)
+                    entry.has_num = true
+                    entry.num = next_auto_num
                     next_auto_num = @as(jsnum.Number, @as(f64, next_auto_num) + 1.0)
                 } else {
                     const zero = f.new_numeric_literal(a, "0", tf.TOKEN_FLAGS_NONE)
@@ -359,31 +404,66 @@ const RuntimeSyntaxTransformer = struct {
                 }
                 use_reverse = true
             } else {
-                const eval_res = evaluator.evaluate(a, f, mem.initializer, members[i], @as(ast_util.OuterExpressionKinds, 0), dummy_eval_entity)
+                const eval_res = evaluator.evaluate(a, f, mem.initializer, members[i], @as(ast_util.OuterExpressionKinds, 0), fn(ent: ast.NodeId, loc: ast.NodeId) evaluator.Result {
+                    _ = loc
+                    var ref_name = ""
+                    if (f.kind(ent) == kind_gen.KIND_IDENTIFIER) {
+                        ref_name = f.identifier(ent).text
+                    } else if (f.kind(ent) == kind_gen.KIND_PROPERTY_ACCESS_EXPRESSION) {
+                        const pa = f.property_access_expression(ent)
+                        if (pa.expression != ast.NODE_ID_NONE and f.kind(pa.expression) == kind_gen.KIND_IDENTIFIER and f.identifier(pa.expression).text == enum_name and f.kind(pa.name) == kind_gen.KIND_IDENTIFIER) {
+                            ref_name = f.identifier(pa.name).text
+                        }
+                    }
+                    if (@len(ref_name) != 0) {
+                        const idx = find_enum_member(member_vals[0..], ref_name)
+                        if (idx >= 0) {
+                            const found = member_vals[idx]
+                            if (found.has_num) {
+                                return evaluator.new_result(evaluator.Value{ .number = found.num }, false, false, false)
+                            }
+                            if (found.has_str) {
+                                return evaluator.new_result(evaluator.Value{ .string = found.str_val }, true, false, false)
+                            }
+                        }
+                    }
+                    return evaluator.new_result(.none, false, false, false)
+                })
                 defer eval_res.free(a)
                 switch (eval_res.value) {
                     .number => |v| {
                         value_expr = make_constant_number_expr(&f, a, v)
+                        entry.has_num = true
+                        entry.num = v
                         has_auto_num = true
                         next_auto_num = @as(jsnum.Number, @as(f64, v) + 1.0)
                         use_reverse = true
                     }
                     .string => |s| {
                         value_expr = f.new_string_literal(a, s, tf.TOKEN_FLAGS_NONE)
+                        entry.has_str = true
+                        entry.str_val = s
                         has_auto_num = false
                         use_reverse = false
                     }
                     .owned_string => |s| {
-                        value_expr = f.new_string_literal(a, a.leak(s), tf.TOKEN_FLAGS_NONE)
+                        const leaked = a.leak(s)
+                        value_expr = f.new_string_literal(a, leaked, tf.TOKEN_FLAGS_NONE)
+                        entry.has_str = true
+                        entry.str_val = leaked
                         has_auto_num = false
                         use_reverse = false
                     }
                     else => {
-                        value_expr = self.visit_node(&f, a, mem.initializer)
+                        const visited_init = self.visit_node(&f, a, mem.initializer)
+                        value_expr = qualify_enum_refs(&f, a, visited_init, enum_name, member_vals[0..])
                         has_auto_num = false
                         use_reverse = !eval_res.is_syntactically_string
                     }
                 }
+            }
+            if (@len(mem_name) != 0) {
+                a.push(&member_vals, entry)
             }
 
             const prop_expr1 = self.get_enum_member_prop_expr(&f, a, mem.name)
@@ -504,6 +584,81 @@ const RuntimeSyntaxTransformer = struct {
         a.push(&out, f.new_expression_statement(a, call))
     }
 
+    fn flatten_namespace_binding(inout self: RuntimeSyntaxTransformer, inout f: ast.AstStore, a: Allocator, pattern: ast.NodeId, rhs: ast.NodeId, inout expr: ast.NodeId) void {
+        const pk = f.kind(pattern)
+        if (pk == kind_gen.KIND_IDENTIFIER) {
+            const prop_name = f.identifier(pattern).text
+            const prop = make_prop_access(&f, a, self.current_namespace, prop_name)
+            const assign = make_assign(&f, a, prop, rhs)
+            if (expr == ast.NODE_ID_NONE) {
+                expr = assign
+            } else {
+                expr = make_comma(&f, a, expr, assign)
+            }
+            return
+        }
+        if (pk == kind_gen.KIND_OBJECT_BINDING_PATTERN) {
+            const bp = f.binding_pattern(pattern)
+            const orig_elems = f.node_list_nodes(bp.elements)
+            var elems: Buf(ast.NodeId) = .empty
+            defer a.free(elems)
+            var i: i64 = 0
+            while (i < @len(orig_elems)) {
+                a.push(&elems, orig_elems[i])
+                i = i + 1
+            }
+            i = 0
+            while (i < @len(elems)) {
+                const be = f.binding_element(elems[i])
+                if (be.dot_dot_dot_token == ast.NODE_ID_NONE) {
+                    var prop_key = be.property_name
+                    if (prop_key == ast.NODE_ID_NONE) {
+                        prop_key = be.name
+                    }
+                    var elem_rhs = ast.NODE_ID_NONE
+                    if (f.kind(prop_key) == kind_gen.KIND_IDENTIFIER) {
+                        const key_id = f.new_identifier(a, f.identifier(prop_key).text)
+                        elem_rhs = f.new_property_access_expression(a, rhs, ast.NODE_ID_NONE, key_id, nf.NODE_FLAGS_NONE)
+                    } else if (f.kind(prop_key) == kind_gen.KIND_COMPUTED_PROPERTY_NAME) {
+                        const cpn_expr = f.computed_property_name(prop_key).expression
+                        const key_expr = self.visit_node(&f, a, cpn_expr)
+                        elem_rhs = f.new_element_access_expression(a, rhs, ast.NODE_ID_NONE, key_expr, nf.NODE_FLAGS_NONE)
+                    } else {
+                        elem_rhs = f.new_element_access_expression(a, rhs, ast.NODE_ID_NONE, prop_key, nf.NODE_FLAGS_NONE)
+                    }
+                    self.flatten_namespace_binding(&f, a, be.name, elem_rhs, &expr)
+                }
+                i = i + 1
+            }
+            return
+        }
+        if (pk == kind_gen.KIND_ARRAY_BINDING_PATTERN) {
+            const bp = f.binding_pattern(pattern)
+            const orig_elems = f.node_list_nodes(bp.elements)
+            var elems: Buf(ast.NodeId) = .empty
+            defer a.free(elems)
+            var i: i64 = 0
+            while (i < @len(orig_elems)) {
+                a.push(&elems, orig_elems[i])
+                i = i + 1
+            }
+            i = 0
+            while (i < @len(elems)) {
+                if (f.kind(elems[i]) == kind_gen.KIND_BINDING_ELEMENT) {
+                    const be = f.binding_element(elems[i])
+                    if (be.dot_dot_dot_token == ast.NODE_ID_NONE) {
+                        const idx_s = jsnum_str.to_string(a, @as(jsnum.Number, @as(f64, i)))
+                        defer a.free(idx_s)
+                        const idx_lit = f.new_numeric_literal(a, a.leak(idx_s), tf.TOKEN_FLAGS_NONE)
+                        const elem_rhs = f.new_element_access_expression(a, rhs, ast.NODE_ID_NONE, idx_lit, nf.NODE_FLAGS_NONE)
+                        self.flatten_namespace_binding(&f, a, be.name, elem_rhs, &expr)
+                    }
+                }
+                i = i + 1
+            }
+        }
+    }
+
     fn visit_variable_statement(inout self: RuntimeSyntaxTransformer, inout f: ast.AstStore, a: Allocator, n: ast.NodeId, inout out: Buf(ast.NodeId)) void {
         const vs = f.variable_statement(n)
         if (self.is_export_of_namespace(f, vs.modifiers)) {
@@ -520,15 +675,30 @@ const RuntimeSyntaxTransformer = struct {
             i = 0
             while (i < @len(decls)) {
                 const vd = f.variable_declaration(decls[i])
-                if (vd.initializer != ast.NODE_ID_NONE and f.kind(vd.name) == kind_gen.KIND_IDENTIFIER) {
-                    const prop_name = f.identifier(vd.name).text
-                    const prop = make_prop_access(&f, a, self.current_namespace, prop_name)
+                if (vd.initializer != ast.NODE_ID_NONE) {
                     const init = self.visit_node(&f, a, vd.initializer)
-                    const assign = make_assign(&f, a, prop, init)
-                    if (expr == ast.NODE_ID_NONE) {
-                        expr = assign
-                    } else {
-                        expr = make_comma(&f, a, expr, assign)
+                    const nk = f.kind(vd.name)
+                    if (nk == kind_gen.KIND_IDENTIFIER) {
+                        self.flatten_namespace_binding(&f, a, vd.name, init, &expr)
+                    } else if (nk == kind_gen.KIND_OBJECT_BINDING_PATTERN or nk == kind_gen.KIND_ARRAY_BINDING_PATTERN) {
+                        if (f.kind(init) == kind_gen.KIND_IDENTIFIER) {
+                            self.flatten_namespace_binding(&f, a, vd.name, init, &expr)
+                        } else {
+                            // Evaluate non-identifier RHS once into a temp variable
+                            const tmp_id = f.new_identifier(a, "_a")
+                            const tmp_decl = f.new_variable_declaration(a, tmp_id, ast.NODE_ID_NONE, ast.NODE_ID_NONE, ast.NODE_ID_NONE)
+                            const tmp_list = f.new_variable_declaration_list(a, f.new_node_list(a, [_]ast.NodeId{ tmp_decl }[0..]), nf.NODE_FLAGS_NONE)
+                            a.push(&out, f.new_variable_statement(a, ast.NODE_LIST_ID_NONE, tmp_list))
+                            const tmp_ref = f.new_identifier(a, "_a")
+                            const tmp_assign = make_assign(&f, a, tmp_ref, init)
+                            if (expr == ast.NODE_ID_NONE) {
+                                expr = tmp_assign
+                            } else {
+                                expr = make_comma(&f, a, expr, tmp_assign)
+                            }
+                            const tmp_ref2 = f.new_identifier(a, "_a")
+                            self.flatten_namespace_binding(&f, a, vd.name, tmp_ref2, &expr)
+                        }
                     }
                 }
                 i = i + 1

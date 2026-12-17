@@ -146,7 +146,8 @@ fn is_instantiated_module(f: ast.AstStore, node: ast.NodeId, preserve_const_enum
             return true
         }
         if (sk == kind_gen.KIND_IMPORT_EQUALS_DECLARATION) {
-            if (f.import_equals_declaration(s).is_type_only) {
+            const ie = f.import_equals_declaration(s)
+            if (ie.is_type_only or !has_any_modifier(f, ie.modifiers, mf.MODIFIER_FLAGS_EXPORT)) {
                 i = i + 1
                 continue
             }
@@ -250,6 +251,50 @@ const TypeEraser = struct {
         return f.new_node_list(a, out[0..])
     }
 
+    fn visit_modifiers(self: TypeEraser, inout f: ast.AstStore, a: Allocator, mods: ast.NodeListId, keep_mask: mf.ModifierFlags) ast.NodeListId {
+        if (mods == ast.NODE_LIST_ID_NONE) {
+            return ast.NODE_LIST_ID_NONE
+        }
+        const orig = f.node_list_nodes(mods)
+        if (@len(orig) == 0) {
+            return ast.NODE_LIST_ID_NONE
+        }
+        var snap: Buf(ast.NodeId) = .empty
+        defer a.free(snap)
+        var i: i64 = 0
+        while (i < @len(orig)) {
+            a.push(&snap, orig[i])
+            i = i + 1
+        }
+        var kept: Buf(ast.NodeId) = .empty
+        defer a.free(kept)
+        i = 0
+        while (i < @len(snap)) {
+            const mod = snap[i]
+            const mk = f.kind(mod)
+            const flag = modifier_kind_to_flag(mk)
+            if ((@as(u32, flag) & @as(u32, keep_mask)) != 0) {
+                if (mk == kind_gen.KIND_DECORATOR) {
+                    const dec_expr = f.decorator(mod).expression
+                    const visited_expr = self.visit_node(&f, a, dec_expr, false)
+                    a.push(&kept, f.new_decorator(a, visited_expr))
+                } else {
+                    a.push(&kept, mod)
+                }
+            }
+            i = i + 1
+        }
+        if (@len(kept) == 0) {
+            return ast.NODE_LIST_ID_NONE
+        }
+        return f.new_node_list(a, kept[0..])
+    }
+
+    fn visit_strip_ts_modifiers(self: TypeEraser, inout f: ast.AstStore, a: Allocator, mods: ast.NodeListId) ast.NodeListId {
+        const keep: mf.ModifierFlags = @as(mf.ModifierFlags, @as(u32, mf.MODIFIER_FLAGS_ALL) & (~@as(u32, mf.MODIFIER_FLAGS_TYPE_SCRIPT_MODIFIER)))
+        return self.visit_modifiers(&f, a, mods, keep)
+    }
+
     fn visit_node(self: TypeEraser, inout f: ast.AstStore, a: Allocator, n: ast.NodeId, is_constructor_param: bool) ast.NodeId {
         if (n == ast.NODE_ID_NONE) {
             return ast.NODE_ID_NONE
@@ -278,7 +323,7 @@ const TypeEraser = struct {
                 if (!is_instantiated_module(f, n, self.opts.preserve_const_enums) or innermost_module_body(f, n) == ast.NODE_ID_NONE) {
                     return ast.NODE_ID_NONE
                 }
-                const mods = strip_ts_modifiers(&f, a, md.modifiers)
+                const mods = self.visit_strip_ts_modifiers(&f, a, md.modifiers)
                 const body = self.visit_node(&f, a, md.body, false)
                 return f.new_module_declaration(a, mods, md.keyword, md.name, md.attributes, body)
             }
@@ -294,7 +339,7 @@ const TypeEraser = struct {
                 if (has_any_modifier(f, ed.modifiers, mf.MODIFIER_FLAGS_CONST)) {
                     return n
                 }
-                const mods = strip_ts_modifiers(&f, a, ed.modifiers)
+                const mods = self.visit_strip_ts_modifiers(&f, a, ed.modifiers)
                 const members = self.visit_list(&f, a, ed.members, false)
                 return f.new_enum_declaration(a, mods, ed.name, members)
             }
@@ -403,21 +448,21 @@ const TypeEraser = struct {
                 if (fd.body == ast.NODE_ID_NONE) {
                     return ast.NODE_ID_NONE
                 }
-                const mods = strip_ts_modifiers(&f, a, fd.modifiers)
+                const mods = self.visit_strip_ts_modifiers(&f, a, fd.modifiers)
                 const params = self.visit_list(&f, a, fd.parameters, false)
                 const body = self.visit_node(&f, a, fd.body, false)
                 return f.new_function_declaration(a, mods, fd.asterisk_token, fd.name, ast.NODE_LIST_ID_NONE, params, ast.NODE_ID_NONE, ast.NODE_ID_NONE, body)
             }
             kind_gen.KIND_FUNCTION_EXPRESSION => {
                 const fe = f.function_expression(n)
-                const mods = strip_ts_modifiers(&f, a, fe.modifiers)
+                const mods = self.visit_strip_ts_modifiers(&f, a, fe.modifiers)
                 const params = self.visit_list(&f, a, fe.parameters, false)
                 const body = self.visit_node(&f, a, fe.body, false)
                 return f.new_function_expression(a, mods, fe.asterisk_token, fe.name, ast.NODE_LIST_ID_NONE, params, ast.NODE_ID_NONE, ast.NODE_ID_NONE, body)
             }
             kind_gen.KIND_ARROW_FUNCTION => {
                 const af = f.arrow_function(n)
-                const mods = strip_ts_modifiers(&f, a, af.modifiers)
+                const mods = self.visit_strip_ts_modifiers(&f, a, af.modifiers)
                 const params = self.visit_list(&f, a, af.parameters, false)
                 const body = self.visit_node(&f, a, af.body, false)
                 return f.new_arrow_function(a, mods, ast.NODE_LIST_ID_NONE, params, ast.NODE_ID_NONE, ast.NODE_ID_NONE, af.equals_greater_than_token, body)
@@ -427,24 +472,25 @@ const TypeEraser = struct {
                     return ast.NODE_ID_NONE
                 }
                 const p = f.parameter_declaration(n)
-                var mods = ast.NODE_LIST_ID_NONE
+                var keep_param_mods: u32 = @as(u32, mf.MODIFIER_FLAGS_DECORATOR)
                 if (is_constructor_param and has_any_modifier(f, p.modifiers, mf.MODIFIER_FLAGS_PARAMETER_PROPERTY_MODIFIER)) {
-                    mods = filter_modifiers(&f, a, p.modifiers, mf.MODIFIER_FLAGS_PARAMETER_PROPERTY_MODIFIER)
+                    keep_param_mods = keep_param_mods | @as(u32, mf.MODIFIER_FLAGS_PARAMETER_PROPERTY_MODIFIER)
                 }
+                const mods = self.visit_modifiers(&f, a, p.modifiers, @as(mf.ModifierFlags, keep_param_mods))
                 const name = self.visit_node(&f, a, p.name, false)
                 const init = self.visit_node(&f, a, p.initializer, false)
                 return f.new_parameter_declaration(a, mods, p.dot_dot_dot_token, name, ast.NODE_ID_NONE, ast.NODE_ID_NONE, init)
             }
             kind_gen.KIND_CLASS_DECLARATION => {
                 const cd = f.class_declaration(n)
-                const mods = strip_ts_modifiers(&f, a, cd.modifiers)
+                const mods = self.visit_strip_ts_modifiers(&f, a, cd.modifiers)
                 const heritage = self.visit_list(&f, a, cd.heritage_clauses, false)
                 const members = self.visit_list(&f, a, cd.members, false)
                 return f.new_class_declaration(a, mods, cd.name, ast.NODE_LIST_ID_NONE, heritage, members)
             }
             kind_gen.KIND_CLASS_EXPRESSION => {
                 const ce = f.class_expression(n)
-                const mods = strip_ts_modifiers(&f, a, ce.modifiers)
+                const mods = self.visit_strip_ts_modifiers(&f, a, ce.modifiers)
                 const heritage = self.visit_list(&f, a, ce.heritage_clauses, false)
                 const members = self.visit_list(&f, a, ce.members, false)
                 return f.new_class_expression(a, mods, ce.name, ast.NODE_LIST_ID_NONE, heritage, members)
@@ -467,7 +513,7 @@ const TypeEraser = struct {
                 if (has_any_modifier(f, pd.modifiers, mf.MODIFIER_FLAGS_AMBIENT | mf.MODIFIER_FLAGS_ABSTRACT)) {
                     return ast.NODE_ID_NONE
                 }
-                const mods = strip_ts_modifiers(&f, a, pd.modifiers)
+                const mods = self.visit_strip_ts_modifiers(&f, a, pd.modifiers)
                 const name = self.visit_node(&f, a, pd.name, false)
                 const init = self.visit_node(&f, a, pd.initializer, false)
                 return f.new_property_declaration(a, mods, name, ast.NODE_ID_NONE, ast.NODE_ID_NONE, init)
@@ -486,7 +532,7 @@ const TypeEraser = struct {
                 if (m.body == ast.NODE_ID_NONE) {
                     return ast.NODE_ID_NONE
                 }
-                const mods = strip_ts_modifiers(&f, a, m.modifiers)
+                const mods = self.visit_strip_ts_modifiers(&f, a, m.modifiers)
                 const name = self.visit_node(&f, a, m.name, false)
                 const params = self.visit_list(&f, a, m.parameters, false)
                 const body = self.visit_node(&f, a, m.body, false)
@@ -497,7 +543,7 @@ const TypeEraser = struct {
                 if (g.body == ast.NODE_ID_NONE and has_any_modifier(f, g.modifiers, mf.MODIFIER_FLAGS_ABSTRACT)) {
                     return ast.NODE_ID_NONE
                 }
-                const mods = strip_ts_modifiers(&f, a, g.modifiers)
+                const mods = self.visit_strip_ts_modifiers(&f, a, g.modifiers)
                 const name = self.visit_node(&f, a, g.name, false)
                 const params = self.visit_list(&f, a, g.parameters, false)
                 var body = self.visit_node(&f, a, g.body, false)
@@ -512,7 +558,7 @@ const TypeEraser = struct {
                 if (s.body == ast.NODE_ID_NONE and has_any_modifier(f, s.modifiers, mf.MODIFIER_FLAGS_ABSTRACT)) {
                     return ast.NODE_ID_NONE
                 }
-                const mods = strip_ts_modifiers(&f, a, s.modifiers)
+                const mods = self.visit_strip_ts_modifiers(&f, a, s.modifiers)
                 const name = self.visit_node(&f, a, s.name, false)
                 const params = self.visit_list(&f, a, s.parameters, false)
                 var body = self.visit_node(&f, a, s.body, false)
@@ -536,7 +582,7 @@ const TypeEraser = struct {
             }
             kind_gen.KIND_VARIABLE_STATEMENT => {
                 const vs = f.variable_statement(n)
-                const mods = strip_ts_modifiers(&f, a, vs.modifiers)
+                const mods = self.visit_strip_ts_modifiers(&f, a, vs.modifiers)
                 const dl = self.visit_node(&f, a, vs.declaration_list, false)
                 return f.new_variable_statement(a, mods, dl)
             }

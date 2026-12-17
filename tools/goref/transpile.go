@@ -82,6 +82,7 @@ class Child extends Base<number> implements Named {
     Blue,
     Neg = -1,
     Flags = 1 << 2,
+    Derived = Green + Flags,
 }
 
 export enum Dir {
@@ -100,6 +101,7 @@ const enum Hidden {
 			src: `namespace TypeOnly {
     export interface X { a: number; }
     export type Y = string;
+    import Ignored = A.B;
 }
 
 export namespace MathUtil {
@@ -119,6 +121,8 @@ export namespace MathUtil {
 
 namespace A.B {
     export const val: number = 10;
+    const src = { p: 1, q: 2 };
+    export const { p, q } = src;
 }
 
 import B = A.B;

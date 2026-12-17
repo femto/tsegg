@@ -48,6 +48,7 @@ var Color;
     Color[Color["Blue"] = 3] = "Blue";
     Color[Color["Neg"] = -1] = "Neg";
     Color[Color["Flags"] = 4] = "Flags";
+    Color[Color["Derived"] = 6] = "Derived";
 })(Color || (Color = {}));
 export var Dir;
 (function (Dir) {
@@ -86,6 +87,8 @@ var A;
     var B;
     (function (B) {
         B.val = 10;
+        const src = { p: 1, q: 2 };
+        B.p = src.p, B.q = src.q;
     })(B = A.B || (A.B = {}));
 })(A || (A = {}));
 var B = A.B;

@@ -45,7 +45,7 @@ const TranspileOutput = struct {
 }
 
 fn transpile_module(a: Allocator, input: str, opts: TranspileOptions) TranspileOutput {
-    const file_name = if (@len(opts.file_name) == 0) "/module.ts" else opts.file_name
+    const file_name = if (@len(opts.file_name) == 0) "module.ts" else opts.file_name
     const parse_opts = po.SourceFileParseOptions{
         .file_name = @as(rp.RootedFilePath, file_name),
         .path_key = "",
@@ -73,11 +73,14 @@ fn transpile_module(a: Allocator, input: str, opts: TranspileOptions) TranspileO
         const sf_data = factory.source_file(final_sf)
         const cur_stmts = factory.node_list_nodes(sf_data.statements)
         var has_strict = false
-        if (@len(cur_stmts) > 0 and factory.kind(cur_stmts[0]) == kind_gen.KIND_EXPRESSION_STATEMENT) {
-            const expr = factory.expression_statement(cur_stmts[0]).expression
+        var pi: i64 = 0
+        while (pi < @len(cur_stmts) and runtimesyntax.is_prologue_directive(factory, cur_stmts[pi])) {
+            const expr = factory.expression_statement(cur_stmts[pi]).expression
             if (expr != ast.NODE_ID_NONE and factory.kind(expr) == kind_gen.KIND_STRING_LITERAL and factory.string_literal(expr).text == "use strict") {
                 has_strict = true
+                break
             }
+            pi = pi + 1
         }
         if (!has_strict) {
             var snap: Buf(ast.NodeId) = .empty

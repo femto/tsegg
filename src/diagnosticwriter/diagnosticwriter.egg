@@ -1,0 +1,626 @@
+// Port of tsc/internal/diagnosticwriter/diagnosticwriter.go.
+uses alloc
+
+const ast = @import("../ast/ast_generated.egg")
+const diag = @import("../ast/diagnostic.egg")
+const core = @import("../core/core.egg")
+const diagnostics = @import("../diagnostics/diagnostics.egg")
+const diag_gen = @import("../diagnostics/diagnostics_generated.egg")
+const strings = @import("../go/strings.egg")
+const unicode = @import("../go/unicode.egg")
+const scanner_util = @import("../scanner/utilities.egg")
+const su = @import("../stringutil/util.egg")
+const tspath = @import("../tspath/path.egg")
+
+const FOREGROUND_COLOR_ESCAPE_GREY: str = "\x1b[90m"
+const FOREGROUND_COLOR_ESCAPE_RED: str = "\x1b[91m"
+const FOREGROUND_COLOR_ESCAPE_YELLOW: str = "\x1b[93m"
+const FOREGROUND_COLOR_ESCAPE_BLUE: str = "\x1b[94m"
+const FOREGROUND_COLOR_ESCAPE_CYAN: str = "\x1b[96m"
+
+const GUTTER_STYLE_SEQUENCE: str = "\x1b[7m"
+const GUTTER_SEPARATOR: str = " "
+const RESET_ESCAPE_SEQUENCE: str = "\x1b[0m"
+const ELLIPSIS: str = "..."
+
+const FileId = distinct u32
+const FILE_ID_NONE: FileId = 0
+
+const FileEntry = struct {
+    node_id: ast.NodeId
+    file_name: Buf(u8)
+    text: Buf(u8)
+    line_map: Buf(i64)
+
+    fn free(sink self: FileEntry, a: Allocator) void {
+        a.free(self.file_name)
+        a.free(self.text)
+        a.free(self.line_map)
+    }
+}
+
+const FileTable = struct {
+    files: Buf(FileEntry)
+
+    fn free(sink self: FileTable, a: Allocator) void {
+        a.free(self.files)
+    }
+
+    fn add_file(inout self: FileTable, a: Allocator, node_id: ast.NodeId, file_name: []u8, text: []u8) FileId {
+        const id = @as(FileId, @as(u32, @len(self.files)))
+        a.push(&self.files, FileEntry{
+            .node_id = node_id,
+            .file_name = a.concat(file_name, ""),
+            .text = a.concat(text, ""),
+            .line_map = core.compute_ecma_line_starts(a, text),
+        })
+        return id
+    }
+
+    fn find_by_node(self: FileTable, node_id: ast.NodeId) FileId {
+        if (node_id == ast.NODE_ID_NONE) {
+            return FILE_ID_NONE
+        }
+        var i: i64 = 1
+        while (i < @len(self.files)) {
+            if (self.files[i].node_id == node_id) {
+                return @as(FileId, @as(u32, i))
+            }
+            i = i + 1
+        }
+        return FILE_ID_NONE
+    }
+}
+
+fn new_file_table(a: Allocator) FileTable {
+    var t = FileTable{ .files = .empty }
+    a.push(&t.files, FileEntry{
+        .node_id = ast.NODE_ID_NONE,
+        .file_name = .empty,
+        .text = .empty,
+        .line_map = .empty,
+    })
+    return t
+}
+
+const FormattingOptions = struct {
+    case_sensitivity: tspath.CaseSensitivity
+    current_directory: str
+    new_line: str
+}
+
+fn default_formatting_options(current_directory: str) FormattingOptions {
+    return FormattingOptions{
+        .case_sensitivity = tspath.CASE_SENSITIVE,
+        .current_directory = current_directory,
+        .new_line = "\n",
+    }
+}
+
+const LineAndChar = struct {
+    line: i64
+    character: i64
+}
+
+fn utf16_len(s: []u8) i64 {
+    var count: i64 = 0
+    var i: i64 = 0
+    while (i < @len(s)) {
+        const d = su.decode_rune(s[i..])
+        if (d.r > 0xFFFF) {
+            count = count + 2
+        } else {
+            count = count + 1
+        }
+        i = i + d.size
+    }
+    return count
+}
+
+fn get_ecma_line_and_utf16_char(file: FileEntry, pos: i64) LineAndChar {
+    const line = scanner_util.compute_line_of_position(file.line_map[0..], pos)
+    const line_start = file.line_map[line]
+    var clamped_pos = pos
+    if (clamped_pos < line_start) {
+        clamped_pos = line_start
+    }
+    if (clamped_pos > @len(file.text)) {
+        clamped_pos = @len(file.text)
+    }
+    const ch = utf16_len(file.text[line_start..clamped_pos])
+    return LineAndChar{ .line = line, .character = ch }
+}
+
+fn format_file_name_relative_to(a: Allocator, file_name: []u8, directory: []u8, cs: tspath.CaseSensitivity) Buf(u8) {
+    if (@len(directory) == 0) {
+        return a.concat(file_name, "")
+    }
+    const r1 = tspath.get_root_length(directory)
+    const r2 = tspath.get_root_length(file_name)
+    if (r1 == 0 or r2 == 0 or tspath.compare_paths(a, directory[0..r1], file_name[0..r2], cs) != 0) {
+        return a.concat(file_name, "")
+    }
+    return tspath.get_relative_path_from_directory(a, directory, file_name, cs)
+}
+
+fn diagnostic_prefix(diags: diag.DiagnosticStore, d: diag.DiagnosticId) str {
+    const src = diags.source(d)
+    if (@len(src) != 0) {
+        return src
+    }
+    return "TS"
+}
+
+fn get_category_format(category: diagnostics.Category) str {
+    switch (category) {
+        .error_ => { return FOREGROUND_COLOR_ESCAPE_RED }
+        .warning => { return FOREGROUND_COLOR_ESCAPE_YELLOW }
+        .suggestion => { return FOREGROUND_COLOR_ESCAPE_GREY }
+        .message => { return FOREGROUND_COLOR_ESCAPE_BLUE }
+    }
+}
+
+fn write_with_style_and_reset(a: Allocator, inout out: Buf(u8), text: []u8, style: str) void {
+    a.append_str(&out, style)
+    a.append_str(&out, text)
+    a.append_str(&out, RESET_ESCAPE_SEQUENCE)
+}
+
+fn append_repeat(a: Allocator, inout out: Buf(u8), s: str, n: i64) void {
+    var i: i64 = 0
+    while (i < n) {
+        a.append_str(&out, s)
+        i = i + 1
+    }
+}
+
+fn append_right_aligned(a: Allocator, inout out: Buf(u8), width: i64, text: []u8) void {
+    if (@len(text) < width) {
+        append_repeat(a, &out, " ", width - @len(text))
+    }
+    a.append_str(&out, text)
+}
+
+fn int_decimal_width(v: i64) i64 {
+    var n = v
+    var w: i64 = 1
+    if (n < 0) {
+        w = w + 1
+        n = -n
+    }
+    while (n >= 10) {
+        n = n / 10
+        w = w + 1
+    }
+    return w
+}
+
+fn trim_right_unicode_space(s: []u8) []u8 from s {
+    const end = @len(s)
+    var i: i64 = 0
+    var last_non_space_end: i64 = 0
+    while (i < end) {
+        const d = su.decode_rune(s[i..])
+        if (!unicode.is_space(d.r)) {
+            last_non_space_end = i + d.size
+        }
+        i = i + d.size
+    }
+    return s[0..last_non_space_end]
+}
+
+fn replace_tabs_with_spaces(a: Allocator, s: []u8) Buf(u8) {
+    var out: Buf(u8) = .empty
+    var i: i64 = 0
+    while (i < @len(s)) {
+        if (s[i] == '\t') {
+            a.push(&out, ' ')
+        } else {
+            a.push(&out, s[i])
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn write_location(a: Allocator, inout out: Buf(u8), file: FileEntry, pos: i64, opts: FormattingOptions) void {
+    const lc = get_ecma_line_and_utf16_char(file, pos)
+    const rel = format_file_name_relative_to(a, file.file_name, opts.current_directory, opts.case_sensitivity)
+    defer a.free(rel)
+    write_with_style_and_reset(a, &out, rel, FOREGROUND_COLOR_ESCAPE_CYAN)
+    a.append_str(&out, ":")
+    var num_buf: Buf(u8) = .empty
+    defer a.free(num_buf)
+    a.append_int(&num_buf, lc.line + 1)
+    write_with_style_and_reset(a, &out, num_buf, FOREGROUND_COLOR_ESCAPE_YELLOW)
+    a.append_str(&out, ":")
+    a.resize(&num_buf, 0, 0)
+    a.append_int(&num_buf, lc.character + 1)
+    write_with_style_and_reset(a, &out, num_buf, FOREGROUND_COLOR_ESCAPE_YELLOW)
+}
+
+fn write_code_snippet(a: Allocator, inout out: Buf(u8), file: FileEntry, start: i64, length: i64, squiggle_color: str, indent: str, opts: FormattingOptions) void {
+    const first_lc = get_ecma_line_and_utf16_char(file, start)
+    const last_lc = get_ecma_line_and_utf16_char(file, start + length)
+    const first_line = first_lc.line
+    const first_char = first_lc.character
+    const last_line = last_lc.line
+    var last_char = last_lc.character
+    if (length == 0) {
+        last_char = last_char + 1
+    }
+
+    const last_line_of_file = scanner_util.compute_line_of_position(file.line_map[0..], @len(file.text))
+    const has_more_than_five = last_line - first_line >= 4
+    var gutter_width = int_decimal_width(last_line + 1)
+    if (has_more_than_five and gutter_width < @len(ELLIPSIS)) {
+        gutter_width = @len(ELLIPSIS)
+    }
+
+    var num_buf: Buf(u8) = .empty
+    defer a.free(num_buf)
+
+    var i = first_line
+    while (i <= last_line) {
+        a.append_str(&out, opts.new_line)
+
+        if (has_more_than_five and first_line + 1 < i and i < last_line - 1) {
+            a.append_str(&out, indent)
+            a.append_str(&out, GUTTER_STYLE_SEQUENCE)
+            append_right_aligned(a, &out, gutter_width, ELLIPSIS)
+            a.append_str(&out, RESET_ESCAPE_SEQUENCE)
+            a.append_str(&out, GUTTER_SEPARATOR)
+            a.append_str(&out, opts.new_line)
+            i = last_line - 1
+        }
+
+        const line_start = file.line_map[i]
+        const line_end = if (i < last_line_of_file) file.line_map[i + 1] else @len(file.text)
+        const trimmed = trim_right_unicode_space(file.text[line_start..line_end])
+        const line_content = replace_tabs_with_spaces(a, trimmed)
+        defer a.free(line_content)
+
+        // Gutter + line content
+        a.append_str(&out, indent)
+        a.append_str(&out, GUTTER_STYLE_SEQUENCE)
+        a.resize(&num_buf, 0, 0)
+        a.append_int(&num_buf, i + 1)
+        append_right_aligned(a, &out, gutter_width, num_buf)
+        a.append_str(&out, RESET_ESCAPE_SEQUENCE)
+        a.append_str(&out, GUTTER_SEPARATOR)
+        a.append_str(&out, line_content)
+        a.append_str(&out, opts.new_line)
+
+        // Gutter + squiggle line
+        a.append_str(&out, indent)
+        a.append_str(&out, GUTTER_STYLE_SEQUENCE)
+        append_repeat(a, &out, " ", gutter_width)
+        a.append_str(&out, RESET_ESCAPE_SEQUENCE)
+        a.append_str(&out, GUTTER_SEPARATOR)
+        a.append_str(&out, squiggle_color)
+        if (i == first_line) {
+            const last_char_for_line = if (i == last_line) last_char else utf16_len(line_content)
+            append_repeat(a, &out, " ", first_char)
+            if (last_char_for_line > first_char) {
+                append_repeat(a, &out, "~", last_char_for_line - first_char)
+            }
+        } else if (i == last_line) {
+            append_repeat(a, &out, "~", last_char)
+        } else {
+            append_repeat(a, &out, "~", utf16_len(line_content))
+        }
+        a.append_str(&out, RESET_ESCAPE_SEQUENCE)
+
+        i = i + 1
+    }
+}
+
+fn flatten_diagnostic_message_chain(a: Allocator, inout out: Buf(u8), diags: diag.DiagnosticStore, chain: diag.DiagnosticId, new_line: str, level: i64) void {
+    a.append_str(&out, new_line)
+    append_repeat(a, &out, "  ", level)
+    const loc = diags.localize(a, chain)
+    a.append_str(&out, loc)
+    a.free(loc)
+    const children = diags.message_chain(chain)
+    var i: i64 = 0
+    while (i < @len(children)) {
+        flatten_diagnostic_message_chain(a, &out, diags, children[i], new_line, level + 1)
+        i = i + 1
+    }
+}
+
+fn write_flattened_diagnostic_message(a: Allocator, inout out: Buf(u8), diags: diag.DiagnosticStore, d: diag.DiagnosticId, new_line: str) void {
+    const loc = diags.localize(a, d)
+    a.append_str(&out, loc)
+    a.free(loc)
+    const chains = diags.message_chain(d)
+    var i: i64 = 0
+    while (i < @len(chains)) {
+        flatten_diagnostic_message_chain(a, &out, diags, chains[i], new_line, 1)
+        i = i + 1
+    }
+}
+
+fn flatten_diagnostic_message(a: Allocator, diags: diag.DiagnosticStore, d: diag.DiagnosticId, new_line: str) Buf(u8) {
+    var out: Buf(u8) = .empty
+    write_flattened_diagnostic_message(a, &out, diags, d, new_line)
+    return out
+}
+
+fn format_diagnostic_with_color_and_context(a: Allocator, inout out: Buf(u8), diags: diag.DiagnosticStore, files: FileTable, d: diag.DiagnosticId, opts: FormattingOptions) void {
+    const fid = files.find_by_node(diags.file(d))
+    if (fid != FILE_ID_NONE) {
+        const fi = @as(i64, @as(u32, fid))
+        write_location(a, &out, files.files[fi], diags.pos(d), opts)
+        a.append_str(&out, " - ")
+    }
+
+    const cat = diags.category(d)
+    write_with_style_and_reset(a, &out, diagnostics.category_name(cat), get_category_format(cat))
+    a.append_str(&out, FOREGROUND_COLOR_ESCAPE_GREY)
+    a.append_str(&out, " ")
+    a.append_str(&out, diagnostic_prefix(diags, d))
+    a.append_int(&out, @as(i64, diags.code(d)))
+    a.append_str(&out, ": ")
+    a.append_str(&out, RESET_ESCAPE_SEQUENCE)
+    write_flattened_diagnostic_message(a, &out, diags, d, opts.new_line)
+
+    if (fid != FILE_ID_NONE and diags.code(d) != diag_gen.FILE_APPEARS_TO_BE_BINARY.code()) {
+        const fi = @as(i64, @as(u32, fid))
+        a.append_str(&out, opts.new_line)
+        write_code_snippet(a, &out, files.files[fi], diags.pos(d), diags.len(d), get_category_format(cat), "", opts)
+        a.append_str(&out, opts.new_line)
+    }
+
+    const related = diags.related_information(d)
+    var i: i64 = 0
+    while (i < @len(related)) {
+        const rd = related[i]
+        const rfid = files.find_by_node(diags.file(rd))
+        if (rfid != FILE_ID_NONE) {
+            const rfi = @as(i64, @as(u32, rfid))
+            a.append_str(&out, opts.new_line)
+            a.append_str(&out, "  ")
+            write_location(a, &out, files.files[rfi], diags.pos(rd), opts)
+            a.append_str(&out, " - ")
+            write_flattened_diagnostic_message(a, &out, diags, rd, opts.new_line)
+            write_code_snippet(a, &out, files.files[rfi], diags.pos(rd), diags.len(rd), FOREGROUND_COLOR_ESCAPE_CYAN, "    ", opts)
+        }
+        a.append_str(&out, opts.new_line)
+        i = i + 1
+    }
+}
+
+fn format_diagnostics_with_color_and_context(a: Allocator, inout out: Buf(u8), diags: diag.DiagnosticStore, files: FileTable, diag_ids: []diag.DiagnosticId, opts: FormattingOptions) void {
+    var i: i64 = 0
+    while (i < @len(diag_ids)) {
+        if (i > 0) {
+            a.append_str(&out, opts.new_line)
+        }
+        format_diagnostic_with_color_and_context(a, &out, diags, files, diag_ids[i], opts)
+        i = i + 1
+    }
+}
+
+fn write_format_diagnostic(a: Allocator, inout out: Buf(u8), diags: diag.DiagnosticStore, files: FileTable, d: diag.DiagnosticId, opts: FormattingOptions) void {
+    const fid = files.find_by_node(diags.file(d))
+    if (fid != FILE_ID_NONE) {
+        const fi = @as(i64, @as(u32, fid))
+        const lc = get_ecma_line_and_utf16_char(files.files[fi], diags.pos(d))
+        const rel = format_file_name_relative_to(a, files.files[fi].file_name, opts.current_directory, opts.case_sensitivity)
+        a.append_str(&out, rel)
+        a.free(rel)
+        a.append_str(&out, "(")
+        a.append_int(&out, lc.line + 1)
+        a.append_str(&out, ",")
+        a.append_int(&out, lc.character + 1)
+        a.append_str(&out, "): ")
+    }
+    a.append_str(&out, diagnostics.category_name(diags.category(d)))
+    a.append_str(&out, " ")
+    a.append_str(&out, diagnostic_prefix(diags, d))
+    a.append_int(&out, @as(i64, diags.code(d)))
+    a.append_str(&out, ": ")
+    write_flattened_diagnostic_message(a, &out, diags, d, opts.new_line)
+    a.append_str(&out, opts.new_line)
+}
+
+fn write_format_diagnostics(a: Allocator, inout out: Buf(u8), diags: diag.DiagnosticStore, files: FileTable, diag_ids: []diag.DiagnosticId, opts: FormattingOptions) void {
+    var i: i64 = 0
+    while (i < @len(diag_ids)) {
+        write_format_diagnostic(a, &out, diags, files, diag_ids[i], opts)
+        i = i + 1
+    }
+}
+
+fn pretty_path_for_file_error(a: Allocator, file: FileEntry, first_pos: i64, opts: FormattingOptions) Buf(u8) {
+    const line = scanner_util.compute_line_of_position(file.line_map[0..], first_pos)
+    const rel = format_file_name_relative_to(a, file.file_name, opts.current_directory, opts.case_sensitivity)
+    defer a.free(rel)
+    var out: Buf(u8) = .empty
+    a.append_str(&out, rel)
+    a.append_str(&out, FOREGROUND_COLOR_ESCAPE_GREY)
+    a.append_str(&out, ":")
+    a.append_int(&out, line + 1)
+    a.append_str(&out, RESET_ESCAPE_SEQUENCE)
+    return out
+}
+
+const FileErrorGroup = struct {
+    fid: FileId
+    count: i64
+    first_pos: i64
+}
+
+fn write_error_summary_text(a: Allocator, inout out: Buf(u8), diags: diag.DiagnosticStore, files: FileTable, diag_ids: []diag.DiagnosticId, opts: FormattingOptions) void {
+    var total_errors: i64 = 0
+    var global_errors: i64 = 0
+    var groups: Buf(FileErrorGroup) = .empty
+    defer a.free(groups)
+
+    var i: i64 = 0
+    while (i < @len(diag_ids)) {
+        const d = diag_ids[i]
+        if (diags.category(d) != .error_) {
+            i = i + 1
+            continue
+        }
+        total_errors = total_errors + 1
+        const fid = files.find_by_node(diags.file(d))
+        if (fid == FILE_ID_NONE) {
+            global_errors = global_errors + 1
+        } else {
+            var found: i64 = -1
+            var g: i64 = 0
+            while (g < @len(groups)) {
+                if (groups[g].fid == fid) {
+                    found = g
+                    break
+                }
+                g = g + 1
+            }
+            if (found >= 0) {
+                groups[found].count = groups[found].count + 1
+            } else {
+                a.push(&groups, FileErrorGroup{
+                    .fid = fid,
+                    .count = 1,
+                    .first_pos = diags.pos(d),
+                })
+            }
+        }
+        i = i + 1
+    }
+
+    if (total_errors == 0) {
+        return
+    }
+
+    // Sort groups by file_name ascending (matches Go FileName().Compare).
+    var si: i64 = 1
+    while (si < @len(groups)) {
+        var sj = si
+        while (sj > 0 and strings.compare(
+            files.files[@as(i64, @as(u32, groups[sj - 1].fid))].file_name,
+            files.files[@as(i64, @as(u32, groups[sj].fid))].file_name,
+        ) > 0) {
+            const tmp = groups[sj - 1]
+            groups[sj - 1] = groups[sj]
+            groups[sj] = tmp
+            sj = sj - 1
+        }
+        si = si + 1
+    }
+
+    var first_pretty: Buf(u8) = .empty
+    defer a.free(first_pretty)
+    if (@len(groups) > 0) {
+        const fi = @as(i64, @as(u32, groups[0].fid))
+        const p = pretty_path_for_file_error(a, files.files[fi], groups[0].first_pos, opts)
+        a.free(@replace(&first_pretty, p))
+    }
+
+    const num_files = @len(groups)
+    var msg: Buf(u8) = .empty
+    defer a.free(msg)
+    const no_args = [_]str{ "" }
+    if (total_errors == 1) {
+        if (global_errors > 0 or @len(first_pretty) == 0) {
+            a.free(@replace(&msg, diag_gen.FOUND_1_ERROR.localize(a, no_args[0..0])))
+        } else {
+            const fp_s = a.leak(first_pretty)
+            a.free(@replace(&msg, diag_gen.FOUND_1_ERROR_IN_0.localize(a, [_]str{ fp_s }[0..])))
+        }
+    } else if (num_files == 0) {
+        var nb: Buf(u8) = .empty
+        a.append_int(&nb, total_errors)
+        const ns = a.leak(nb)
+        a.free(nb)
+        a.free(@replace(&msg, diag_gen.FOUND_0_ERRORS.localize(a, [_]str{ ns }[0..])))
+    } else if (num_files == 1) {
+        var nb: Buf(u8) = .empty
+        a.append_int(&nb, total_errors)
+        const ns = a.leak(nb)
+        a.free(nb)
+        const fp_s = a.leak(first_pretty)
+        a.free(@replace(&msg, diag_gen.FOUND_0_ERRORS_IN_THE_SAME_FILE_STARTING_AT_COLON_1.localize(a, [_]str{ ns, fp_s }[0..])))
+    } else {
+        var nb1: Buf(u8) = .empty
+        a.append_int(&nb1, total_errors)
+        const ns1 = a.leak(nb1)
+        a.free(nb1)
+        var nb2: Buf(u8) = .empty
+        a.append_int(&nb2, num_files)
+        const ns2 = a.leak(nb2)
+        a.free(nb2)
+        a.free(@replace(&msg, diag_gen.FOUND_0_ERRORS_IN_1_FILES.localize(a, [_]str{ ns1, ns2 }[0..])))
+    }
+
+    a.append_str(&out, opts.new_line)
+    a.append_str(&out, msg)
+    a.append_str(&out, opts.new_line)
+    a.append_str(&out, opts.new_line)
+
+    if (num_files > 1) {
+        var max_errors: i64 = 0
+        var gi: i64 = 0
+        while (gi < num_files) {
+            if (groups[gi].count > max_errors) {
+                max_errors = groups[gi].count
+            }
+            gi = gi + 1
+        }
+        const header_row = diag_gen.ERRORS_FILES.localize(a, no_args[0..0])
+        defer a.free(header_row)
+        const sp = strings.index(header_row, " ")
+        const left_col_len = if (sp >= 0) sp else @len(header_row)
+        const max_err_len = int_decimal_width(max_errors)
+        const left_pad_goal = if (left_col_len > max_err_len) left_col_len else max_err_len
+        const header_pad = if (max_err_len > left_col_len) max_err_len - left_col_len else 0
+
+        append_repeat(a, &out, " ", header_pad)
+        a.append_str(&out, header_row)
+        a.append_str(&out, opts.new_line)
+
+        var cbuf: Buf(u8) = .empty
+        defer a.free(cbuf)
+        gi = 0
+        while (gi < num_files) {
+            a.resize(&cbuf, 0, 0)
+            a.append_int(&cbuf, groups[gi].count)
+            append_right_aligned(a, &out, left_pad_goal, cbuf)
+            a.append_str(&out, "  ")
+            const fi = @as(i64, @as(u32, groups[gi].fid))
+            const pp = pretty_path_for_file_error(a, files.files[fi], groups[gi].first_pos, opts)
+            a.append_str(&out, pp)
+            a.free(pp)
+            a.append_str(&out, opts.new_line)
+            gi = gi + 1
+        }
+        a.append_str(&out, opts.new_line)
+    }
+}
+
+fn format_diagnostics_status_with_color_and_time(a: Allocator, inout out: Buf(u8), time: []u8, diags: diag.DiagnosticStore, d: diag.DiagnosticId, opts: FormattingOptions) void {
+    a.append_str(&out, "[")
+    write_with_style_and_reset(a, &out, time, FOREGROUND_COLOR_ESCAPE_GREY)
+    a.append_str(&out, "] ")
+    write_flattened_diagnostic_message(a, &out, diags, d, opts.new_line)
+}
+
+fn format_diagnostics_status_and_time(a: Allocator, inout out: Buf(u8), time: []u8, diags: diag.DiagnosticStore, d: diag.DiagnosticId, opts: FormattingOptions) void {
+    a.append_str(&out, time)
+    a.append_str(&out, " - ")
+    write_flattened_diagnostic_message(a, &out, diags, d, opts.new_line)
+}
+
+fn try_clear_screen(a: Allocator, inout out: Buf(u8), diags: diag.DiagnosticStore, d: diag.DiagnosticId, preserve_watch_output: bool, extended_diagnostics: bool, diagnostics_flag: bool) bool {
+    const code = diags.code(d)
+    if (!preserve_watch_output and !extended_diagnostics and !diagnostics_flag and
+        (code == diag_gen.STARTING_COMPILATION_IN_WATCH_MODE.code() or
+            code == diag_gen.FILE_CHANGE_DETECTED_STARTING_INCREMENTAL_COMPILATION.code())) {
+        a.append_str(&out, "\x1b[2J\x1b[3J\x1b[H")
+        return true
+    }
+    return false
+}

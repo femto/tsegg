@@ -1,0 +1,65 @@
+=== WriteFormatDiagnostics
+src/a.ts(1,13): error TS2322: Type 'string' is not assignable to type 'number'.
+  ';' expected.
+    Identifier expected.
+error TS2318: Cannot find global type 'Array'.
+=== FormatDiagnosticsWithColorAndContext
+\e[96msrc/a.ts\e[0m:\e[93m1\e[0m:\e[93m13\e[0m - \e[91merror\e[0m\e[90m TS2322: \e[0mType 'string' is not assignable to type 'number'.
+  ';' expected.
+    Identifier expected.
+
+\e[7m1\e[0m  const x = "😀";
+\e[7m \e[0m \e[91m            ~~\e[0m
+
+  \e[96msrc/b.ts\e[0m:\e[93m1\e[0m:\e[93m14\e[0m - Identifier expected.
+    \e[7m1\e[0m export const z = 1;
+    \e[7m \e[0m \e[96m             ~\e[0m
+
+\e[96msrc/a.ts\e[0m:\e[93m2\e[0m:\e[93m17\e[0m - \e[91merror\e[0m\e[90m TS1005: \e[0m';' expected.
+
+\e[7m2\e[0m const y: number = bad;
+\e[7m \e[0m \e[91m                ~\e[0m
+
+\e[96msrc/a.ts\e[0m:\e[93m1\e[0m:\e[93m17\e[0m - \e[91merror\e[0m\e[90m TS1012: \e[0mUnexpected token.
+
+\e[7m  1\e[0m  const x = "😀";
+\e[7m   \e[0m \e[91m                \e[0m
+\e[7m  2\e[0m const y: number = bad;
+\e[7m   \e[0m \e[91m~~~~~~~~~~~~~~~~~~~~~~\e[0m
+\e[7m...\e[0m 
+\e[7m  6\e[0m line6
+\e[7m   \e[0m \e[91m~~~~~\e[0m
+\e[7m  7\e[0m line7
+\e[7m   \e[0m \e[91m~~~~\e[0m
+
+\e[96msrc/b.ts\e[0m:\e[93m1\e[0m:\e[93m1\e[0m - \e[91merror\e[0m\e[90m TS1490: \e[0mFile appears to be binary.
+\e[96msrc/b.ts\e[0m:\e[93m1\e[0m:\e[93m1\e[0m - \e[93mwarning\e[0m\e[90m TS1003: \e[0mIdentifier expected.
+
+\e[7m1\e[0m export const z = 1;
+\e[7m \e[0m \e[93m~~~~~~\e[0m
+=== WriteErrorSummaryText (0 errors)
+len=0
+=== WriteErrorSummaryText (1 global)
+
+Found 1 error.
+
+=== WriteErrorSummaryText (1 file)
+
+Found 1 error in src/a.ts\e[90m:2\e[0m
+
+=== WriteErrorSummaryText (2 in 1 file)
+
+Found 2 errors in the same file, starting at: src/a.ts\e[90m:1\e[0m
+
+=== WriteErrorSummaryText (multi-file)
+
+Found 3 errors in 2 files.
+
+Errors  Files
+     2  src/a.ts\e[90m:1\e[0m
+     1  src/b.ts\e[90m:1\e[0m
+
+=== Status & TryClearScreen
+[\e[90m12:00:00\e[0m] Starting compilation in watch mode...
+12:00:00 - Starting compilation in watch mode...
+cleared=true out="\\e[2J\\e[3J\\e[H"

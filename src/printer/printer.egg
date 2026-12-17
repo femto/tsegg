@@ -1,0 +1,1332 @@
+// Port of tsc/internal/printer/printer.go (core JS/ESNext AST printing).
+uses alloc
+
+const ast = @import("../ast/ast_generated.egg")
+const kind_gen = @import("../ast/kind_generated.egg")
+const nf = @import("../ast/nodeflags.egg")
+const tf = @import("../ast/tokenflags.egg")
+const tokens = @import("../scanner/tokens.egg")
+const strings = @import("../go/strings.egg")
+const tw = @import("textwriter.egg")
+
+const PrinterOptions = struct {
+    remove_comments: bool
+    new_line: str
+    omit_trailing_semicolon: bool
+    indent_size: i64
+}
+
+fn default_printer_options() PrinterOptions {
+    return PrinterOptions{
+        .remove_comments = true,
+        .new_line = "\n",
+        .omit_trailing_semicolon = false,
+        .indent_size = tw.DEFAULT_INDENT_SIZE,
+    }
+}
+
+const Printer = struct {
+    options: PrinterOptions
+    writer: tw.TextWriter
+
+    fn free(sink self: Printer, a: Allocator) void {
+        self.writer.free(a)
+    }
+
+    fn emit_source_file(inout self: Printer, a: Allocator, f: ast.AstStore, sf_id: ast.NodeId) Buf(u8) {
+        self.writer.clear(a)
+        const sf = f.source_file(sf_id)
+        const stmts = f.node_list_nodes(sf.statements)
+        var i: i64 = 0
+        while (i < @len(stmts)) {
+            if (i > 0) {
+                self.writer.write_line(a)
+            }
+            self.emit_statement(a, f, stmts[i])
+            i = i + 1
+        }
+        if (@len(stmts) > 0) {
+            self.writer.write_line(a)
+        }
+        return a.concat(self.writer.text(), "")
+    }
+
+    fn emit_node(inout self: Printer, a: Allocator, f: ast.AstStore, n: ast.NodeId) Buf(u8) {
+        self.writer.clear(a)
+        self.emit(a, f, n)
+        return a.concat(self.writer.text(), "")
+    }
+
+    fn write_trailing_semicolon(inout self: Printer, a: Allocator) void {
+        if (!self.options.omit_trailing_semicolon) {
+            self.writer.write_trailing_semicolon(a, ";")
+        }
+    }
+
+    fn write_space(inout self: Printer, a: Allocator) void {
+        self.writer.write_space(a, " ")
+    }
+
+    fn write_token(inout self: Printer, a: Allocator, k: kind_gen.Kind) void {
+        self.writer.write_punctuation(a, tokens.token_to_string(k))
+    }
+
+    fn write_keyword_token(inout self: Printer, a: Allocator, k: kind_gen.Kind) void {
+        self.writer.write_keyword(a, tokens.token_to_string(k))
+    }
+
+    fn emit(inout self: Printer, a: Allocator, f: ast.AstStore, n: ast.NodeId) void {
+        if (n == ast.NODE_ID_NONE) {
+            return
+        }
+        const k = f.kind(n)
+        switch (k) {
+            // Literals & Identifiers
+            kind_gen.KIND_IDENTIFIER => {
+                self.writer.write(a, f.identifier(n).text)
+            }
+            kind_gen.KIND_PRIVATE_IDENTIFIER => {
+                self.writer.write(a, f.private_identifier(n).text)
+            }
+            kind_gen.KIND_NUMERIC_LITERAL => {
+                self.writer.write_literal(a, f.numeric_literal(n).text)
+            }
+            kind_gen.KIND_BIG_INT_LITERAL => {
+                self.writer.write_literal(a, f.big_int_literal(n).text)
+            }
+            kind_gen.KIND_STRING_LITERAL => {
+                self.emit_string_literal(a, f, n)
+            }
+            kind_gen.KIND_REGULAR_EXPRESSION_LITERAL => {
+                self.writer.write_literal(a, f.regular_expression_literal(n).text)
+            }
+            kind_gen.KIND_NO_SUBSTITUTION_TEMPLATE_LITERAL => {
+                self.emit_no_sub_template(a, f, n)
+            }
+            kind_gen.KIND_TEMPLATE_HEAD => {
+                self.emit_template_part(a, f.template_head(n).raw_text, f.template_head(n).text, "`", "${")
+            }
+            kind_gen.KIND_TEMPLATE_MIDDLE => {
+                self.emit_template_part(a, f.template_middle(n).raw_text, f.template_middle(n).text, "}", "${")
+            }
+            kind_gen.KIND_TEMPLATE_TAIL => {
+                self.emit_template_part(a, f.template_tail(n).raw_text, f.template_tail(n).text, "}", "`")
+            }
+            kind_gen.KIND_THIS_KEYWORD, kind_gen.KIND_SUPER_KEYWORD, kind_gen.KIND_NULL_KEYWORD, kind_gen.KIND_TRUE_KEYWORD, kind_gen.KIND_FALSE_KEYWORD, kind_gen.KIND_IMPORT_KEYWORD => {
+                self.write_keyword_token(a, k)
+            }
+
+            // Expressions
+            kind_gen.KIND_ARRAY_LITERAL_EXPRESSION => { self.emit_array_literal(a, f, n) }
+            kind_gen.KIND_OBJECT_LITERAL_EXPRESSION => { self.emit_object_literal(a, f, n) }
+            kind_gen.KIND_PROPERTY_ACCESS_EXPRESSION => { self.emit_property_access(a, f, n) }
+            kind_gen.KIND_ELEMENT_ACCESS_EXPRESSION => { self.emit_element_access(a, f, n) }
+            kind_gen.KIND_CALL_EXPRESSION => { self.emit_call_expression(a, f, n) }
+            kind_gen.KIND_NEW_EXPRESSION => { self.emit_new_expression(a, f, n) }
+            kind_gen.KIND_TAGGED_TEMPLATE_EXPRESSION => { self.emit_tagged_template(a, f, n) }
+            kind_gen.KIND_PARENTHESIZED_EXPRESSION => { self.emit_parenthesized(a, f, n) }
+            kind_gen.KIND_FUNCTION_EXPRESSION => { self.emit_function_expression(a, f, n) }
+            kind_gen.KIND_ARROW_FUNCTION => { self.emit_arrow_function(a, f, n) }
+            kind_gen.KIND_DELETE_EXPRESSION => {
+                self.writer.write_keyword(a, "delete")
+                self.write_space(a)
+                self.emit(a, f, f.delete_expression(n).expression)
+            }
+            kind_gen.KIND_TYPE_OF_EXPRESSION => {
+                self.writer.write_keyword(a, "typeof")
+                self.write_space(a)
+                self.emit(a, f, f.type_of_expression(n).expression)
+            }
+            kind_gen.KIND_VOID_EXPRESSION => {
+                self.writer.write_keyword(a, "void")
+                self.write_space(a)
+                self.emit(a, f, f.void_expression(n).expression)
+            }
+            kind_gen.KIND_AWAIT_EXPRESSION => {
+                self.writer.write_keyword(a, "await")
+                self.write_space(a)
+                self.emit(a, f, f.await_expression(n).expression)
+            }
+            kind_gen.KIND_PREFIX_UNARY_EXPRESSION => { self.emit_prefix_unary(a, f, n) }
+            kind_gen.KIND_POSTFIX_UNARY_EXPRESSION => { self.emit_postfix_unary(a, f, n) }
+            kind_gen.KIND_BINARY_EXPRESSION => { self.emit_binary_expression(a, f, n) }
+            kind_gen.KIND_CONDITIONAL_EXPRESSION => { self.emit_conditional_expression(a, f, n) }
+            kind_gen.KIND_TEMPLATE_EXPRESSION => { self.emit_template_expression(a, f, n) }
+            kind_gen.KIND_YIELD_EXPRESSION => { self.emit_yield_expression(a, f, n) }
+            kind_gen.KIND_SPREAD_ELEMENT => {
+                self.writer.write_punctuation(a, "...")
+                self.emit(a, f, f.spread_element(n).expression)
+            }
+            kind_gen.KIND_CLASS_EXPRESSION => { self.emit_class_expression(a, f, n) }
+            kind_gen.KIND_OMITTED_EXPRESSION => {}
+            kind_gen.KIND_META_PROPERTY => {
+                const mp = f.meta_property(n)
+                self.write_keyword_token(a, mp.keyword_token)
+                self.writer.write_punctuation(a, ".")
+                self.emit(a, f, mp.name)
+            }
+            kind_gen.KIND_COMPUTED_PROPERTY_NAME => {
+                self.writer.write_punctuation(a, "[")
+                self.emit(a, f, f.computed_property_name(n).expression)
+                self.writer.write_punctuation(a, "]")
+            }
+            kind_gen.KIND_PROPERTY_ASSIGNMENT => { self.emit_property_assignment(a, f, n) }
+            kind_gen.KIND_SHORTHAND_PROPERTY_ASSIGNMENT => { self.emit_shorthand_property_assignment(a, f, n) }
+            kind_gen.KIND_SPREAD_ASSIGNMENT => {
+                self.writer.write_punctuation(a, "...")
+                self.emit(a, f, f.spread_assignment(n).expression)
+            }
+
+            // Binding patterns
+            kind_gen.KIND_OBJECT_BINDING_PATTERN => { self.emit_object_binding_pattern(a, f, n) }
+            kind_gen.KIND_ARRAY_BINDING_PATTERN => { self.emit_array_binding_pattern(a, f, n) }
+            kind_gen.KIND_BINDING_ELEMENT => { self.emit_binding_element(a, f, n) }
+
+            // Statements & Declarations
+            kind_gen.KIND_BLOCK, kind_gen.KIND_EMPTY_STATEMENT, kind_gen.KIND_VARIABLE_STATEMENT, kind_gen.KIND_EXPRESSION_STATEMENT,
+            kind_gen.KIND_IF_STATEMENT, kind_gen.KIND_DO_STATEMENT, kind_gen.KIND_WHILE_STATEMENT, kind_gen.KIND_FOR_STATEMENT,
+            kind_gen.KIND_FOR_IN_STATEMENT, kind_gen.KIND_FOR_OF_STATEMENT, kind_gen.KIND_CONTINUE_STATEMENT, kind_gen.KIND_BREAK_STATEMENT,
+            kind_gen.KIND_RETURN_STATEMENT, kind_gen.KIND_WITH_STATEMENT, kind_gen.KIND_SWITCH_STATEMENT, kind_gen.KIND_LABELED_STATEMENT,
+            kind_gen.KIND_THROW_STATEMENT, kind_gen.KIND_TRY_STATEMENT, kind_gen.KIND_DEBUGGER_STATEMENT,
+            kind_gen.KIND_FUNCTION_DECLARATION, kind_gen.KIND_CLASS_DECLARATION,
+            kind_gen.KIND_IMPORT_DECLARATION, kind_gen.KIND_EXPORT_DECLARATION, kind_gen.KIND_EXPORT_ASSIGNMENT => {
+                self.emit_statement(a, f, n)
+            }
+            kind_gen.KIND_VARIABLE_DECLARATION_LIST => { self.emit_variable_declaration_list(a, f, n) }
+            kind_gen.KIND_VARIABLE_DECLARATION => { self.emit_variable_declaration(a, f, n) }
+            kind_gen.KIND_PARAMETER => { self.emit_parameter(a, f, n) }
+            kind_gen.KIND_METHOD_DECLARATION => { self.emit_method_declaration(a, f, n) }
+            kind_gen.KIND_CONSTRUCTOR => { self.emit_constructor(a, f, n) }
+            kind_gen.KIND_GET_ACCESSOR => { self.emit_get_accessor(a, f, n) }
+            kind_gen.KIND_SET_ACCESSOR => { self.emit_set_accessor(a, f, n) }
+            kind_gen.KIND_PROPERTY_DECLARATION => { self.emit_property_declaration(a, f, n) }
+            kind_gen.KIND_CLASS_STATIC_BLOCK_DECLARATION => { self.emit_class_static_block(a, f, n) }
+            kind_gen.KIND_SEMICOLON_CLASS_ELEMENT => { self.writer.write_punctuation(a, ";") }
+            else => {
+                // Fallback for simple keyword/token nodes
+                const s = tokens.token_to_string(k)
+                if (@len(s) != 0) {
+                    self.writer.write(a, s)
+                }
+            }
+        }
+    }
+
+    fn emit_string_literal(inout self: Printer, a: Allocator, f: ast.AstStore, n: ast.NodeId) void {
+        const sl = f.string_literal(n)
+        const single_quote = (@as(u32, sl.token_flags) & @as(u32, tf.TOKEN_FLAGS_SINGLE_QUOTE)) != 0
+        const q: u8 = if (single_quote) '\'' else '"'
+        const hex = "0123456789ABCDEF"
+        var out: Buf(u8) = .empty
+        defer a.free(out)
+        a.push(&out, q)
+        var i: i64 = 0
+        while (i < @len(sl.text)) {
+            const c = sl.text[i]
+            if (c == q) {
+                a.push(&out, '\\')
+                a.push(&out, q)
+                i = i + 1
+            } else if (c == '\\') {
+                a.append_str(&out, "\\\\")
+                i = i + 1
+            } else if (c == 0) {
+                a.append_str(&out, "\\0")
+                i = i + 1
+            } else if (c == 0x08) {
+                a.append_str(&out, "\\b")
+                i = i + 1
+            } else if (c == '\t') {
+                a.append_str(&out, "\\t")
+                i = i + 1
+            } else if (c == '\n') {
+                a.append_str(&out, "\\n")
+                i = i + 1
+            } else if (c == 0x0B) {
+                a.append_str(&out, "\\v")
+                i = i + 1
+            } else if (c == 0x0C) {
+                a.append_str(&out, "\\f")
+                i = i + 1
+            } else if (c == '\r') {
+                a.append_str(&out, "\\r")
+                i = i + 1
+            } else if (c < 0x20) {
+                a.append_str(&out, "\\u00")
+                a.push(&out, hex[@as(i64, c >> 4)])
+                a.push(&out, hex[@as(i64, c & 0x0F)])
+                i = i + 1
+            } else if (c == 0xE2 and i + 2 < @len(sl.text) and sl.text[i + 1] == 0x80 and sl.text[i + 2] == 0xA8) {
+                a.append_str(&out, "\\u2028")
+                i = i + 3
+            } else if (c == 0xE2 and i + 2 < @len(sl.text) and sl.text[i + 1] == 0x80 and sl.text[i + 2] == 0xA9) {
+                a.append_str(&out, "\\u2029")
+                i = i + 3
+            } else {
+                a.push(&out, c)
+                i = i + 1
+            }
+        }
+        a.push(&out, q)
+        self.writer.write_string_literal(a, out)
+    }
+
+    fn emit_no_sub_template(inout self: Printer, a: Allocator, f: ast.AstStore, n: ast.NodeId) void {
+        const d = f.no_substitution_template_literal(n)
+        self.emit_template_part(a, d.raw_text, d.text, "`", "`")
+    }
+
+    fn emit_template_part(inout self: Printer, a: Allocator, raw_text: str, text: str, open: str, close: str) void {
+        self.writer.write_literal(a, open)
+        if (@len(raw_text) != 0) {
+            self.writer.write_literal(a, raw_text)
+        } else {
+            var escaped: Buf(u8) = .empty
+            defer a.free(escaped)
+            var i: i64 = 0
+            while (i < @len(text)) {
+                const c = text[i]
+                if (c == '`') {
+                    a.append_str(&escaped, "\\`")
+                } else if (c == '\\') {
+                    a.append_str(&escaped, "\\\\")
+                } else if (c == '$' and i + 1 < @len(text) and text[i + 1] == '{') {
+                    a.append_str(&escaped, "\\$")
+                } else if (c == '\r') {
+                    a.append_str(&escaped, "\\r")
+                } else {
+                    a.push(&escaped, c)
+                }
+                i = i + 1
+            }
+            self.writer.write_literal(a, escaped)
+        }
+        self.writer.write_literal(a, close)
+    }
+
+    fn emit_template_expression(inout self: Printer, a: Allocator, f: ast.AstStore, n: ast.NodeId) void {
+        const te = f.template_expression(n)
+        self.emit(a, f, te.head)
+        const spans = f.node_list_nodes(te.template_spans)
+        var i: i64 = 0
+        while (i < @len(spans)) {
+            const sp = f.template_span(spans[i])
+            self.emit(a, f, sp.expression)
+            self.emit(a, f, sp.literal)
+            i = i + 1
+        }
+    }
+
+    fn emit_array_literal(inout self: Printer, a: Allocator, f: ast.AstStore, n: ast.NodeId) void {
+        const arr = f.array_literal_expression(n)
+        const elems = f.node_list_nodes(arr.elements)
+        self.writer.write_punctuation(a, "[")
+        if (@len(elems) > 0) {
+            if (arr.multi_line) {
+                self.writer.increase_indent()
+                self.writer.write_line(a)
+                var i: i64 = 0
+                while (i < @len(elems)) {
+                    if (i > 0) {
+                        self.writer.write_punctuation(a, ",")
+                        self.writer.write_line(a)
+                    }
+                    self.emit(a, f, elems[i])
+                    i = i + 1
+                }
+                if (f.kind(elems[@len(elems) - 1]) == kind_gen.KIND_OMITTED_EXPRESSION) {
+                    self.writer.write_punctuation(a, ",")
+                }
+                self.writer.decrease_indent()
+                self.writer.write_line(a)
+            } else {
+                var i: i64 = 0
+                while (i < @len(elems)) {
+                    if (i > 0) {
+                        self.writer.write_punctuation(a, ",")
+                        self.write_space(a)
+                    }
+                    self.emit(a, f, elems[i])
+                    i = i + 1
+                }
+                if (f.kind(elems[@len(elems) - 1]) == kind_gen.KIND_OMITTED_EXPRESSION) {
+                    self.writer.write_punctuation(a, ",")
+                }
+            }
+        }
+        self.writer.write_punctuation(a, "]")
+    }
+
+    fn emit_object_literal(inout self: Printer, a: Allocator, f: ast.AstStore, n: ast.NodeId) void {
+        const obj = f.object_literal_expression(n)
+        const props = f.node_list_nodes(obj.properties)
+        self.writer.write_punctuation(a, "{")
+        if (@len(props) > 0) {
+            if (obj.multi_line) {
+                self.writer.increase_indent()
+                self.writer.write_line(a)
+                var i: i64 = 0
+                while (i < @len(props)) {
+                    if (i > 0) {
+                        self.writer.write_punctuation(a, ",")
+                        self.writer.write_line(a)
+                    }
+                    self.emit(a, f, props[i])
+                    i = i + 1
+                }
+                self.writer.decrease_indent()
+                self.writer.write_line(a)
+            } else {
+                self.write_space(a)
+                var i: i64 = 0
+                while (i < @len(props)) {
+                    if (i > 0) {
+                        self.writer.write_punctuation(a, ",")
+                        self.write_space(a)
+                    }
+                    self.emit(a, f, props[i])
+                    i = i + 1
+                }
+                self.write_space(a)
+            }
+        }
+        self.writer.write_punctuation(a, "}")
+    }
+
+    fn emit_property_assignment(inout self: Printer, a: Allocator, f: ast.AstStore, n: ast.NodeId) void {
+        const pa = f.property_assignment(n)
+        self.emit(a, f, pa.name)
+        self.writer.write_punctuation(a, ":")
+        self.write_space(a)
+        self.emit(a, f, pa.initializer)
+    }
+
+    fn emit_shorthand_property_assignment(inout self: Printer, a: Allocator, f: ast.AstStore, n: ast.NodeId) void {
+        const sp = f.shorthand_property_assignment(n)
+        self.emit(a, f, sp.name)
+        if (sp.object_assignment_initializer != ast.NODE_ID_NONE) {
+            self.write_space(a)
+            self.writer.write_operator(a, "=")
+            self.write_space(a)
+            self.emit(a, f, sp.object_assignment_initializer)
+        }
+    }
+
+    fn emit_property_access(inout self: Printer, a: Allocator, f: ast.AstStore, n: ast.NodeId) void {
+        const pa = f.property_access_expression(n)
+        self.emit(a, f, pa.expression)
+        if (pa.question_dot_token != ast.NODE_ID_NONE) {
+            self.writer.write_punctuation(a, "?.")
+        } else {
+            self.writer.write_punctuation(a, ".")
+        }
+        self.emit(a, f, pa.name)
+    }
+
+    fn emit_element_access(inout self: Printer, a: Allocator, f: ast.AstStore, n: ast.NodeId) void {
+        const ea = f.element_access_expression(n)
+        self.emit(a, f, ea.expression)
+        if (ea.question_dot_token != ast.NODE_ID_NONE) {
+            self.writer.write_punctuation(a, "?.")
+        }
+        self.writer.write_punctuation(a, "[")
+        self.emit(a, f, ea.argument_expression)
+        self.writer.write_punctuation(a, "]")
+    }
+
+    fn emit_comma_list(inout self: Printer, a: Allocator, f: ast.AstStore, list_id: ast.NodeListId) void {
+        if (list_id == ast.NODE_LIST_ID_NONE) {
+            return
+        }
+        const items = f.node_list_nodes(list_id)
+        var i: i64 = 0
+        while (i < @len(items)) {
+            if (i > 0) {
+                self.writer.write_punctuation(a, ",")
+                self.write_space(a)
+            }
+            self.emit(a, f, items[i])
+            i = i + 1
+        }
+    }
+
+    fn emit_call_expression(inout self: Printer, a: Allocator, f: ast.AstStore, n: ast.NodeId) void {
+        const ce = f.call_expression(n)
+        self.emit(a, f, ce.expression)
+        if (ce.question_dot_token != ast.NODE_ID_NONE) {
+            self.writer.write_punctuation(a, "?.")
+        }
+        self.writer.write_punctuation(a, "(")
+        self.emit_comma_list(a, f, ce.arguments)
+        self.writer.write_punctuation(a, ")")
+    }
+
+    fn emit_new_expression(inout self: Printer, a: Allocator, f: ast.AstStore, n: ast.NodeId) void {
+        const ne = f.new_expression(n)
+        self.writer.write_keyword(a, "new")
+        self.write_space(a)
+        self.emit(a, f, ne.expression)
+        if (ne.arguments != ast.NODE_LIST_ID_NONE) {
+            self.writer.write_punctuation(a, "(")
+            self.emit_comma_list(a, f, ne.arguments)
+            self.writer.write_punctuation(a, ")")
+        }
+    }
+
+    fn emit_tagged_template(inout self: Printer, a: Allocator, f: ast.AstStore, n: ast.NodeId) void {
+        const tt = f.tagged_template_expression(n)
+        self.emit(a, f, tt.tag)
+        if (tt.question_dot_token != ast.NODE_ID_NONE) {
+            self.writer.write_punctuation(a, "?.")
+        }
+        self.emit(a, f, tt.template)
+    }
+
+    fn emit_parenthesized(inout self: Printer, a: Allocator, f: ast.AstStore, n: ast.NodeId) void {
+        self.writer.write_punctuation(a, "(")
+        self.emit(a, f, f.parenthesized_expression(n).expression)
+        self.writer.write_punctuation(a, ")")
+    }
+
+    fn emit_prefix_unary(inout self: Printer, a: Allocator, f: ast.AstStore, n: ast.NodeId) void {
+        const pu = f.prefix_unary_expression(n)
+        self.writer.write_operator(a, tokens.token_to_string(pu.operator))
+        if (f.kind(pu.operand) == kind_gen.KIND_PREFIX_UNARY_EXPRESSION) {
+            const inner = f.prefix_unary_expression(pu.operand).operator
+            if ((pu.operator == kind_gen.KIND_PLUS_TOKEN and (inner == kind_gen.KIND_PLUS_TOKEN or inner == kind_gen.KIND_PLUS_PLUS_TOKEN)) or
+                (pu.operator == kind_gen.KIND_MINUS_TOKEN and (inner == kind_gen.KIND_MINUS_TOKEN or inner == kind_gen.KIND_MINUS_MINUS_TOKEN))) {
+                self.write_space(a)
+            }
+        }
+        self.emit(a, f, pu.operand)
+    }
+
+    fn emit_postfix_unary(inout self: Printer, a: Allocator, f: ast.AstStore, n: ast.NodeId) void {
+        const pu = f.postfix_unary_expression(n)
+        self.emit(a, f, pu.operand)
+        self.writer.write_operator(a, tokens.token_to_string(pu.operator))
+    }
+
+    fn emit_binary_expression(inout self: Printer, a: Allocator, f: ast.AstStore, n: ast.NodeId) void {
+        const be = f.binary_expression(n)
+        const op_kind = f.kind(be.operator_token)
+        self.emit(a, f, be.left)
+        if (op_kind == kind_gen.KIND_COMMA_TOKEN) {
+            self.writer.write_punctuation(a, ",")
+            self.write_space(a)
+        } else {
+            self.write_space(a)
+            self.writer.write_operator(a, tokens.token_to_string(op_kind))
+            self.write_space(a)
+        }
+        self.emit(a, f, be.right)
+    }
+
+    fn emit_conditional_expression(inout self: Printer, a: Allocator, f: ast.AstStore, n: ast.NodeId) void {
+        const ce = f.conditional_expression(n)
+        self.emit(a, f, ce.condition)
+        self.write_space(a)
+        self.writer.write_punctuation(a, "?")
+        self.write_space(a)
+        self.emit(a, f, ce.when_true)
+        self.write_space(a)
+        self.writer.write_punctuation(a, ":")
+        self.write_space(a)
+        self.emit(a, f, ce.when_false)
+    }
+
+    fn emit_yield_expression(inout self: Printer, a: Allocator, f: ast.AstStore, n: ast.NodeId) void {
+        const ye = f.yield_expression(n)
+        self.writer.write_keyword(a, "yield")
+        if (ye.asterisk_token != ast.NODE_ID_NONE) {
+            self.writer.write_punctuation(a, "*")
+        }
+        if (ye.expression != ast.NODE_ID_NONE) {
+            self.write_space(a)
+            self.emit(a, f, ye.expression)
+        }
+    }
+
+    fn emit_function_expression(inout self: Printer, a: Allocator, f: ast.AstStore, n: ast.NodeId) void {
+        const fe = f.function_expression(n)
+        self.emit_modifiers(a, f, fe.modifiers)
+        self.writer.write_keyword(a, "function")
+        if (fe.asterisk_token != ast.NODE_ID_NONE) {
+            self.writer.write_punctuation(a, "*")
+        }
+        if (fe.name != ast.NODE_ID_NONE) {
+            self.write_space(a)
+            self.emit(a, f, fe.name)
+        }
+        self.writer.write_punctuation(a, "(")
+        self.emit_comma_list(a, f, fe.parameters)
+        self.writer.write_punctuation(a, ")")
+        self.write_space(a)
+        self.emit_block(a, f, fe.body)
+    }
+
+    fn emit_arrow_function(inout self: Printer, a: Allocator, f: ast.AstStore, n: ast.NodeId) void {
+        const af = f.arrow_function(n)
+        self.emit_modifiers(a, f, af.modifiers)
+        self.writer.write_punctuation(a, "(")
+        self.emit_comma_list(a, f, af.parameters)
+        self.writer.write_punctuation(a, ")")
+        self.write_space(a)
+        self.writer.write_punctuation(a, "=>")
+        self.write_space(a)
+        if (f.kind(af.body) == kind_gen.KIND_BLOCK) {
+            self.emit_block(a, f, af.body)
+        } else {
+            self.emit(a, f, af.body)
+        }
+    }
+
+    fn emit_modifiers(inout self: Printer, a: Allocator, f: ast.AstStore, list_id: ast.NodeListId) void {
+        if (list_id == ast.NODE_LIST_ID_NONE) {
+            return
+        }
+        const mods = f.node_list_nodes(list_id)
+        var i: i64 = 0
+        while (i < @len(mods)) {
+            const mk = f.kind(mods[i])
+            if (mk == kind_gen.KIND_DECORATOR) {
+                self.writer.write_punctuation(a, "@")
+                self.emit(a, f, f.decorator(mods[i]).expression)
+                self.writer.write_line(a)
+            } else {
+                self.write_keyword_token(a, mk)
+                self.write_space(a)
+            }
+            i = i + 1
+        }
+    }
+
+    fn emit_object_binding_pattern(inout self: Printer, a: Allocator, f: ast.AstStore, n: ast.NodeId) void {
+        const bp = f.binding_pattern(n)
+        const elems = f.node_list_nodes(bp.elements)
+        self.writer.write_punctuation(a, "{")
+        if (@len(elems) > 0) {
+            self.write_space(a)
+            self.emit_comma_list(a, f, bp.elements)
+            self.write_space(a)
+        }
+        self.writer.write_punctuation(a, "}")
+    }
+
+    fn emit_array_binding_pattern(inout self: Printer, a: Allocator, f: ast.AstStore, n: ast.NodeId) void {
+        const bp = f.binding_pattern(n)
+        const elems = f.node_list_nodes(bp.elements)
+        self.writer.write_punctuation(a, "[")
+        var i: i64 = 0
+        while (i < @len(elems)) {
+            if (i > 0) {
+                self.writer.write_punctuation(a, ",")
+                if (f.kind(elems[i]) != kind_gen.KIND_OMITTED_EXPRESSION) {
+                    self.write_space(a)
+                }
+            }
+            self.emit(a, f, elems[i])
+            i = i + 1
+        }
+        if (@len(elems) > 0 and f.kind(elems[@len(elems) - 1]) == kind_gen.KIND_OMITTED_EXPRESSION) {
+            self.writer.write_punctuation(a, ",")
+        }
+        self.writer.write_punctuation(a, "]")
+    }
+
+    fn emit_binding_element(inout self: Printer, a: Allocator, f: ast.AstStore, n: ast.NodeId) void {
+        const be = f.binding_element(n)
+        if (be.dot_dot_dot_token != ast.NODE_ID_NONE) {
+            self.writer.write_punctuation(a, "...")
+        }
+        if (be.property_name != ast.NODE_ID_NONE) {
+            self.emit(a, f, be.property_name)
+            self.writer.write_punctuation(a, ":")
+            self.write_space(a)
+        }
+        self.emit(a, f, be.name)
+        if (be.initializer != ast.NODE_ID_NONE) {
+            self.write_space(a)
+            self.writer.write_operator(a, "=")
+            self.write_space(a)
+            self.emit(a, f, be.initializer)
+        }
+    }
+
+    fn emit_parameter(inout self: Printer, a: Allocator, f: ast.AstStore, n: ast.NodeId) void {
+        const p = f.parameter_declaration(n)
+        self.emit_modifiers(a, f, p.modifiers)
+        if (p.dot_dot_dot_token != ast.NODE_ID_NONE) {
+            self.writer.write_punctuation(a, "...")
+        }
+        self.emit(a, f, p.name)
+        if (p.initializer != ast.NODE_ID_NONE) {
+            self.write_space(a)
+            self.writer.write_operator(a, "=")
+            self.write_space(a)
+            self.emit(a, f, p.initializer)
+        }
+    }
+
+    fn emit_block(inout self: Printer, a: Allocator, f: ast.AstStore, n: ast.NodeId) void {
+        if (n == ast.NODE_ID_NONE) {
+            return
+        }
+        const blk = f.block(n)
+        const stmts = f.node_list_nodes(blk.statements)
+        self.writer.write_punctuation(a, "{")
+        if (@len(stmts) == 0 and !blk.multi_line) {
+            self.write_space(a)
+            self.writer.write_punctuation(a, "}")
+            return
+        }
+        if (@len(stmts) > 0) {
+            self.writer.increase_indent()
+            var i: i64 = 0
+            while (i < @len(stmts)) {
+                self.writer.write_line(a)
+                self.emit_statement(a, f, stmts[i])
+                i = i + 1
+            }
+            self.writer.decrease_indent()
+        }
+        self.writer.write_line(a)
+        self.writer.write_punctuation(a, "}")
+    }
+
+    fn emit_embedded_statement(inout self: Printer, a: Allocator, f: ast.AstStore, n: ast.NodeId) void {
+        if (f.kind(n) == kind_gen.KIND_BLOCK) {
+            self.write_space(a)
+            self.emit_block(a, f, n)
+        } else {
+            self.writer.increase_indent()
+            self.writer.write_line(a)
+            self.emit_statement(a, f, n)
+            self.writer.decrease_indent()
+        }
+    }
+
+    fn emit_statement(inout self: Printer, a: Allocator, f: ast.AstStore, n: ast.NodeId) void {
+        if (n == ast.NODE_ID_NONE) {
+            return
+        }
+        const k = f.kind(n)
+        switch (k) {
+            kind_gen.KIND_BLOCK => { self.emit_block(a, f, n) }
+            kind_gen.KIND_EMPTY_STATEMENT => { self.writer.write_punctuation(a, ";") }
+            kind_gen.KIND_DEBUGGER_STATEMENT => {
+                self.writer.write_keyword(a, "debugger")
+                self.write_trailing_semicolon(a)
+            }
+            kind_gen.KIND_VARIABLE_STATEMENT => {
+                const vs = f.variable_statement(n)
+                self.emit_modifiers(a, f, vs.modifiers)
+                self.emit_variable_declaration_list(a, f, vs.declaration_list)
+                self.write_trailing_semicolon(a)
+            }
+            kind_gen.KIND_EXPRESSION_STATEMENT => {
+                self.emit(a, f, f.expression_statement(n).expression)
+                self.write_trailing_semicolon(a)
+            }
+            kind_gen.KIND_IF_STATEMENT => { self.emit_if_statement(a, f, n) }
+            kind_gen.KIND_DO_STATEMENT => { self.emit_do_statement(a, f, n) }
+            kind_gen.KIND_WHILE_STATEMENT => { self.emit_while_statement(a, f, n) }
+            kind_gen.KIND_FOR_STATEMENT => { self.emit_for_statement(a, f, n) }
+            kind_gen.KIND_FOR_IN_STATEMENT => { self.emit_for_in_or_of(a, f, n, false) }
+            kind_gen.KIND_FOR_OF_STATEMENT => { self.emit_for_in_or_of(a, f, n, true) }
+            kind_gen.KIND_CONTINUE_STATEMENT => {
+                const cs = f.continue_statement(n)
+                self.writer.write_keyword(a, "continue")
+                if (cs.label != ast.NODE_ID_NONE) {
+                    self.write_space(a)
+                    self.emit(a, f, cs.label)
+                }
+                self.write_trailing_semicolon(a)
+            }
+            kind_gen.KIND_BREAK_STATEMENT => {
+                const bs = f.break_statement(n)
+                self.writer.write_keyword(a, "break")
+                if (bs.label != ast.NODE_ID_NONE) {
+                    self.write_space(a)
+                    self.emit(a, f, bs.label)
+                }
+                self.write_trailing_semicolon(a)
+            }
+            kind_gen.KIND_RETURN_STATEMENT => {
+                const rs = f.return_statement(n)
+                self.writer.write_keyword(a, "return")
+                if (rs.expression != ast.NODE_ID_NONE) {
+                    self.write_space(a)
+                    self.emit(a, f, rs.expression)
+                }
+                self.write_trailing_semicolon(a)
+            }
+            kind_gen.KIND_WITH_STATEMENT => {
+                const ws = f.with_statement(n)
+                self.writer.write_keyword(a, "with")
+                self.write_space(a)
+                self.writer.write_punctuation(a, "(")
+                self.emit(a, f, ws.expression)
+                self.writer.write_punctuation(a, ")")
+                self.emit_embedded_statement(a, f, ws.statement)
+            }
+            kind_gen.KIND_SWITCH_STATEMENT => { self.emit_switch_statement(a, f, n) }
+            kind_gen.KIND_LABELED_STATEMENT => {
+                const ls = f.labeled_statement(n)
+                self.emit(a, f, ls.label)
+                self.writer.write_punctuation(a, ":")
+                self.write_space(a)
+                self.emit_statement(a, f, ls.statement)
+            }
+            kind_gen.KIND_THROW_STATEMENT => {
+                self.writer.write_keyword(a, "throw")
+                self.write_space(a)
+                self.emit(a, f, f.throw_statement(n).expression)
+                self.write_trailing_semicolon(a)
+            }
+            kind_gen.KIND_TRY_STATEMENT => { self.emit_try_statement(a, f, n) }
+            kind_gen.KIND_FUNCTION_DECLARATION => { self.emit_function_declaration(a, f, n) }
+            kind_gen.KIND_CLASS_DECLARATION => { self.emit_class_declaration(a, f, n) }
+            kind_gen.KIND_IMPORT_DECLARATION => { self.emit_import_declaration(a, f, n) }
+            kind_gen.KIND_EXPORT_DECLARATION => { self.emit_export_declaration(a, f, n) }
+            kind_gen.KIND_EXPORT_ASSIGNMENT => { self.emit_export_assignment(a, f, n) }
+            else => {
+                self.emit(a, f, n)
+            }
+        }
+    }
+
+    fn emit_variable_declaration_list(inout self: Printer, a: Allocator, f: ast.AstStore, n: ast.NodeId) void {
+        const flags = @as(u32, f.flags(n))
+        const block_scoped = flags & @as(u32, nf.NODE_FLAGS_BLOCK_SCOPED)
+        if (block_scoped == @as(u32, nf.NODE_FLAGS_AWAIT_USING)) {
+            self.writer.write_keyword(a, "await using")
+        } else if (block_scoped == @as(u32, nf.NODE_FLAGS_USING)) {
+            self.writer.write_keyword(a, "using")
+        } else if ((flags & @as(u32, nf.NODE_FLAGS_CONST)) != 0) {
+            self.writer.write_keyword(a, "const")
+        } else if ((flags & @as(u32, nf.NODE_FLAGS_LET)) != 0) {
+            self.writer.write_keyword(a, "let")
+        } else {
+            self.writer.write_keyword(a, "var")
+        }
+        self.write_space(a)
+        const vdl = f.variable_declaration_list(n)
+        self.emit_comma_list(a, f, vdl.declarations)
+    }
+
+    fn emit_variable_declaration(inout self: Printer, a: Allocator, f: ast.AstStore, n: ast.NodeId) void {
+        const vd = f.variable_declaration(n)
+        self.emit(a, f, vd.name)
+        if (vd.initializer != ast.NODE_ID_NONE) {
+            self.write_space(a)
+            self.writer.write_operator(a, "=")
+            self.write_space(a)
+            self.emit(a, f, vd.initializer)
+        }
+    }
+
+    fn emit_if_statement(inout self: Printer, a: Allocator, f: ast.AstStore, n: ast.NodeId) void {
+        const ifs = f.if_statement(n)
+        self.writer.write_keyword(a, "if")
+        self.write_space(a)
+        self.writer.write_punctuation(a, "(")
+        self.emit(a, f, ifs.expression)
+        self.writer.write_punctuation(a, ")")
+        self.emit_embedded_statement(a, f, ifs.then_statement)
+        if (ifs.else_statement != ast.NODE_ID_NONE) {
+            self.writer.write_line(a)
+            self.writer.write_keyword(a, "else")
+            if (f.kind(ifs.else_statement) == kind_gen.KIND_IF_STATEMENT) {
+                self.write_space(a)
+                self.emit_if_statement(a, f, ifs.else_statement)
+            } else {
+                self.emit_embedded_statement(a, f, ifs.else_statement)
+            }
+        }
+    }
+
+    fn emit_do_statement(inout self: Printer, a: Allocator, f: ast.AstStore, n: ast.NodeId) void {
+        const ds = f.do_statement(n)
+        self.writer.write_keyword(a, "do")
+        self.emit_embedded_statement(a, f, ds.statement)
+        if (f.kind(ds.statement) == kind_gen.KIND_BLOCK) {
+            self.write_space(a)
+        } else {
+            self.writer.write_line(a)
+        }
+        self.writer.write_keyword(a, "while")
+        self.write_space(a)
+        self.writer.write_punctuation(a, "(")
+        self.emit(a, f, ds.expression)
+        self.writer.write_punctuation(a, ")")
+        self.write_trailing_semicolon(a)
+    }
+
+    fn emit_while_statement(inout self: Printer, a: Allocator, f: ast.AstStore, n: ast.NodeId) void {
+        const ws = f.while_statement(n)
+        self.writer.write_keyword(a, "while")
+        self.write_space(a)
+        self.writer.write_punctuation(a, "(")
+        self.emit(a, f, ws.expression)
+        self.writer.write_punctuation(a, ")")
+        self.emit_embedded_statement(a, f, ws.statement)
+    }
+
+    fn emit_for_statement(inout self: Printer, a: Allocator, f: ast.AstStore, n: ast.NodeId) void {
+        const fs = f.for_statement(n)
+        self.writer.write_keyword(a, "for")
+        self.write_space(a)
+        self.writer.write_punctuation(a, "(")
+        if (fs.initializer != ast.NODE_ID_NONE) {
+            self.emit(a, f, fs.initializer)
+        }
+        self.writer.write_punctuation(a, ";")
+        if (fs.condition != ast.NODE_ID_NONE) {
+            self.write_space(a)
+            self.emit(a, f, fs.condition)
+        }
+        self.writer.write_punctuation(a, ";")
+        if (fs.incrementor != ast.NODE_ID_NONE) {
+            self.write_space(a)
+            self.emit(a, f, fs.incrementor)
+        }
+        self.writer.write_punctuation(a, ")")
+        self.emit_embedded_statement(a, f, fs.statement)
+    }
+
+    fn emit_for_in_or_of(inout self: Printer, a: Allocator, f: ast.AstStore, n: ast.NodeId, is_of: bool) void {
+        const fi = f.for_in_or_of_statement(n)
+        self.writer.write_keyword(a, "for")
+        if (is_of and fi.await_modifier != ast.NODE_ID_NONE) {
+            self.write_space(a)
+            self.writer.write_keyword(a, "await")
+        }
+        self.write_space(a)
+        self.writer.write_punctuation(a, "(")
+        self.emit(a, f, fi.initializer)
+        self.write_space(a)
+        if (is_of) {
+            self.writer.write_keyword(a, "of")
+        } else {
+            self.writer.write_keyword(a, "in")
+        }
+        self.write_space(a)
+        self.emit(a, f, fi.expression)
+        self.writer.write_punctuation(a, ")")
+        self.emit_embedded_statement(a, f, fi.statement)
+    }
+
+    fn emit_switch_statement(inout self: Printer, a: Allocator, f: ast.AstStore, n: ast.NodeId) void {
+        const sw = f.switch_statement(n)
+        self.writer.write_keyword(a, "switch")
+        self.write_space(a)
+        self.writer.write_punctuation(a, "(")
+        self.emit(a, f, sw.expression)
+        self.writer.write_punctuation(a, ")")
+        self.write_space(a)
+        const cb = f.case_block(sw.case_block)
+        const clauses = f.node_list_nodes(cb.clauses)
+        self.writer.write_punctuation(a, "{")
+        if (@len(clauses) > 0) {
+            self.writer.increase_indent()
+            var i: i64 = 0
+            while (i < @len(clauses)) {
+                self.writer.write_line(a)
+                const cl = f.case_or_default_clause(clauses[i])
+                if (f.kind(clauses[i]) == kind_gen.KIND_CASE_CLAUSE) {
+                    self.writer.write_keyword(a, "case")
+                    self.write_space(a)
+                    self.emit(a, f, cl.expression)
+                    self.writer.write_punctuation(a, ":")
+                } else {
+                    self.writer.write_keyword(a, "default")
+                    self.writer.write_punctuation(a, ":")
+                }
+                const stmts = f.node_list_nodes(cl.statements)
+                if (@len(stmts) > 0) {
+                    self.writer.increase_indent()
+                    var j: i64 = 0
+                    while (j < @len(stmts)) {
+                        self.writer.write_line(a)
+                        self.emit_statement(a, f, stmts[j])
+                        j = j + 1
+                    }
+                    self.writer.decrease_indent()
+                }
+                i = i + 1
+            }
+            self.writer.decrease_indent()
+            self.writer.write_line(a)
+        }
+        self.writer.write_punctuation(a, "}")
+    }
+
+    fn emit_try_statement(inout self: Printer, a: Allocator, f: ast.AstStore, n: ast.NodeId) void {
+        const ts = f.try_statement(n)
+        self.writer.write_keyword(a, "try")
+        self.write_space(a)
+        self.emit_block(a, f, ts.try_block)
+        if (ts.catch_clause != ast.NODE_ID_NONE) {
+            const cc = f.catch_clause(ts.catch_clause)
+            self.writer.write_line(a)
+            self.writer.write_keyword(a, "catch")
+            if (cc.variable_declaration != ast.NODE_ID_NONE) {
+                self.write_space(a)
+                self.writer.write_punctuation(a, "(")
+                self.emit_variable_declaration(a, f, cc.variable_declaration)
+                self.writer.write_punctuation(a, ")")
+            }
+            self.write_space(a)
+            self.emit_block(a, f, cc.block)
+        }
+        if (ts.finally_block != ast.NODE_ID_NONE) {
+            self.writer.write_line(a)
+            self.writer.write_keyword(a, "finally")
+            self.write_space(a)
+            self.emit_block(a, f, ts.finally_block)
+        }
+    }
+
+    fn emit_function_declaration(inout self: Printer, a: Allocator, f: ast.AstStore, n: ast.NodeId) void {
+        const fd = f.function_declaration(n)
+        self.emit_modifiers(a, f, fd.modifiers)
+        self.writer.write_keyword(a, "function")
+        if (fd.asterisk_token != ast.NODE_ID_NONE) {
+            self.writer.write_punctuation(a, "*")
+        }
+        if (fd.name != ast.NODE_ID_NONE) {
+            self.write_space(a)
+            self.emit(a, f, fd.name)
+        }
+        self.writer.write_punctuation(a, "(")
+        self.emit_comma_list(a, f, fd.parameters)
+        self.writer.write_punctuation(a, ")")
+        if (fd.body != ast.NODE_ID_NONE) {
+            self.write_space(a)
+            self.emit_block(a, f, fd.body)
+        } else {
+            self.write_trailing_semicolon(a)
+        }
+    }
+
+    fn emit_class_like(inout self: Printer, a: Allocator, f: ast.AstStore, modifiers: ast.NodeListId, name: ast.NodeId, heritage_clauses: ast.NodeListId, members: ast.NodeListId) void {
+        self.emit_modifiers(a, f, modifiers)
+        self.writer.write_keyword(a, "class")
+        if (name != ast.NODE_ID_NONE) {
+            self.write_space(a)
+            self.emit(a, f, name)
+        }
+        if (heritage_clauses != ast.NODE_LIST_ID_NONE) {
+            const hcs = f.node_list_nodes(heritage_clauses)
+            var i: i64 = 0
+            while (i < @len(hcs)) {
+                const hc = f.heritage_clause(hcs[i])
+                if (hc.token == kind_gen.KIND_EXTENDS_KEYWORD) {
+                    self.write_space(a)
+                    self.writer.write_keyword(a, "extends")
+                    self.write_space(a)
+                    const htypes = f.node_list_nodes(hc.types)
+                    var j: i64 = 0
+                    while (j < @len(htypes)) {
+                        if (j > 0) {
+                            self.writer.write_punctuation(a, ",")
+                            self.write_space(a)
+                        }
+                        self.emit(a, f, f.expression_with_type_arguments(htypes[j]).expression)
+                        j = j + 1
+                    }
+                }
+                i = i + 1
+            }
+        }
+        self.write_space(a)
+        self.writer.write_punctuation(a, "{")
+        const mems = f.node_list_nodes(members)
+        if (@len(mems) > 0) {
+            self.writer.increase_indent()
+            var i: i64 = 0
+            while (i < @len(mems)) {
+                self.writer.write_line(a)
+                self.emit(a, f, mems[i])
+                i = i + 1
+            }
+            self.writer.decrease_indent()
+            self.writer.write_line(a)
+        }
+        self.writer.write_punctuation(a, "}")
+    }
+
+    fn emit_class_declaration(inout self: Printer, a: Allocator, f: ast.AstStore, n: ast.NodeId) void {
+        const cd = f.class_declaration(n)
+        self.emit_class_like(a, f, cd.modifiers, cd.name, cd.heritage_clauses, cd.members)
+    }
+
+    fn emit_class_expression(inout self: Printer, a: Allocator, f: ast.AstStore, n: ast.NodeId) void {
+        const ce = f.class_expression(n)
+        self.emit_class_like(a, f, ce.modifiers, ce.name, ce.heritage_clauses, ce.members)
+    }
+
+    fn emit_constructor(inout self: Printer, a: Allocator, f: ast.AstStore, n: ast.NodeId) void {
+        const c = f.constructor_declaration(n)
+        self.emit_modifiers(a, f, c.modifiers)
+        self.writer.write_keyword(a, "constructor")
+        self.writer.write_punctuation(a, "(")
+        self.emit_comma_list(a, f, c.parameters)
+        self.writer.write_punctuation(a, ")")
+        if (c.body != ast.NODE_ID_NONE) {
+            self.write_space(a)
+            self.emit_block(a, f, c.body)
+        } else {
+            self.write_trailing_semicolon(a)
+        }
+    }
+
+    fn emit_method_declaration(inout self: Printer, a: Allocator, f: ast.AstStore, n: ast.NodeId) void {
+        const m = f.method_declaration(n)
+        self.emit_modifiers(a, f, m.modifiers)
+        if (m.asterisk_token != ast.NODE_ID_NONE) {
+            self.writer.write_punctuation(a, "*")
+        }
+        self.emit(a, f, m.name)
+        self.writer.write_punctuation(a, "(")
+        self.emit_comma_list(a, f, m.parameters)
+        self.writer.write_punctuation(a, ")")
+        if (m.body != ast.NODE_ID_NONE) {
+            self.write_space(a)
+            self.emit_block(a, f, m.body)
+        } else {
+            self.write_trailing_semicolon(a)
+        }
+    }
+
+    fn emit_get_accessor(inout self: Printer, a: Allocator, f: ast.AstStore, n: ast.NodeId) void {
+        const g = f.get_accessor_declaration(n)
+        self.emit_modifiers(a, f, g.modifiers)
+        self.writer.write_keyword(a, "get")
+        self.write_space(a)
+        self.emit(a, f, g.name)
+        self.writer.write_punctuation(a, "(")
+        self.emit_comma_list(a, f, g.parameters)
+        self.writer.write_punctuation(a, ")")
+        if (g.body != ast.NODE_ID_NONE) {
+            self.write_space(a)
+            self.emit_block(a, f, g.body)
+        } else {
+            self.write_trailing_semicolon(a)
+        }
+    }
+
+    fn emit_set_accessor(inout self: Printer, a: Allocator, f: ast.AstStore, n: ast.NodeId) void {
+        const s = f.set_accessor_declaration(n)
+        self.emit_modifiers(a, f, s.modifiers)
+        self.writer.write_keyword(a, "set")
+        self.write_space(a)
+        self.emit(a, f, s.name)
+        self.writer.write_punctuation(a, "(")
+        self.emit_comma_list(a, f, s.parameters)
+        self.writer.write_punctuation(a, ")")
+        if (s.body != ast.NODE_ID_NONE) {
+            self.write_space(a)
+            self.emit_block(a, f, s.body)
+        } else {
+            self.write_trailing_semicolon(a)
+        }
+    }
+
+    fn emit_property_declaration(inout self: Printer, a: Allocator, f: ast.AstStore, n: ast.NodeId) void {
+        const p = f.property_declaration(n)
+        self.emit_modifiers(a, f, p.modifiers)
+        self.emit(a, f, p.name)
+        if (p.initializer != ast.NODE_ID_NONE) {
+            self.write_space(a)
+            self.writer.write_operator(a, "=")
+            self.write_space(a)
+            self.emit(a, f, p.initializer)
+        }
+        self.write_trailing_semicolon(a)
+    }
+
+    fn emit_class_static_block(inout self: Printer, a: Allocator, f: ast.AstStore, n: ast.NodeId) void {
+        const sb = f.class_static_block_declaration(n)
+        self.writer.write_keyword(a, "static")
+        self.write_space(a)
+        self.emit_block(a, f, sb.body)
+    }
+
+    fn emit_import_attributes(inout self: Printer, a: Allocator, f: ast.AstStore, n: ast.NodeId) void {
+        if (n == ast.NODE_ID_NONE) {
+            return
+        }
+        const ia = f.import_attributes(n)
+        self.write_space(a)
+        self.write_keyword_token(a, ia.token)
+        self.write_space(a)
+        self.writer.write_punctuation(a, "{")
+        const attrs = f.node_list_nodes(ia.attributes)
+        if (@len(attrs) > 0) {
+            self.write_space(a)
+            var i: i64 = 0
+            while (i < @len(attrs)) {
+                if (i > 0) {
+                    self.writer.write_punctuation(a, ",")
+                    self.write_space(a)
+                }
+                const attr = f.import_attribute(attrs[i])
+                self.emit(a, f, attr.name)
+                self.writer.write_punctuation(a, ":")
+                self.write_space(a)
+                self.emit(a, f, attr.value)
+                i = i + 1
+            }
+            self.write_space(a)
+        }
+        self.writer.write_punctuation(a, "}")
+    }
+
+    fn emit_import_declaration(inout self: Printer, a: Allocator, f: ast.AstStore, n: ast.NodeId) void {
+        const id = f.import_declaration(n)
+        self.emit_modifiers(a, f, id.modifiers)
+        self.writer.write_keyword(a, "import")
+        self.write_space(a)
+        if (id.import_clause != ast.NODE_ID_NONE) {
+            const ic = f.import_clause(id.import_clause)
+            if (ic.phase_modifier != kind_gen.KIND_UNKNOWN) {
+                self.write_keyword_token(a, ic.phase_modifier)
+                self.write_space(a)
+            }
+            if (ic.name != ast.NODE_ID_NONE) {
+                self.emit(a, f, ic.name)
+                if (ic.named_bindings != ast.NODE_ID_NONE) {
+                    self.writer.write_punctuation(a, ",")
+                    self.write_space(a)
+                }
+            }
+            if (ic.named_bindings != ast.NODE_ID_NONE) {
+                if (f.kind(ic.named_bindings) == kind_gen.KIND_NAMESPACE_IMPORT) {
+                    self.writer.write_punctuation(a, "*")
+                    self.write_space(a)
+                    self.writer.write_keyword(a, "as")
+                    self.write_space(a)
+                    self.emit(a, f, f.namespace_import(ic.named_bindings).name)
+                } else {
+                    const ni = f.named_imports(ic.named_bindings)
+                    const elems = f.node_list_nodes(ni.elements)
+                    self.writer.write_punctuation(a, "{")
+                    if (@len(elems) > 0) {
+                        self.write_space(a)
+                        var i: i64 = 0
+                        while (i < @len(elems)) {
+                            if (i > 0) {
+                                self.writer.write_punctuation(a, ",")
+                                self.write_space(a)
+                            }
+                            const sp = f.import_specifier(elems[i])
+                            if (sp.is_type_only) {
+                                self.writer.write_keyword(a, "type")
+                                self.write_space(a)
+                            }
+                            if (sp.property_name != ast.NODE_ID_NONE) {
+                                self.emit(a, f, sp.property_name)
+                                self.write_space(a)
+                                self.writer.write_keyword(a, "as")
+                                self.write_space(a)
+                            }
+                            self.emit(a, f, sp.name)
+                            i = i + 1
+                        }
+                        self.write_space(a)
+                    }
+                    self.writer.write_punctuation(a, "}")
+                }
+            }
+            self.write_space(a)
+            self.writer.write_keyword(a, "from")
+            self.write_space(a)
+        }
+        self.emit(a, f, id.module_specifier)
+        self.emit_import_attributes(a, f, id.attributes)
+        self.write_trailing_semicolon(a)
+    }
+
+    fn emit_export_declaration(inout self: Printer, a: Allocator, f: ast.AstStore, n: ast.NodeId) void {
+        const ed = f.export_declaration(n)
+        self.emit_modifiers(a, f, ed.modifiers)
+        self.writer.write_keyword(a, "export")
+        self.write_space(a)
+        if (ed.is_type_only) {
+            self.writer.write_keyword(a, "type")
+            self.write_space(a)
+        }
+        if (ed.export_clause != ast.NODE_ID_NONE) {
+            if (f.kind(ed.export_clause) == kind_gen.KIND_NAMESPACE_EXPORT) {
+                self.writer.write_punctuation(a, "*")
+                self.write_space(a)
+                self.writer.write_keyword(a, "as")
+                self.write_space(a)
+                self.emit(a, f, f.namespace_export(ed.export_clause).name)
+            } else {
+                const ne = f.named_exports(ed.export_clause)
+                const elems = f.node_list_nodes(ne.elements)
+                self.writer.write_punctuation(a, "{")
+                if (@len(elems) > 0) {
+                    self.write_space(a)
+                    var i: i64 = 0
+                    while (i < @len(elems)) {
+                        if (i > 0) {
+                            self.writer.write_punctuation(a, ",")
+                            self.write_space(a)
+                        }
+                        const sp = f.export_specifier(elems[i])
+                        if (sp.is_type_only) {
+                            self.writer.write_keyword(a, "type")
+                            self.write_space(a)
+                        }
+                        if (sp.property_name != ast.NODE_ID_NONE) {
+                            self.emit(a, f, sp.property_name)
+                            self.write_space(a)
+                            self.writer.write_keyword(a, "as")
+                            self.write_space(a)
+                        }
+                        self.emit(a, f, sp.name)
+                        i = i + 1
+                    }
+                    self.write_space(a)
+                }
+                self.writer.write_punctuation(a, "}")
+            }
+        } else {
+            self.writer.write_punctuation(a, "*")
+        }
+        if (ed.module_specifier != ast.NODE_ID_NONE) {
+            self.write_space(a)
+            self.writer.write_keyword(a, "from")
+            self.write_space(a)
+            self.emit(a, f, ed.module_specifier)
+            self.emit_import_attributes(a, f, ed.attributes)
+        }
+        self.write_trailing_semicolon(a)
+    }
+
+    fn emit_export_assignment(inout self: Printer, a: Allocator, f: ast.AstStore, n: ast.NodeId) void {
+        const ea = f.export_assignment(n)
+        self.emit_modifiers(a, f, ea.modifiers)
+        self.writer.write_keyword(a, "export")
+        self.write_space(a)
+        if (ea.is_export_equals) {
+            self.writer.write_operator(a, "=")
+        } else {
+            self.writer.write_keyword(a, "default")
+        }
+        self.write_space(a)
+        self.emit(a, f, ea.expression)
+        self.write_trailing_semicolon(a)
+    }
+}
+
+fn new_printer(options: PrinterOptions) Printer {
+    return Printer{
+        .options = options,
+        .writer = tw.new_text_writer(options.new_line, options.indent_size),
+    }
+}

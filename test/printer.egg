@@ -1,0 +1,100 @@
+// Tests src/printer/{emitflags,textwriter,printer}.egg against tools/goref/printer.go
+// (test/printer.expected).
+uses io, alloc
+
+const ast = @import("tsegg/ast/ast_generated")
+const diag = @import("tsegg/ast/diagnostic")
+const po = @import("tsegg/ast/parseoptions")
+const sk = @import("tsegg/core/scriptkind")
+const rp = @import("tsegg/tspath/rooted_path")
+const parser = @import("tsegg/parser/parser")
+const pr = @import("tsegg/printer/printer")
+const tw = @import("tsegg/printer/textwriter")
+const ef = @import("tsegg/printer/emitflags")
+
+const Case = struct {
+    name: str
+    src: str
+}
+
+fn main(io: Io, a: Allocator) void {
+    const cases = [_]Case{
+        Case{
+            .name = "variables and literals",
+            .src = "const a = 1, b = \"hi\\n\\b\\f\\v\\u0007\\u2028\\u2029\", c = 'ok', d = 42n, r = /ab+/g;\nlet { x, y: z = 2 } = obj;\nvar [p, , ...rest] = arr;\nconst elided = [1, , 2];\nconst raw = `a\\`b\\\\c\\${d}`;\nconst t = `hello ${a + 1}!`;\n",
+        },
+        Case{
+            .name = "functions and expressions",
+            .src = "export async function* gen(a, b = 1, ...rest) {\n    const f = (x) => x + 1;\n    const g = function named(u, v) {\n        return u ? v : - -a;\n    };\n    yield* rest;\n    return await f(a?.b?.[0]?.(new Foo(1, 2), import.meta.url));\n}\n",
+        },
+        Case{
+            .name = "control flow",
+            .src = "function cf(n, items) {\n    if (n > 0) {\n        while (n > 0) {\n            n--;\n        }\n    } else if (n < 0) {\n        do {\n            n++;\n        } while (n < 0);\n    } else {\n        for (let i = 0; i < 3; i++) {\n            if (i === 1)\n                continue;\n        }\n    }\n    for (const k in items) {\n        switch (k) {\n            case \"a\":\n                break;\n            default:\n                throw new Error(k);\n        }\n    }\n    try {\n        return items;\n    } catch (e) {\n        return null;\n    } finally {\n        debugger;\n    }\n}\n",
+        },
+        Case{
+            .name = "classes",
+            .src = "export class Child extends Base {\n    #secret = 1;\n    static {\n        console.log(\"init\");\n    }\n    constructor(x) {\n        super(x);\n        this.#secret = x;\n    }\n    get val() {\n        return this.#secret;\n    }\n    set val(v) {\n        this.#secret = v;\n    }\n    async run(a) {\n        return a;\n    }\n}\n",
+        },
+        Case{
+            .name = "modules",
+            .src = "import \"side-effect\";\nimport def, { a, b as c } from \"./m.js\";\nimport * as ns from \"./ns.js\" with { type: \"json\" };\nexport * from \"./re.js\";\nexport * as rns from \"./re2.js\";\nexport { a, c as d } from \"./m.js\";\nexport default def;\n",
+        },
+    }
+
+    var p = pr.new_printer(pr.default_printer_options())
+    defer p.free(a)
+
+    const parse_opts = po.SourceFileParseOptions{
+        .file_name = @as(rp.RootedFilePath, "/test.js"),
+        .path_key = "",
+        .external_module_indicator_options = po.ExternalModuleIndicatorOptions{
+            .jsx = false,
+            .force = false,
+        },
+    }
+
+    for (cases) |tc| {
+        io.print("=== ", tc.name)
+        const factory = ast.new_ast_store(a)
+        const diags = diag.new_diagnostic_store(a)
+        const parsed = parser.parse_source_file(a, factory, diags, parse_opts, tc.src, sk.SCRIPT_KIND_JS)
+        defer parsed.factory.free(a)
+        defer parsed.diags.free(a)
+        const out = p.emit_source_file(a, parsed.factory, parsed.file)
+        defer a.free(out)
+        if (@len(out) == 0 or out[@len(out) - 1] != '\n') {
+            @panic("expected trailing newline from emit_source_file")
+        }
+        io.print(out[0..@len(out) - 1])
+    }
+
+    // Exercise TextWriter UTF-16 column, indent, and trailing whitespace invariants.
+    var w = tw.new_text_writer("\n", 4)
+    defer w.free(a)
+    w.increase_indent()
+    if (w.get_column() != 4) {
+        @panic("expected indent column 4")
+    }
+    w.write(a, "😀 ")
+    if (w.get_column() != 7 or !w.has_trailing_whitespace()) {
+        @panic("expected UTF-16 column 7 and trailing whitespace")
+    }
+    w.write_line(a)
+    if (w.get_line() != 1 or !w.is_at_start_of_line()) {
+        @panic("expected line 1 at start of line")
+    }
+    w.write_symbol(a, "sym", 0)
+    if (w.get_column() != 7) {
+        @panic("expected column 7 after write_symbol")
+    }
+
+    // Exercise EmitFlags composite masks and emit_flags_has.
+    if (!ef.emit_flags_has(ef.EF_NO_SOURCE_MAP, ef.EF_NO_LEADING_SOURCE_MAP) or
+        !ef.emit_flags_has(ef.EF_NO_SOURCE_MAP, ef.EF_NO_TRAILING_SOURCE_MAP) or
+        ef.emit_flags_has(ef.EF_NO_SOURCE_MAP, ef.EF_SINGLE_LINE) or
+        !ef.emit_flags_has(ef.EF_NO_TOKEN_SOURCE_MAPS, ef.EF_NO_TOKEN_LEADING_SOURCE_MAPS) or
+        !ef.emit_flags_has(ef.EF_NO_COMMENTS, ef.EF_NO_LEADING_COMMENTS) or
+        !ef.emit_flags_has(ef.EF_NO_COMMENTS, ef.EF_NO_TRAILING_COMMENTS)) {
+        @panic("EmitFlags composite mask mismatch")
+    }
+}

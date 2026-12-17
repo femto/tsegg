@@ -39,15 +39,30 @@ const Relater = struct {
     opts: RelaterOptions
     active: Buf(PairKey)
     cache: Buf(CacheEntry)
+    tp_src: Buf(types.TypeId)
+    tp_dst: Buf(types.TypeId)
 
     fn free(sink self: Relater, a: Allocator) void {
         a.free(self.active)
         a.free(self.cache)
+        a.free(self.tp_src)
+        a.free(self.tp_dst)
     }
 
     fn clear_cache(inout self: Relater, a: Allocator) void {
         a.free(self.cache)
         self.cache = .empty
+    }
+
+    fn map_type_param(self: Relater, id: types.TypeId) types.TypeId {
+        var i: i64 = @len(self.tp_src) - 1
+        while (i >= 0) {
+            if (self.tp_src[i] == id) {
+                return self.tp_dst[i]
+            }
+            i = i - 1
+        }
+        return id
     }
 
     fn is_active(self: Relater, source: types.TypeId, target: types.TypeId, rel: RelationKind) bool {
@@ -95,7 +110,8 @@ const Relater = struct {
         return self.is_type_related_to(a, ts, source, target, RELATION_IDENTITY)
     }
 
-    fn is_type_related_to(inout self: Relater, a: Allocator, ts: types.TypeStore, source: types.TypeId, target: types.TypeId, rel: RelationKind) bool {
+    fn is_type_related_to(inout self: Relater, a: Allocator, ts: types.TypeStore, source_in: types.TypeId, target: types.TypeId, rel: RelationKind) bool {
+        const source = if (@len(self.tp_src) > 0) self.map_type_param(source_in) else source_in
         if (source == target) {
             return true
         }
@@ -169,14 +185,16 @@ const Relater = struct {
         if (cached >= 0) {
             return cached == 1
         }
-        if (@len(self.active) >= 64) {
+        if (@len(self.active) >= 500) {
             return false
         }
 
         a.push(&self.active, PairKey{ .source = source, .target = target, .rel = rel })
         const res = self.is_related_structured(a, ts, source, target, rel)
         _ = a.pop(&self.active)
-        self.store_cache(a, source, target, rel, res)
+        if (@len(self.tp_src) == 0) {
+            self.store_cache(a, source, target, rel, res)
+        }
         return res
     }
 
@@ -326,19 +344,54 @@ const Relater = struct {
         if (ss.kind != tt.kind) {
             return false
         }
+        const stps = ts.type_ids_of(ss.type_params)
+        const ttps = ts.type_ids_of(tt.type_params)
+        if (@len(stps) != @len(ttps)) {
+            return false
+        }
         const sp = ts.params_of(ss.params)
         const tp = ts.params_of(tt.params)
         if (@len(sp) != @len(tp)) {
             return false
         }
+        const saved_tp_len = @len(self.tp_src)
+        var k: i64 = 0
+        while (k < @len(stps)) {
+            a.push(&self.tp_src, stps[k])
+            a.push(&self.tp_dst, ttps[k])
+            k = k + 1
+        }
+        var ok = true
+        k = 0
+        while (k < @len(stps)) {
+            const sc = ts.type_params[ts.data_idx(stps[k])].constraint
+            const tc = ts.type_params[ts.data_idx(ttps[k])].constraint
+            if ((sc == types.TYPE_ID_NONE) != (tc == types.TYPE_ID_NONE)) {
+                ok = false
+                break
+            }
+            if (sc != types.TYPE_ID_NONE and !self.is_type_identical_to(a, ts, sc, tc)) {
+                ok = false
+                break
+            }
+            k = k + 1
+        }
         var i: i64 = 0
-        while (i < @len(sp)) {
+        while (ok and i < @len(sp)) {
             if (sp[i].is_optional != tp[i].is_optional or sp[i].is_rest != tp[i].is_rest or !self.is_type_identical_to(a, ts, sp[i].type_id, tp[i].type_id)) {
-                return false
+                ok = false
+                break
             }
             i = i + 1
         }
-        return self.is_type_identical_to(a, ts, ss.return_type, tt.return_type)
+        if (ok) {
+            ok = self.is_type_identical_to(a, ts, ss.return_type, tt.return_type)
+        }
+        while (@len(self.tp_src) > saved_tp_len) {
+            _ = a.pop(&self.tp_src)
+            _ = a.pop(&self.tp_dst)
+        }
+        return ok
     }
 
     fn is_related_structured(inout self: Relater, a: Allocator, ts: types.TypeStore, source: types.TypeId, target: types.TypeId, rel: RelationKind) bool {
@@ -450,9 +503,32 @@ const Relater = struct {
             return self.is_tuple_related_to(a, ts, source, target, rel)
         }
 
-        // 8. Object -> Object structural check
+        // 8. Object -> Object (and Array/Tuple -> Object with built-in length / number index)
         if (sk == types.TYPE_KIND_OBJECT and tk == types.TYPE_KIND_OBJECT) {
             return self.is_object_related_to(a, ts, source, target, rel)
+        }
+        if ((sk == types.TYPE_KIND_ARRAY or sk == types.TYPE_KIND_TUPLE) and tk == types.TYPE_KIND_OBJECT) {
+            const to = ts.objects[ts.data_idx(target)]
+            const len_prop = [_]types.PropertyInfo{
+                types.PropertyInfo{ .name = "length", .type_id = ts.number_type, .is_optional = false, .is_readonly = false },
+            }
+            if (sk == types.TYPE_KIND_ARRAY) {
+                const sa = ts.arrays[ts.data_idx(source)]
+                const num_idx = [_]types.IndexInfo{
+                    types.IndexInfo{ .param_name = "n", .key_type = ts.number_type, .value_type = sa.element_type, .is_readonly = sa.is_readonly },
+                }
+                return self.check_structural_members(
+                    a, ts, tf.OBJECT_FLAGS_INTERFACE,
+                    len_prop[0..], [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0], [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0], num_idx[0..],
+                    ts.props_of(to.props), ts.sig_ids_of(to.call_sigs), ts.sig_ids_of(to.construct_sigs), ts.index_infos_of(to.index_infos), rel,
+                )
+            }
+            return self.check_structural_members(
+                a, ts, tf.OBJECT_FLAGS_INTERFACE,
+                len_prop[0..], [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0], [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0],
+                [_]types.IndexInfo{ types.IndexInfo{ .param_name = "", .key_type = types.TYPE_ID_NONE, .value_type = types.TYPE_ID_NONE, .is_readonly = false } }[0..0],
+                ts.props_of(to.props), ts.sig_ids_of(to.call_sigs), ts.sig_ids_of(to.construct_sigs), ts.index_infos_of(to.index_infos), rel,
+            )
         }
 
         return false
@@ -536,7 +612,7 @@ const Relater = struct {
         const si = ts.index_infos_of(so.index_infos)
         const ti = ts.index_infos_of(to.index_infos)
 
-        return self.check_structural_members(a, ts, sp, sc, sk, si, tp, tc, tk, ti, rel)
+        return self.check_structural_members(a, ts, ts.object_flags(source), sp, sc, sk, si, tp, tc, tk, ti, rel)
     }
 
     fn is_intersection_related_to_object(inout self: Relater, a: Allocator, ts: types.TypeStore, members: []types.TypeId, target: types.TypeId, rel: RelationKind) bool {
@@ -548,21 +624,20 @@ const Relater = struct {
         defer a.free(merged_ctor)
         var merged_idx: Buf(types.IndexInfo) = .empty
         defer a.free(merged_idx)
+        var all_anonymous = true
 
         var i: i64 = 0
         while (i < @len(members)) {
             const m = members[i]
             if (ts.kind(m) == types.TYPE_KIND_OBJECT) {
+                if (!tf.object_flags_has(ts.object_flags(m), tf.OBJECT_FLAGS_ANONYMOUS)) {
+                    all_anonymous = false
+                }
                 const mo = ts.objects[ts.data_idx(m)]
                 const mp = ts.props_of(mo.props)
                 var j: i64 = 0
                 while (j < @len(mp)) {
-                    const existing = find_prop_by_name(merged_props[0..], mp[j].name)
-                    if (existing < 0) {
-                        a.push(&merged_props, mp[j])
-                    } else if (merged_props[existing].is_optional and !mp[j].is_optional) {
-                        merged_props[existing].is_optional = false
-                    }
+                    a.push(&merged_props, mp[j])
                     j = j + 1
                 }
                 const mc = ts.sig_ids_of(mo.call_sigs)
@@ -588,9 +663,11 @@ const Relater = struct {
         }
 
         const to = ts.objects[ts.data_idx(target)]
+        const src_flags = if (all_anonymous) tf.OBJECT_FLAGS_ANONYMOUS else tf.OBJECT_FLAGS_INTERFACE
         return self.check_structural_members(
             a,
             ts,
+            src_flags,
             merged_props[0..],
             merged_call[0..],
             merged_ctor[0..],
@@ -607,6 +684,7 @@ const Relater = struct {
         inout self: Relater,
         a: Allocator,
         ts: types.TypeStore,
+        src_obj_flags: tf.ObjectFlags,
         sp: []types.PropertyInfo,
         sc: []types.SignatureId,
         sk: []types.SignatureId,
@@ -617,17 +695,31 @@ const Relater = struct {
         ti: []types.IndexInfo,
         rel: RelationKind,
     ) bool {
-        // 1. Properties
+        // 1. Properties (supports multiple entries for the same name from intersection constituents)
         var i: i64 = 0
         while (i < @len(tp)) {
             const tprop = tp[i]
-            const sidx = find_prop_by_name(sp, tprop.name)
-            if (sidx >= 0) {
-                const sprop = sp[sidx]
-                if (self.opts.strict_null_checks and sprop.is_optional and !tprop.is_optional) {
+            var found_any = false
+            var all_optional = true
+            var any_type_ok = false
+            var j: i64 = 0
+            while (j < @len(sp)) {
+                if (sp[j].name == tprop.name) {
+                    found_any = true
+                    if (!sp[j].is_optional) {
+                        all_optional = false
+                    }
+                    if (self.is_type_related_to(a, ts, sp[j].type_id, tprop.type_id, rel)) {
+                        any_type_ok = true
+                    }
+                }
+                j = j + 1
+            }
+            if (found_any) {
+                if (all_optional and !tprop.is_optional) {
                     return false
                 }
-                if (!self.is_type_related_to(a, ts, sprop.type_id, tprop.type_id, rel)) {
+                if (!any_type_ok) {
                     return false
                 }
             } else if (!tprop.is_optional) {
@@ -677,11 +769,17 @@ const Relater = struct {
         while (i < @len(ti)) {
             const tinfo = ti[i]
             const key_fl = ts.flags(tinfo.key_type)
-            const s_idx = find_index_info(ts, si, key_fl)
+            var s_idx = find_index_info(ts, si, key_fl)
+            // String index signature also covers numeric index signatures
+            if (s_idx < 0 and tf.type_flags_has(key_fl, tf.TYPE_FLAGS_NUMBER)) {
+                s_idx = find_index_info(ts, si, tf.TYPE_FLAGS_STRING)
+            }
             if (s_idx >= 0) {
                 if (!self.is_type_related_to(a, ts, si[s_idx].value_type, tinfo.value_type, rel)) {
                     return false
                 }
+            } else if (!tf.object_flags_has(src_obj_flags, tf.OBJECT_FLAGS_ANONYMOUS)) {
+                return false
             }
             // Every property of source must satisfy a target string index signature
             if (tf.type_flags_has(key_fl, tf.TYPE_FLAGS_STRING)) {
@@ -709,13 +807,41 @@ const Relater = struct {
             return false
         }
 
+        const stps = ts.type_ids_of(ss.type_params)
+        const ttps = ts.type_ids_of(tt.type_params)
+        const saved_tp_len = @len(self.tp_src)
+        if (@len(stps) > 0 and @len(stps) == @len(ttps)) {
+            var k: i64 = 0
+            while (k < @len(stps)) {
+                a.push(&self.tp_src, stps[k])
+                a.push(&self.tp_dst, ttps[k])
+                k = k + 1
+            }
+            k = 0
+            while (k < @len(stps)) {
+                const sc = ts.type_params[ts.data_idx(stps[k])].constraint
+                const tc = ts.type_params[ts.data_idx(ttps[k])].constraint
+                if (sc != types.TYPE_ID_NONE) {
+                    const effective_tc = if (tc != types.TYPE_ID_NONE) tc else ts.unknown_type
+                    if (!self.is_type_related_to(a, ts, effective_tc, sc, rel)) {
+                        while (@len(self.tp_src) > saved_tp_len) {
+                            _ = a.pop(&self.tp_src)
+                            _ = a.pop(&self.tp_dst)
+                        }
+                        return false
+                    }
+                }
+                k = k + 1
+            }
+        }
+
         const sp = ts.params_of(ss.params)
         const tp = ts.params_of(tt.params)
 
         const s_has_rest = @len(sp) > 0 and sp[@len(sp) - 1].is_rest
         const t_has_rest = @len(tp) > 0 and tp[@len(tp) - 1].is_rest
 
-        // Count minimum required parameters of source
+        // Count minimum required parameters of source and target
         var s_min: i64 = 0
         var i: i64 = 0
         while (i < @len(sp)) {
@@ -724,9 +850,21 @@ const Relater = struct {
             }
             i = i + 1
         }
+        var t_min: i64 = 0
+        i = 0
+        while (i < @len(tp)) {
+            if (!tp[i].is_optional and !tp[i].is_rest) {
+                t_min = i + 1
+            }
+            i = i + 1
+        }
 
-        // Source cannot require more parameters than target provides (unless target has rest)
-        if (!t_has_rest and s_min > @len(tp)) {
+        // Source cannot require more parameters than target's minimum arity (unless target has rest)
+        if (!t_has_rest and s_min > t_min) {
+            while (@len(self.tp_src) > saved_tp_len) {
+                _ = a.pop(&self.tp_src)
+                _ = a.pop(&self.tp_dst)
+            }
             return false
         }
 
@@ -739,6 +877,7 @@ const Relater = struct {
             param_count = @len(tp)
         }
 
+        var ok = true
         i = 0
         while (i < param_count) {
             const s_type = get_param_type_at(ts, sp, i)
@@ -747,11 +886,13 @@ const Relater = struct {
                 const contra = self.is_type_related_to(a, ts, t_type, s_type, rel)
                 if (!contra) {
                     if (self.opts.strict_function_types) {
-                        return false
+                        ok = false
+                        break
                     }
                     // Bivariant fallback when !strict_function_types
                     if (!self.is_type_related_to(a, ts, s_type, t_type, rel)) {
-                        return false
+                        ok = false
+                        break
                     }
                 }
             }
@@ -759,10 +900,15 @@ const Relater = struct {
         }
 
         // Return type: in assignable relation, any return type is assignable to `void`
-        if (rel == RELATION_ASSIGNABLE and tf.type_flags_has(ts.flags(tt.return_type), tf.TYPE_FLAGS_VOID)) {
-            return true
+        if (ok and !(rel == RELATION_ASSIGNABLE and tf.type_flags_has(ts.flags(tt.return_type), tf.TYPE_FLAGS_VOID))) {
+            ok = self.is_type_related_to(a, ts, ss.return_type, tt.return_type, rel)
         }
-        return self.is_type_related_to(a, ts, ss.return_type, tt.return_type, rel)
+
+        while (@len(self.tp_src) > saved_tp_len) {
+            _ = a.pop(&self.tp_src)
+            _ = a.pop(&self.tp_dst)
+        }
+        return ok
     }
 }
 
@@ -822,5 +968,7 @@ fn new_relater(opts: RelaterOptions) Relater {
         .opts = opts,
         .active = .empty,
         .cache = .empty,
+        .tp_src = .empty,
+        .tp_dst = .empty,
     }
 }

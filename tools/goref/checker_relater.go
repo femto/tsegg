@@ -44,6 +44,8 @@ declare const o_ab: { a: number; b: string };
 declare const o_a_opt_b: { a: number; b?: string };
 declare const o_opt_a: { a?: number };
 declare const o_dict_num: { [k: string]: number };
+declare const o_num_dict: { [k: number]: number };
+declare const o_len: { length: number };
 declare const o_ab_num: { a: number; b: number };
 declare const i_a_b: { a: number } & { b: string };
 
@@ -60,11 +62,14 @@ declare const fn_0_void: () => void;
 declare const fn_0_num: () => number;
 declare const fn_1_num_void: (a: number) => void;
 declare const fn_2_num_str_void: (a: number, b: string) => void;
+declare const fn_2_num_opt_str_void: (a: number, b?: string) => void;
 declare const fn_sn_to_num: (a: string | number) => number;
 declare const fn_str_to_num: (a: string) => number;
 declare const fn_str_to_sn: (a: string) => string | number;
 declare const ctor_num_obj: new (x: number) => object;
 declare const ctor_num_ab: new (x: number) => { a: number; b: string };
+declare const ctor_str_obj: new (x: string) => object;
+declare const ctor_sn_obj: new (x: string | number) => object;
 `
 
 	fs := vfstest.FromMap(map[string]string{
@@ -145,6 +150,9 @@ declare const ctor_num_ab: new (x: number) => { a: number; b: string };
 		{"o_ab_num", "o_dict_num"},
 		{"o_ab", "o_dict_num"},
 		{"o_dict_num", "o_a"},
+		{"o_dict_num", "o_num_dict"},
+		{"arr_num", "o_len"},
+		{"tup_sn", "o_len"},
 
 		// Arrays & tuples
 		{"arr_num", "arr_ro_num"},
@@ -162,12 +170,15 @@ declare const ctor_num_ab: new (x: number) => { a: number; b: string };
 		{"fn_0_void", "fn_0_num"},
 		{"fn_1_num_void", "fn_2_num_str_void"},
 		{"fn_2_num_str_void", "fn_1_num_void"},
+		{"fn_2_num_str_void", "fn_2_num_opt_str_void"},
+		{"fn_1_num_void", "fn_2_num_opt_str_void"},
 		{"fn_sn_to_num", "fn_str_to_num"},
 		{"fn_str_to_num", "fn_sn_to_num"},
 		{"fn_str_to_num", "fn_str_to_sn"},
 		{"fn_str_to_sn", "fn_str_to_num"},
 		{"ctor_num_ab", "ctor_num_obj"},
 		{"ctor_num_obj", "ctor_num_ab"},
+		{"ctor_str_obj", "ctor_sn_obj"},
 	}
 
 	fmt.Println("=== assignability")

@@ -38,6 +38,9 @@ o_a -> o_opt_a: true
 o_ab_num -> o_dict_num: true
 o_ab -> o_dict_num: false
 o_dict_num -> o_a: false
+o_dict_num -> o_num_dict: true
+arr_num -> o_len: true
+tup_sn -> o_len: true
 arr_num -> arr_ro_num: true
 arr_ro_num -> arr_num: false
 arr_num -> arr_sn: true
@@ -51,9 +54,12 @@ fn_0_num -> fn_0_void: true
 fn_0_void -> fn_0_num: false
 fn_1_num_void -> fn_2_num_str_void: true
 fn_2_num_str_void -> fn_1_num_void: false
+fn_2_num_str_void -> fn_2_num_opt_str_void: false
+fn_1_num_void -> fn_2_num_opt_str_void: true
 fn_sn_to_num -> fn_str_to_num: true
 fn_str_to_num -> fn_sn_to_num: false
 fn_str_to_num -> fn_str_to_sn: true
 fn_str_to_sn -> fn_str_to_num: false
 ctor_num_ab -> ctor_num_obj: true
 ctor_num_obj -> ctor_num_ab: false
+ctor_str_obj -> ctor_sn_obj: false

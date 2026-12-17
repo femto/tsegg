@@ -75,6 +75,16 @@ fn main(a: Allocator, io: Io) void {
         [_]types.PropertyInfo{ types.PropertyInfo{ .name = "", .type_id = types.TYPE_ID_NONE, .is_optional = false, .is_readonly = false } }[0..0],
         [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0], [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0],
         [_]types.IndexInfo{ types.IndexInfo{ .param_name = "k", .key_type = t_str, .value_type = t_num, .is_readonly = false } }[0..])
+    const o_num_dict = ts.new_object_type(a, tf.OBJECT_FLAGS_ANONYMOUS, "",
+        [_]types.TypeId{ types.TYPE_ID_NONE }[0..0], [_]types.TypeId{ types.TYPE_ID_NONE }[0..0],
+        [_]types.PropertyInfo{ types.PropertyInfo{ .name = "", .type_id = types.TYPE_ID_NONE, .is_optional = false, .is_readonly = false } }[0..0],
+        [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0], [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0],
+        [_]types.IndexInfo{ types.IndexInfo{ .param_name = "k", .key_type = t_num, .value_type = t_num, .is_readonly = false } }[0..])
+    const o_len = ts.new_object_type(a, tf.OBJECT_FLAGS_ANONYMOUS, "",
+        [_]types.TypeId{ types.TYPE_ID_NONE }[0..0], [_]types.TypeId{ types.TYPE_ID_NONE }[0..0],
+        [_]types.PropertyInfo{ types.PropertyInfo{ .name = "length", .type_id = t_num, .is_optional = false, .is_readonly = false } }[0..],
+        [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0], [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0],
+        [_]types.IndexInfo{ types.IndexInfo{ .param_name = "", .key_type = types.TYPE_ID_NONE, .value_type = types.TYPE_ID_NONE, .is_readonly = false } }[0..0])
     const o_ab_num = ts.new_object_type(a, tf.OBJECT_FLAGS_ANONYMOUS, "",
         [_]types.TypeId{ types.TYPE_ID_NONE }[0..0], [_]types.TypeId{ types.TYPE_ID_NONE }[0..0],
         [_]types.PropertyInfo{
@@ -105,6 +115,11 @@ fn main(a: Allocator, io: Io) void {
             types.SignatureParam{ .name = "a", .type_id = t_num, .is_optional = false, .is_rest = false },
             types.SignatureParam{ .name = "b", .type_id = t_str, .is_optional = false, .is_rest = false },
         }[0..], t_void))
+    const fn_2_num_opt_str_void = ts.new_function_type(a, ts.new_signature(a, tf.SIGNATURE_KIND_CALL, [_]types.TypeId{ types.TYPE_ID_NONE }[0..0],
+        [_]types.SignatureParam{
+            types.SignatureParam{ .name = "a", .type_id = t_num, .is_optional = false, .is_rest = false },
+            types.SignatureParam{ .name = "b", .type_id = u_str_undef, .is_optional = true, .is_rest = false },
+        }[0..], t_void))
     const fn_sn_to_num = ts.new_function_type(a, ts.new_signature(a, tf.SIGNATURE_KIND_CALL, [_]types.TypeId{ types.TYPE_ID_NONE }[0..0],
         [_]types.SignatureParam{ types.SignatureParam{ .name = "a", .type_id = u_sn, .is_optional = false, .is_rest = false } }[0..], t_num))
     const fn_str_to_num = ts.new_function_type(a, ts.new_signature(a, tf.SIGNATURE_KIND_CALL, [_]types.TypeId{ types.TYPE_ID_NONE }[0..0],
@@ -115,6 +130,10 @@ fn main(a: Allocator, io: Io) void {
         [_]types.SignatureParam{ types.SignatureParam{ .name = "x", .type_id = t_num, .is_optional = false, .is_rest = false } }[0..], t_obj))
     const ctor_num_ab = ts.new_function_type(a, ts.new_signature(a, tf.SIGNATURE_KIND_CONSTRUCT, [_]types.TypeId{ types.TYPE_ID_NONE }[0..0],
         [_]types.SignatureParam{ types.SignatureParam{ .name = "x", .type_id = t_num, .is_optional = false, .is_rest = false } }[0..], o_ab))
+    const ctor_str_obj = ts.new_function_type(a, ts.new_signature(a, tf.SIGNATURE_KIND_CONSTRUCT, [_]types.TypeId{ types.TYPE_ID_NONE }[0..0],
+        [_]types.SignatureParam{ types.SignatureParam{ .name = "x", .type_id = t_str, .is_optional = false, .is_rest = false } }[0..], t_obj))
+    const ctor_sn_obj = ts.new_function_type(a, ts.new_signature(a, tf.SIGNATURE_KIND_CONSTRUCT, [_]types.TypeId{ types.TYPE_ID_NONE }[0..0],
+        [_]types.SignatureParam{ types.SignatureParam{ .name = "x", .type_id = u_sn, .is_optional = false, .is_rest = false } }[0..], t_obj))
 
     io.print("=== assignability")
     check(a, io, &r, ts, "t_never", t_never, "t_str", t_str)
@@ -160,6 +179,9 @@ fn main(a: Allocator, io: Io) void {
     check(a, io, &r, ts, "o_ab_num", o_ab_num, "o_dict_num", o_dict_num)
     check(a, io, &r, ts, "o_ab", o_ab, "o_dict_num", o_dict_num)
     check(a, io, &r, ts, "o_dict_num", o_dict_num, "o_a", o_a)
+    check(a, io, &r, ts, "o_dict_num", o_dict_num, "o_num_dict", o_num_dict)
+    check(a, io, &r, ts, "arr_num", arr_num, "o_len", o_len)
+    check(a, io, &r, ts, "tup_sn", tup_sn, "o_len", o_len)
 
     check(a, io, &r, ts, "arr_num", arr_num, "arr_ro_num", arr_ro_num)
     check(a, io, &r, ts, "arr_ro_num", arr_ro_num, "arr_num", arr_num)
@@ -175,12 +197,15 @@ fn main(a: Allocator, io: Io) void {
     check(a, io, &r, ts, "fn_0_void", fn_0_void, "fn_0_num", fn_0_num)
     check(a, io, &r, ts, "fn_1_num_void", fn_1_num_void, "fn_2_num_str_void", fn_2_num_str_void)
     check(a, io, &r, ts, "fn_2_num_str_void", fn_2_num_str_void, "fn_1_num_void", fn_1_num_void)
+    check(a, io, &r, ts, "fn_2_num_str_void", fn_2_num_str_void, "fn_2_num_opt_str_void", fn_2_num_opt_str_void)
+    check(a, io, &r, ts, "fn_1_num_void", fn_1_num_void, "fn_2_num_opt_str_void", fn_2_num_opt_str_void)
     check(a, io, &r, ts, "fn_sn_to_num", fn_sn_to_num, "fn_str_to_num", fn_str_to_num)
     check(a, io, &r, ts, "fn_str_to_num", fn_str_to_num, "fn_sn_to_num", fn_sn_to_num)
     check(a, io, &r, ts, "fn_str_to_num", fn_str_to_num, "fn_str_to_sn", fn_str_to_sn)
     check(a, io, &r, ts, "fn_str_to_sn", fn_str_to_sn, "fn_str_to_num", fn_str_to_num)
     check(a, io, &r, ts, "ctor_num_ab", ctor_num_ab, "ctor_num_obj", ctor_num_obj)
     check(a, io, &r, ts, "ctor_num_obj", ctor_num_obj, "ctor_num_ab", ctor_num_ab)
+    check(a, io, &r, ts, "ctor_str_obj", ctor_str_obj, "ctor_sn_obj", ctor_sn_obj)
 
     // Sanity checks for subtype and identity relations
     if (r.is_type_subtype_of(a, ts, t_any, t_str)) {

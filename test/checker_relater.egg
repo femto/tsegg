@@ -1,0 +1,196 @@
+uses alloc
+uses io
+
+const tf = @import("tsegg/checker/typeflags")
+const types = @import("tsegg/checker/types")
+const rel = @import("tsegg/checker/relater")
+const jsnum = @import("tsegg/jsnum/jsnum")
+
+fn check(a: Allocator, io: Io, inout r: rel.Relater, ts: types.TypeStore, sname: str, s: types.TypeId, tname: str, t: types.TypeId) void {
+    const ok = r.is_type_assignable_to(a, ts, s, t)
+    io.print(sname, " -> ", tname, ": ", if (ok) "true" else "false")
+}
+
+fn main(a: Allocator, io: Io) void {
+    var ts = types.new_type_store(a)
+    defer ts.free(a)
+
+    var r = rel.new_relater(rel.default_relater_options())
+    defer r.free(a)
+
+    const t_any = ts.any_type
+    const t_unknown = ts.unknown_type
+    const t_never = ts.never_type
+    const t_void = ts.void_type
+    const t_undef = ts.undefined_type
+    const t_null = ts.null_type
+    const t_str = ts.string_type
+    const t_num = ts.number_type
+    const t_bool = ts.boolean_type
+    const t_obj = ts.non_primitive_type
+    const t_empty = ts.empty_object_type
+
+    const l_a = ts.get_string_literal_type(a, "a")
+    const l_42 = ts.get_number_literal_type(a, @as(jsnum.Number, 42.0))
+    const l_true = ts.get_boolean_literal_type(true)
+
+    const u_sn = ts.get_union_type(a, [_]types.TypeId{ t_str, t_num }[0..])
+    const u_str_null = ts.get_union_type(a, [_]types.TypeId{ t_str, t_null }[0..])
+    const u_num_undef = ts.get_union_type(a, [_]types.TypeId{ t_num, t_undef }[0..])
+    const u_str_undef = ts.get_union_type(a, [_]types.TypeId{ t_str, t_undef }[0..])
+
+    const o_a = ts.new_object_type(a, tf.OBJECT_FLAGS_ANONYMOUS, "",
+        [_]types.TypeId{ types.TYPE_ID_NONE }[0..0], [_]types.TypeId{ types.TYPE_ID_NONE }[0..0],
+        [_]types.PropertyInfo{ types.PropertyInfo{ .name = "a", .type_id = t_num, .is_optional = false, .is_readonly = false } }[0..],
+        [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0], [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0],
+        [_]types.IndexInfo{ types.IndexInfo{ .param_name = "", .key_type = types.TYPE_ID_NONE, .value_type = types.TYPE_ID_NONE, .is_readonly = false } }[0..0])
+    const o_b = ts.new_object_type(a, tf.OBJECT_FLAGS_ANONYMOUS, "",
+        [_]types.TypeId{ types.TYPE_ID_NONE }[0..0], [_]types.TypeId{ types.TYPE_ID_NONE }[0..0],
+        [_]types.PropertyInfo{ types.PropertyInfo{ .name = "b", .type_id = t_str, .is_optional = false, .is_readonly = false } }[0..],
+        [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0], [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0],
+        [_]types.IndexInfo{ types.IndexInfo{ .param_name = "", .key_type = types.TYPE_ID_NONE, .value_type = types.TYPE_ID_NONE, .is_readonly = false } }[0..0])
+    const o_ab = ts.new_object_type(a, tf.OBJECT_FLAGS_ANONYMOUS, "",
+        [_]types.TypeId{ types.TYPE_ID_NONE }[0..0], [_]types.TypeId{ types.TYPE_ID_NONE }[0..0],
+        [_]types.PropertyInfo{
+            types.PropertyInfo{ .name = "a", .type_id = t_num, .is_optional = false, .is_readonly = false },
+            types.PropertyInfo{ .name = "b", .type_id = t_str, .is_optional = false, .is_readonly = false },
+        }[0..],
+        [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0], [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0],
+        [_]types.IndexInfo{ types.IndexInfo{ .param_name = "", .key_type = types.TYPE_ID_NONE, .value_type = types.TYPE_ID_NONE, .is_readonly = false } }[0..0])
+    const o_a_opt_b = ts.new_object_type(a, tf.OBJECT_FLAGS_ANONYMOUS, "",
+        [_]types.TypeId{ types.TYPE_ID_NONE }[0..0], [_]types.TypeId{ types.TYPE_ID_NONE }[0..0],
+        [_]types.PropertyInfo{
+            types.PropertyInfo{ .name = "a", .type_id = t_num, .is_optional = false, .is_readonly = false },
+            types.PropertyInfo{ .name = "b", .type_id = u_str_undef, .is_optional = true, .is_readonly = false },
+        }[0..],
+        [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0], [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0],
+        [_]types.IndexInfo{ types.IndexInfo{ .param_name = "", .key_type = types.TYPE_ID_NONE, .value_type = types.TYPE_ID_NONE, .is_readonly = false } }[0..0])
+    const o_opt_a = ts.new_object_type(a, tf.OBJECT_FLAGS_ANONYMOUS, "",
+        [_]types.TypeId{ types.TYPE_ID_NONE }[0..0], [_]types.TypeId{ types.TYPE_ID_NONE }[0..0],
+        [_]types.PropertyInfo{ types.PropertyInfo{ .name = "a", .type_id = u_num_undef, .is_optional = true, .is_readonly = false } }[0..],
+        [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0], [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0],
+        [_]types.IndexInfo{ types.IndexInfo{ .param_name = "", .key_type = types.TYPE_ID_NONE, .value_type = types.TYPE_ID_NONE, .is_readonly = false } }[0..0])
+    const o_dict_num = ts.new_object_type(a, tf.OBJECT_FLAGS_ANONYMOUS, "",
+        [_]types.TypeId{ types.TYPE_ID_NONE }[0..0], [_]types.TypeId{ types.TYPE_ID_NONE }[0..0],
+        [_]types.PropertyInfo{ types.PropertyInfo{ .name = "", .type_id = types.TYPE_ID_NONE, .is_optional = false, .is_readonly = false } }[0..0],
+        [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0], [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0],
+        [_]types.IndexInfo{ types.IndexInfo{ .param_name = "k", .key_type = t_str, .value_type = t_num, .is_readonly = false } }[0..])
+    const o_ab_num = ts.new_object_type(a, tf.OBJECT_FLAGS_ANONYMOUS, "",
+        [_]types.TypeId{ types.TYPE_ID_NONE }[0..0], [_]types.TypeId{ types.TYPE_ID_NONE }[0..0],
+        [_]types.PropertyInfo{
+            types.PropertyInfo{ .name = "a", .type_id = t_num, .is_optional = false, .is_readonly = false },
+            types.PropertyInfo{ .name = "b", .type_id = t_num, .is_optional = false, .is_readonly = false },
+        }[0..],
+        [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0], [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0],
+        [_]types.IndexInfo{ types.IndexInfo{ .param_name = "", .key_type = types.TYPE_ID_NONE, .value_type = types.TYPE_ID_NONE, .is_readonly = false } }[0..0])
+    const i_a_b = ts.get_intersection_type(a, [_]types.TypeId{ o_a, o_b }[0..])
+
+    const arr_num = ts.new_array_type(a, t_num, false)
+    const arr_ro_num = ts.new_array_type(a, t_num, true)
+    const arr_sn = ts.new_array_type(a, u_sn, false)
+    const tup_sn = ts.new_tuple_type(a, [_]types.TypeId{ t_str, t_num }[0..], [_]tf.ElementFlags{ tf.ELEMENT_FLAGS_REQUIRED, tf.ELEMENT_FLAGS_REQUIRED }[0..], false)
+    const tup_s_opt_n = ts.new_tuple_type(a, [_]types.TypeId{ t_str, u_num_undef }[0..], [_]tf.ElementFlags{ tf.ELEMENT_FLAGS_REQUIRED, tf.ELEMENT_FLAGS_OPTIONAL }[0..], false)
+    const tup_s_rest_n = ts.new_tuple_type(a, [_]types.TypeId{ t_str, t_num }[0..], [_]tf.ElementFlags{ tf.ELEMENT_FLAGS_REQUIRED, tf.ELEMENT_FLAGS_REST }[0..], false)
+    const tup_snn = ts.new_tuple_type(a, [_]types.TypeId{ t_str, t_num, t_num }[0..], [_]tf.ElementFlags{ tf.ELEMENT_FLAGS_REQUIRED, tf.ELEMENT_FLAGS_REQUIRED, tf.ELEMENT_FLAGS_REQUIRED }[0..], false)
+    const tup_ro_sn = ts.new_tuple_type(a, [_]types.TypeId{ t_str, t_num }[0..], [_]tf.ElementFlags{ tf.ELEMENT_FLAGS_REQUIRED, tf.ELEMENT_FLAGS_REQUIRED }[0..], true)
+
+    const fn_0_void = ts.new_function_type(a, ts.new_signature(a, tf.SIGNATURE_KIND_CALL, [_]types.TypeId{ types.TYPE_ID_NONE }[0..0],
+        [_]types.SignatureParam{ types.SignatureParam{ .name = "", .type_id = types.TYPE_ID_NONE, .is_optional = false, .is_rest = false } }[0..0], t_void))
+    const fn_0_num = ts.new_function_type(a, ts.new_signature(a, tf.SIGNATURE_KIND_CALL, [_]types.TypeId{ types.TYPE_ID_NONE }[0..0],
+        [_]types.SignatureParam{ types.SignatureParam{ .name = "", .type_id = types.TYPE_ID_NONE, .is_optional = false, .is_rest = false } }[0..0], t_num))
+    const fn_1_num_void = ts.new_function_type(a, ts.new_signature(a, tf.SIGNATURE_KIND_CALL, [_]types.TypeId{ types.TYPE_ID_NONE }[0..0],
+        [_]types.SignatureParam{ types.SignatureParam{ .name = "a", .type_id = t_num, .is_optional = false, .is_rest = false } }[0..], t_void))
+    const fn_2_num_str_void = ts.new_function_type(a, ts.new_signature(a, tf.SIGNATURE_KIND_CALL, [_]types.TypeId{ types.TYPE_ID_NONE }[0..0],
+        [_]types.SignatureParam{
+            types.SignatureParam{ .name = "a", .type_id = t_num, .is_optional = false, .is_rest = false },
+            types.SignatureParam{ .name = "b", .type_id = t_str, .is_optional = false, .is_rest = false },
+        }[0..], t_void))
+    const fn_sn_to_num = ts.new_function_type(a, ts.new_signature(a, tf.SIGNATURE_KIND_CALL, [_]types.TypeId{ types.TYPE_ID_NONE }[0..0],
+        [_]types.SignatureParam{ types.SignatureParam{ .name = "a", .type_id = u_sn, .is_optional = false, .is_rest = false } }[0..], t_num))
+    const fn_str_to_num = ts.new_function_type(a, ts.new_signature(a, tf.SIGNATURE_KIND_CALL, [_]types.TypeId{ types.TYPE_ID_NONE }[0..0],
+        [_]types.SignatureParam{ types.SignatureParam{ .name = "a", .type_id = t_str, .is_optional = false, .is_rest = false } }[0..], t_num))
+    const fn_str_to_sn = ts.new_function_type(a, ts.new_signature(a, tf.SIGNATURE_KIND_CALL, [_]types.TypeId{ types.TYPE_ID_NONE }[0..0],
+        [_]types.SignatureParam{ types.SignatureParam{ .name = "a", .type_id = t_str, .is_optional = false, .is_rest = false } }[0..], u_sn))
+    const ctor_num_obj = ts.new_function_type(a, ts.new_signature(a, tf.SIGNATURE_KIND_CONSTRUCT, [_]types.TypeId{ types.TYPE_ID_NONE }[0..0],
+        [_]types.SignatureParam{ types.SignatureParam{ .name = "x", .type_id = t_num, .is_optional = false, .is_rest = false } }[0..], t_obj))
+    const ctor_num_ab = ts.new_function_type(a, ts.new_signature(a, tf.SIGNATURE_KIND_CONSTRUCT, [_]types.TypeId{ types.TYPE_ID_NONE }[0..0],
+        [_]types.SignatureParam{ types.SignatureParam{ .name = "x", .type_id = t_num, .is_optional = false, .is_rest = false } }[0..], o_ab))
+
+    io.print("=== assignability")
+    check(a, io, &r, ts, "t_never", t_never, "t_str", t_str)
+    check(a, io, &r, ts, "t_str", t_str, "t_unknown", t_unknown)
+    check(a, io, &r, ts, "t_unknown", t_unknown, "t_str", t_str)
+    check(a, io, &r, ts, "t_any", t_any, "t_str", t_str)
+    check(a, io, &r, ts, "t_str", t_str, "t_any", t_any)
+    check(a, io, &r, ts, "t_any", t_any, "t_never", t_never)
+    check(a, io, &r, ts, "t_undef", t_undef, "t_void", t_void)
+    check(a, io, &r, ts, "t_void", t_void, "t_undef", t_undef)
+    check(a, io, &r, ts, "t_null", t_null, "t_str", t_str)
+    check(a, io, &r, ts, "t_undef", t_undef, "t_str", t_str)
+
+    check(a, io, &r, ts, "l_a", l_a, "t_str", t_str)
+    check(a, io, &r, ts, "t_str", t_str, "l_a", l_a)
+    check(a, io, &r, ts, "l_42", l_42, "t_num", t_num)
+    check(a, io, &r, ts, "l_true", l_true, "t_bool", t_bool)
+    check(a, io, &r, ts, "t_bool", t_bool, "l_true", l_true)
+
+    check(a, io, &r, ts, "o_a", o_a, "t_obj", t_obj)
+    check(a, io, &r, ts, "arr_num", arr_num, "t_obj", t_obj)
+    check(a, io, &r, ts, "fn_0_void", fn_0_void, "t_obj", t_obj)
+    check(a, io, &r, ts, "t_str", t_str, "t_obj", t_obj)
+    check(a, io, &r, ts, "t_str", t_str, "t_empty", t_empty)
+    check(a, io, &r, ts, "t_num", t_num, "t_empty", t_empty)
+    check(a, io, &r, ts, "t_null", t_null, "t_empty", t_empty)
+    check(a, io, &r, ts, "t_undef", t_undef, "t_empty", t_empty)
+    check(a, io, &r, ts, "t_unknown", t_unknown, "t_empty", t_empty)
+
+    check(a, io, &r, ts, "t_str", t_str, "u_sn", u_sn)
+    check(a, io, &r, ts, "u_sn", u_sn, "t_str", t_str)
+    check(a, io, &r, ts, "l_a", l_a, "u_sn", u_sn)
+    check(a, io, &r, ts, "u_str_null", u_str_null, "t_str", t_str)
+    check(a, io, &r, ts, "i_a_b", i_a_b, "o_ab", o_ab)
+    check(a, io, &r, ts, "o_ab", o_ab, "i_a_b", i_a_b)
+    check(a, io, &r, ts, "o_a", o_a, "i_a_b", i_a_b)
+
+    check(a, io, &r, ts, "o_ab", o_ab, "o_a", o_a)
+    check(a, io, &r, ts, "o_a", o_a, "o_ab", o_ab)
+    check(a, io, &r, ts, "o_a", o_a, "o_a_opt_b", o_a_opt_b)
+    check(a, io, &r, ts, "o_opt_a", o_opt_a, "o_a", o_a)
+    check(a, io, &r, ts, "o_a", o_a, "o_opt_a", o_opt_a)
+    check(a, io, &r, ts, "o_ab_num", o_ab_num, "o_dict_num", o_dict_num)
+    check(a, io, &r, ts, "o_ab", o_ab, "o_dict_num", o_dict_num)
+    check(a, io, &r, ts, "o_dict_num", o_dict_num, "o_a", o_a)
+
+    check(a, io, &r, ts, "arr_num", arr_num, "arr_ro_num", arr_ro_num)
+    check(a, io, &r, ts, "arr_ro_num", arr_ro_num, "arr_num", arr_num)
+    check(a, io, &r, ts, "arr_num", arr_num, "arr_sn", arr_sn)
+    check(a, io, &r, ts, "tup_sn", tup_sn, "arr_sn", arr_sn)
+    check(a, io, &r, ts, "tup_ro_sn", tup_ro_sn, "arr_sn", arr_sn)
+    check(a, io, &r, ts, "tup_sn", tup_sn, "tup_s_opt_n", tup_s_opt_n)
+    check(a, io, &r, ts, "tup_s_opt_n", tup_s_opt_n, "tup_sn", tup_sn)
+    check(a, io, &r, ts, "tup_s_rest_n", tup_s_rest_n, "tup_sn", tup_sn)
+    check(a, io, &r, ts, "tup_snn", tup_snn, "tup_s_rest_n", tup_s_rest_n)
+
+    check(a, io, &r, ts, "fn_0_num", fn_0_num, "fn_0_void", fn_0_void)
+    check(a, io, &r, ts, "fn_0_void", fn_0_void, "fn_0_num", fn_0_num)
+    check(a, io, &r, ts, "fn_1_num_void", fn_1_num_void, "fn_2_num_str_void", fn_2_num_str_void)
+    check(a, io, &r, ts, "fn_2_num_str_void", fn_2_num_str_void, "fn_1_num_void", fn_1_num_void)
+    check(a, io, &r, ts, "fn_sn_to_num", fn_sn_to_num, "fn_str_to_num", fn_str_to_num)
+    check(a, io, &r, ts, "fn_str_to_num", fn_str_to_num, "fn_sn_to_num", fn_sn_to_num)
+    check(a, io, &r, ts, "fn_str_to_num", fn_str_to_num, "fn_str_to_sn", fn_str_to_sn)
+    check(a, io, &r, ts, "fn_str_to_sn", fn_str_to_sn, "fn_str_to_num", fn_str_to_num)
+    check(a, io, &r, ts, "ctor_num_ab", ctor_num_ab, "ctor_num_obj", ctor_num_obj)
+    check(a, io, &r, ts, "ctor_num_obj", ctor_num_obj, "ctor_num_ab", ctor_num_ab)
+
+    // Sanity checks for subtype and identity relations
+    if (r.is_type_subtype_of(a, ts, t_any, t_str)) {
+        @panic("any should not be a subtype of string")
+    }
+    const arr_num2 = ts.new_array_type(a, t_num, false)
+    if (!r.is_type_identical_to(a, ts, arr_num, arr_num2)) {
+        @panic("identical array types should be identical")
+    }
+    if (r.is_type_identical_to(a, ts, arr_num, arr_ro_num)) {
+        @panic("mutable and readonly arrays should not be identical")
+    }
+}

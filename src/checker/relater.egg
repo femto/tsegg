@@ -1,0 +1,826 @@
+// Structural type relation engine (assignability, subtyping, identity).
+// Ported from tsc/internal/checker/relater.go.
+uses alloc
+
+const tf = @import("typeflags.egg")
+const types = @import("types.egg")
+
+const RelationKind = distinct u8
+const RELATION_ASSIGNABLE: RelationKind = 0
+const RELATION_SUBTYPE: RelationKind = 1
+const RELATION_IDENTITY: RelationKind = 2
+
+const RelaterOptions = struct {
+    strict_null_checks: bool
+    strict_function_types: bool
+}
+
+fn default_relater_options() RelaterOptions {
+    return RelaterOptions{
+        .strict_null_checks = true,
+        .strict_function_types = true,
+    }
+}
+
+const PairKey = struct {
+    source: types.TypeId
+    target: types.TypeId
+    rel: RelationKind
+}
+
+const CacheEntry = struct {
+    source: types.TypeId
+    target: types.TypeId
+    rel: RelationKind
+    result: bool
+}
+
+const Relater = struct {
+    opts: RelaterOptions
+    active: Buf(PairKey)
+    cache: Buf(CacheEntry)
+
+    fn free(sink self: Relater, a: Allocator) void {
+        a.free(self.active)
+        a.free(self.cache)
+    }
+
+    fn clear_cache(inout self: Relater, a: Allocator) void {
+        a.free(self.cache)
+        self.cache = .empty
+    }
+
+    fn is_active(self: Relater, source: types.TypeId, target: types.TypeId, rel: RelationKind) bool {
+        var i: i64 = 0
+        while (i < @len(self.active)) {
+            const p = self.active[i]
+            if (p.source == source and p.target == target and p.rel == rel) {
+                return true
+            }
+            i = i + 1
+        }
+        return false
+    }
+
+    fn lookup_cache(self: Relater, source: types.TypeId, target: types.TypeId, rel: RelationKind) i64 {
+        var i: i64 = 0
+        while (i < @len(self.cache)) {
+            const c = self.cache[i]
+            if (c.source == source and c.target == target and c.rel == rel) {
+                return if (c.result) 1 else 0
+            }
+            i = i + 1
+        }
+        return -1
+    }
+
+    fn store_cache(inout self: Relater, a: Allocator, source: types.TypeId, target: types.TypeId, rel: RelationKind, result: bool) void {
+        a.push(&self.cache, CacheEntry{
+            .source = source,
+            .target = target,
+            .rel = rel,
+            .result = result,
+        })
+    }
+
+    fn is_type_assignable_to(inout self: Relater, a: Allocator, ts: types.TypeStore, source: types.TypeId, target: types.TypeId) bool {
+        return self.is_type_related_to(a, ts, source, target, RELATION_ASSIGNABLE)
+    }
+
+    fn is_type_subtype_of(inout self: Relater, a: Allocator, ts: types.TypeStore, source: types.TypeId, target: types.TypeId) bool {
+        return self.is_type_related_to(a, ts, source, target, RELATION_SUBTYPE)
+    }
+
+    fn is_type_identical_to(inout self: Relater, a: Allocator, ts: types.TypeStore, source: types.TypeId, target: types.TypeId) bool {
+        return self.is_type_related_to(a, ts, source, target, RELATION_IDENTITY)
+    }
+
+    fn is_type_related_to(inout self: Relater, a: Allocator, ts: types.TypeStore, source: types.TypeId, target: types.TypeId, rel: RelationKind) bool {
+        if (source == target) {
+            return true
+        }
+        if (source == types.TYPE_ID_NONE or target == types.TYPE_ID_NONE) {
+            return false
+        }
+
+        // Check simple fast paths before cache/recursion
+        const sfl = ts.flags(source)
+        const tfl = ts.flags(target)
+
+        if (rel == RELATION_IDENTITY) {
+            return self.is_identical_worker(a, ts, source, target)
+        }
+
+        // Simple relation check (mirrors tsc's isSimpleTypeRelatedTo)
+        if (tf.type_flags_has(sfl, tf.TYPE_FLAGS_NEVER)) {
+            return true
+        }
+        if (tf.type_flags_has(tfl, tf.TYPE_FLAGS_UNKNOWN)) {
+            return true
+        }
+        if (tf.type_flags_has(tfl, tf.TYPE_FLAGS_ANY)) {
+            return true
+        }
+        if (tf.type_flags_has(sfl, tf.TYPE_FLAGS_ANY)) {
+            if (rel == RELATION_ASSIGNABLE) {
+                return !tf.type_flags_has(tfl, tf.TYPE_FLAGS_NEVER)
+            }
+            return false
+        }
+        if (tf.type_flags_has(tfl, tf.TYPE_FLAGS_NEVER)) {
+            return false
+        }
+        if (tf.type_flags_has(sfl, tf.TYPE_FLAGS_UNDEFINED) and tf.type_flags_has(tfl, tf.TYPE_FLAGS_VOID)) {
+            return true
+        }
+        if (!self.opts.strict_null_checks and tf.type_flags_has(sfl, tf.TYPE_FLAGS_NULLABLE)) {
+            return true
+        }
+
+        // Literals -> base primitives
+        if (tf.type_flags_has(sfl, tf.TYPE_FLAGS_STRING_LITERAL) and tf.type_flags_has(tfl, tf.TYPE_FLAGS_STRING)) {
+            return true
+        }
+        if (tf.type_flags_has(sfl, tf.TYPE_FLAGS_NUMBER_LITERAL) and tf.type_flags_has(tfl, tf.TYPE_FLAGS_NUMBER)) {
+            return true
+        }
+        if (tf.type_flags_has(sfl, tf.TYPE_FLAGS_BIG_INT_LITERAL) and tf.type_flags_has(tfl, tf.TYPE_FLAGS_BIG_INT)) {
+            return true
+        }
+        if (tf.type_flags_has(sfl, tf.TYPE_FLAGS_BOOLEAN_LITERAL) and tf.type_flags_has(tfl, tf.TYPE_FLAGS_BOOLEAN)) {
+            return true
+        }
+        if (tf.type_flags_has(sfl, tf.TYPE_FLAGS_UNIQUE_ES_SYMBOL) and tf.type_flags_has(tfl, tf.TYPE_FLAGS_ES_SYMBOL)) {
+            return true
+        }
+
+        // Non-primitive `object` target
+        if (tf.type_flags_has(tfl, tf.TYPE_FLAGS_NON_PRIMITIVE)) {
+            if (tf.type_flags_has(sfl, tf.TYPE_FLAGS_OBJECT | tf.TYPE_FLAGS_NON_PRIMITIVE)) {
+                return true
+            }
+        }
+
+        // Cache & cycle check for structured / compound types
+        if (self.is_active(source, target, rel)) {
+            return true
+        }
+        const cached = self.lookup_cache(source, target, rel)
+        if (cached >= 0) {
+            return cached == 1
+        }
+        if (@len(self.active) >= 64) {
+            return false
+        }
+
+        a.push(&self.active, PairKey{ .source = source, .target = target, .rel = rel })
+        const res = self.is_related_structured(a, ts, source, target, rel)
+        _ = a.pop(&self.active)
+        self.store_cache(a, source, target, rel, res)
+        return res
+    }
+
+    fn is_identical_worker(inout self: Relater, a: Allocator, ts: types.TypeStore, source: types.TypeId, target: types.TypeId) bool {
+        if (source == target) {
+            return true
+        }
+        if (ts.kind(source) != ts.kind(target)) {
+            return false
+        }
+        if (ts.flags(source) != ts.flags(target)) {
+            return false
+        }
+        if (self.is_active(source, target, RELATION_IDENTITY)) {
+            return true
+        }
+        const cached = self.lookup_cache(source, target, RELATION_IDENTITY)
+        if (cached >= 0) {
+            return cached == 1
+        }
+
+        a.push(&self.active, PairKey{ .source = source, .target = target, .rel = RELATION_IDENTITY })
+        var res = false
+        switch (ts.kind(source)) {
+            types.TYPE_KIND_ARRAY => {
+                const sa = ts.arrays[ts.data_idx(source)]
+                const ta = ts.arrays[ts.data_idx(target)]
+                res = sa.is_readonly == ta.is_readonly and self.is_type_identical_to(a, ts, sa.element_type, ta.element_type)
+            }
+            types.TYPE_KIND_TUPLE => {
+                const st = ts.tuples[ts.data_idx(source)]
+                const tt = ts.tuples[ts.data_idx(target)]
+                const se = ts.type_ids_of(st.element_types)
+                const te = ts.type_ids_of(tt.element_types)
+                const sf = ts.elem_flags_of(st.element_flags)
+                const tfl = ts.elem_flags_of(tt.element_flags)
+                if (st.is_readonly == tt.is_readonly and @len(se) == @len(te)) {
+                    res = true
+                    var i: i64 = 0
+                    while (i < @len(se)) {
+                        const f1 = if (i < @len(sf)) sf[i] else tf.ELEMENT_FLAGS_REQUIRED
+                        const f2 = if (i < @len(tfl)) tfl[i] else tf.ELEMENT_FLAGS_REQUIRED
+                        if (f1 != f2 or !self.is_type_identical_to(a, ts, se[i], te[i])) {
+                            res = false
+                            break
+                        }
+                        i = i + 1
+                    }
+                }
+            }
+            types.TYPE_KIND_UNION, types.TYPE_KIND_INTERSECTION => {
+                const sm = ts.union_or_intersection_types(source)
+                const tm = ts.union_or_intersection_types(target)
+                if (@len(sm) == @len(tm)) {
+                    res = self.each_type_matches(a, ts, sm, tm, RELATION_IDENTITY) and self.each_type_matches(a, ts, tm, sm, RELATION_IDENTITY)
+                }
+            }
+            types.TYPE_KIND_OBJECT => {
+                res = self.is_object_identical_to(a, ts, source, target)
+            }
+            else => {
+                res = false
+            }
+        }
+        _ = a.pop(&self.active)
+        self.store_cache(a, source, target, RELATION_IDENTITY, res)
+        return res
+    }
+
+    fn each_type_matches(inout self: Relater, a: Allocator, ts: types.TypeStore, list1: []types.TypeId, list2: []types.TypeId, rel: RelationKind) bool {
+        var i: i64 = 0
+        while (i < @len(list1)) {
+            var found = false
+            var j: i64 = 0
+            while (j < @len(list2)) {
+                if (self.is_type_related_to(a, ts, list1[i], list2[j], rel)) {
+                    found = true
+                    break
+                }
+                j = j + 1
+            }
+            if (!found) {
+                return false
+            }
+            i = i + 1
+        }
+        return true
+    }
+
+    fn is_object_identical_to(inout self: Relater, a: Allocator, ts: types.TypeStore, source: types.TypeId, target: types.TypeId) bool {
+        const so = ts.objects[ts.data_idx(source)]
+        const to = ts.objects[ts.data_idx(target)]
+        const sp = ts.props_of(so.props)
+        const tp = ts.props_of(to.props)
+        const sc = ts.sig_ids_of(so.call_sigs)
+        const tc = ts.sig_ids_of(to.call_sigs)
+        const sk = ts.sig_ids_of(so.construct_sigs)
+        const tk = ts.sig_ids_of(to.construct_sigs)
+        const si = ts.index_infos_of(so.index_infos)
+        const ti = ts.index_infos_of(to.index_infos)
+        if (@len(sp) != @len(tp) or @len(sc) != @len(tc) or @len(sk) != @len(tk) or @len(si) != @len(ti)) {
+            return false
+        }
+        var i: i64 = 0
+        while (i < @len(tp)) {
+            const found_idx = find_prop_by_name(sp, tp[i].name)
+            if (found_idx < 0) {
+                return false
+            }
+            const p1 = sp[found_idx]
+            const p2 = tp[i]
+            if (p1.is_optional != p2.is_optional or p1.is_readonly != p2.is_readonly or !self.is_type_identical_to(a, ts, p1.type_id, p2.type_id)) {
+                return false
+            }
+            i = i + 1
+        }
+        i = 0
+        while (i < @len(tc)) {
+            if (!self.is_signature_identical_to(a, ts, sc[i], tc[i])) {
+                return false
+            }
+            i = i + 1
+        }
+        i = 0
+        while (i < @len(tk)) {
+            if (!self.is_signature_identical_to(a, ts, sk[i], tk[i])) {
+                return false
+            }
+            i = i + 1
+        }
+        i = 0
+        while (i < @len(ti)) {
+            if (si[i].is_readonly != ti[i].is_readonly or !self.is_type_identical_to(a, ts, si[i].key_type, ti[i].key_type) or !self.is_type_identical_to(a, ts, si[i].value_type, ti[i].value_type)) {
+                return false
+            }
+            i = i + 1
+        }
+        return true
+    }
+
+    fn is_signature_identical_to(inout self: Relater, a: Allocator, ts: types.TypeStore, s_id: types.SignatureId, t_id: types.SignatureId) bool {
+        if (s_id == t_id) {
+            return true
+        }
+        const ss = ts.signature(s_id)
+        const tt = ts.signature(t_id)
+        if (ss.kind != tt.kind) {
+            return false
+        }
+        const sp = ts.params_of(ss.params)
+        const tp = ts.params_of(tt.params)
+        if (@len(sp) != @len(tp)) {
+            return false
+        }
+        var i: i64 = 0
+        while (i < @len(sp)) {
+            if (sp[i].is_optional != tp[i].is_optional or sp[i].is_rest != tp[i].is_rest or !self.is_type_identical_to(a, ts, sp[i].type_id, tp[i].type_id)) {
+                return false
+            }
+            i = i + 1
+        }
+        return self.is_type_identical_to(a, ts, ss.return_type, tt.return_type)
+    }
+
+    fn is_related_structured(inout self: Relater, a: Allocator, ts: types.TypeStore, source: types.TypeId, target: types.TypeId, rel: RelationKind) bool {
+        const sfl = ts.flags(source)
+        const tfl = ts.flags(target)
+
+        // 1. Source is Union (including `boolean = false | true` when target is a union like `true | false | number`)
+        if (tf.type_flags_has(sfl, tf.TYPE_FLAGS_UNION)) {
+            const members = ts.union_or_intersection_types(source)
+            var i: i64 = 0
+            while (i < @len(members)) {
+                if (!self.is_type_related_to(a, ts, members[i], target, rel)) {
+                    return false
+                }
+                i = i + 1
+            }
+            return true
+        }
+
+        // 2. Target is Intersection
+        if (tf.type_flags_has(tfl, tf.TYPE_FLAGS_INTERSECTION)) {
+            const members = ts.union_or_intersection_types(target)
+            var i: i64 = 0
+            while (i < @len(members)) {
+                if (!self.is_type_related_to(a, ts, source, members[i], rel)) {
+                    return false
+                }
+                i = i + 1
+            }
+            return true
+        }
+
+        // 3. Target is Union (including `boolean = false | true`)
+        if (tf.type_flags_has(tfl, tf.TYPE_FLAGS_UNION)) {
+            const members = ts.union_or_intersection_types(target)
+            var i: i64 = 0
+            while (i < @len(members)) {
+                if (self.is_type_related_to(a, ts, source, members[i], rel)) {
+                    return true
+                }
+                i = i + 1
+            }
+            return false
+        }
+
+        // 4. Source is Intersection
+        if (tf.type_flags_has(sfl, tf.TYPE_FLAGS_INTERSECTION)) {
+            const members = ts.union_or_intersection_types(source)
+            var i: i64 = 0
+            while (i < @len(members)) {
+                if (self.is_type_related_to(a, ts, members[i], target, rel)) {
+                    return true
+                }
+                i = i + 1
+            }
+            // Structural check of merged intersection properties/signatures against an object target
+            if (ts.kind(target) == types.TYPE_KIND_OBJECT) {
+                return self.is_intersection_related_to_object(a, ts, members, target, rel)
+            }
+            return false
+        }
+
+        // 5. Source is TypeParameter -> check its constraint
+        if (ts.kind(source) == types.TYPE_KIND_TYPE_PARAMETER) {
+            const tp = ts.type_params[ts.data_idx(source)]
+            if (tp.constraint != types.TYPE_ID_NONE) {
+                return self.is_type_related_to(a, ts, tp.constraint, target, rel)
+            }
+            // Unconstrained T is assignable to `{}`? No, in TS unconstrained T can be null/undefined!
+            return false
+        }
+
+        // 6. Empty object target `{}` accepts any definitely non-nullable type
+        if (is_empty_object_type(ts, target)) {
+            if (tf.type_flags_has(sfl, tf.TYPE_FLAGS_DEFINITELY_NON_NULLABLE)) {
+                return true
+            }
+            return !self.opts.strict_null_checks and tf.type_flags_has(sfl, tf.TYPE_FLAGS_NULLABLE)
+        }
+
+        // 7. Array & Tuple relations
+        const sk = ts.kind(source)
+        const tk = ts.kind(target)
+        if (sk == types.TYPE_KIND_ARRAY and tk == types.TYPE_KIND_ARRAY) {
+            const sa = ts.arrays[ts.data_idx(source)]
+            const ta = ts.arrays[ts.data_idx(target)]
+            if (sa.is_readonly and !ta.is_readonly) {
+                return false
+            }
+            return self.is_type_related_to(a, ts, sa.element_type, ta.element_type, rel)
+        }
+        if (sk == types.TYPE_KIND_TUPLE and tk == types.TYPE_KIND_ARRAY) {
+            const st = ts.tuples[ts.data_idx(source)]
+            const ta = ts.arrays[ts.data_idx(target)]
+            if (st.is_readonly and !ta.is_readonly) {
+                return false
+            }
+            const elems = ts.type_ids_of(st.element_types)
+            var i: i64 = 0
+            while (i < @len(elems)) {
+                if (!self.is_type_related_to(a, ts, elems[i], ta.element_type, rel)) {
+                    return false
+                }
+                i = i + 1
+            }
+            return true
+        }
+        if (sk == types.TYPE_KIND_TUPLE and tk == types.TYPE_KIND_TUPLE) {
+            return self.is_tuple_related_to(a, ts, source, target, rel)
+        }
+
+        // 8. Object -> Object structural check
+        if (sk == types.TYPE_KIND_OBJECT and tk == types.TYPE_KIND_OBJECT) {
+            return self.is_object_related_to(a, ts, source, target, rel)
+        }
+
+        return false
+    }
+
+    fn is_tuple_related_to(inout self: Relater, a: Allocator, ts: types.TypeStore, source: types.TypeId, target: types.TypeId, rel: RelationKind) bool {
+        const st = ts.tuples[ts.data_idx(source)]
+        const tt = ts.tuples[ts.data_idx(target)]
+        if (st.is_readonly and !tt.is_readonly) {
+            return false
+        }
+        const se = ts.type_ids_of(st.element_types)
+        const te = ts.type_ids_of(tt.element_types)
+        const sf = ts.elem_flags_of(st.element_flags)
+        const tfl = ts.elem_flags_of(tt.element_flags)
+
+        // Count required / fixed elements and check trailing rest
+        const s_has_rest = @len(se) > 0 and (@as(u8, if (@len(se) - 1 < @len(sf)) sf[@len(se) - 1] else tf.ELEMENT_FLAGS_REQUIRED) & @as(u8, tf.ELEMENT_FLAGS_REST)) != 0
+        const t_has_rest = @len(te) > 0 and (@as(u8, if (@len(te) - 1 < @len(tfl)) tfl[@len(te) - 1] else tf.ELEMENT_FLAGS_REQUIRED) & @as(u8, tf.ELEMENT_FLAGS_REST)) != 0
+
+        const s_fixed = if (s_has_rest) @len(se) - 1 else @len(se)
+        const t_fixed = if (t_has_rest) @len(te) - 1 else @len(te)
+
+        // A rest tuple cannot be assigned to a fixed-length tuple
+        if (s_has_rest and !t_has_rest) {
+            return false
+        }
+        // Source cannot have more fixed elements than target unless target has rest
+        if (!t_has_rest and s_fixed > t_fixed) {
+            return false
+        }
+
+        // Check every required element of target is satisfied by source
+        var i: i64 = 0
+        while (i < t_fixed) {
+            const t_ef = if (i < @len(tfl)) tfl[i] else tf.ELEMENT_FLAGS_REQUIRED
+            const t_opt = (@as(u8, t_ef) & @as(u8, tf.ELEMENT_FLAGS_OPTIONAL)) != 0
+            if (i < s_fixed) {
+                const s_ef = if (i < @len(sf)) sf[i] else tf.ELEMENT_FLAGS_REQUIRED
+                const s_opt = (@as(u8, s_ef) & @as(u8, tf.ELEMENT_FLAGS_OPTIONAL)) != 0
+                if (s_opt and !t_opt) {
+                    return false
+                }
+                if (!self.is_type_related_to(a, ts, se[i], te[i], rel)) {
+                    return false
+                }
+            } else if (!t_opt) {
+                return false
+            }
+            i = i + 1
+        }
+
+        // If target has a trailing rest element, check remaining source elements against it
+        if (t_has_rest) {
+            const t_rest_type = te[@len(te) - 1]
+            i = t_fixed
+            while (i < s_fixed) {
+                if (!self.is_type_related_to(a, ts, se[i], t_rest_type, rel)) {
+                    return false
+                }
+                i = i + 1
+            }
+            if (s_has_rest) {
+                if (!self.is_type_related_to(a, ts, se[@len(se) - 1], t_rest_type, rel)) {
+                    return false
+                }
+            }
+        }
+        return true
+    }
+
+    fn is_object_related_to(inout self: Relater, a: Allocator, ts: types.TypeStore, source: types.TypeId, target: types.TypeId, rel: RelationKind) bool {
+        const so = ts.objects[ts.data_idx(source)]
+        const to = ts.objects[ts.data_idx(target)]
+        const sp = ts.props_of(so.props)
+        const tp = ts.props_of(to.props)
+        const sc = ts.sig_ids_of(so.call_sigs)
+        const tc = ts.sig_ids_of(to.call_sigs)
+        const sk = ts.sig_ids_of(so.construct_sigs)
+        const tk = ts.sig_ids_of(to.construct_sigs)
+        const si = ts.index_infos_of(so.index_infos)
+        const ti = ts.index_infos_of(to.index_infos)
+
+        return self.check_structural_members(a, ts, sp, sc, sk, si, tp, tc, tk, ti, rel)
+    }
+
+    fn is_intersection_related_to_object(inout self: Relater, a: Allocator, ts: types.TypeStore, members: []types.TypeId, target: types.TypeId, rel: RelationKind) bool {
+        var merged_props: Buf(types.PropertyInfo) = .empty
+        defer a.free(merged_props)
+        var merged_call: Buf(types.SignatureId) = .empty
+        defer a.free(merged_call)
+        var merged_ctor: Buf(types.SignatureId) = .empty
+        defer a.free(merged_ctor)
+        var merged_idx: Buf(types.IndexInfo) = .empty
+        defer a.free(merged_idx)
+
+        var i: i64 = 0
+        while (i < @len(members)) {
+            const m = members[i]
+            if (ts.kind(m) == types.TYPE_KIND_OBJECT) {
+                const mo = ts.objects[ts.data_idx(m)]
+                const mp = ts.props_of(mo.props)
+                var j: i64 = 0
+                while (j < @len(mp)) {
+                    const existing = find_prop_by_name(merged_props[0..], mp[j].name)
+                    if (existing < 0) {
+                        a.push(&merged_props, mp[j])
+                    } else if (merged_props[existing].is_optional and !mp[j].is_optional) {
+                        merged_props[existing].is_optional = false
+                    }
+                    j = j + 1
+                }
+                const mc = ts.sig_ids_of(mo.call_sigs)
+                j = 0
+                while (j < @len(mc)) {
+                    a.push(&merged_call, mc[j])
+                    j = j + 1
+                }
+                const mk = ts.sig_ids_of(mo.construct_sigs)
+                j = 0
+                while (j < @len(mk)) {
+                    a.push(&merged_ctor, mk[j])
+                    j = j + 1
+                }
+                const mi = ts.index_infos_of(mo.index_infos)
+                j = 0
+                while (j < @len(mi)) {
+                    a.push(&merged_idx, mi[j])
+                    j = j + 1
+                }
+            }
+            i = i + 1
+        }
+
+        const to = ts.objects[ts.data_idx(target)]
+        return self.check_structural_members(
+            a,
+            ts,
+            merged_props[0..],
+            merged_call[0..],
+            merged_ctor[0..],
+            merged_idx[0..],
+            ts.props_of(to.props),
+            ts.sig_ids_of(to.call_sigs),
+            ts.sig_ids_of(to.construct_sigs),
+            ts.index_infos_of(to.index_infos),
+            rel,
+        )
+    }
+
+    fn check_structural_members(
+        inout self: Relater,
+        a: Allocator,
+        ts: types.TypeStore,
+        sp: []types.PropertyInfo,
+        sc: []types.SignatureId,
+        sk: []types.SignatureId,
+        si: []types.IndexInfo,
+        tp: []types.PropertyInfo,
+        tc: []types.SignatureId,
+        tk: []types.SignatureId,
+        ti: []types.IndexInfo,
+        rel: RelationKind,
+    ) bool {
+        // 1. Properties
+        var i: i64 = 0
+        while (i < @len(tp)) {
+            const tprop = tp[i]
+            const sidx = find_prop_by_name(sp, tprop.name)
+            if (sidx >= 0) {
+                const sprop = sp[sidx]
+                if (self.opts.strict_null_checks and sprop.is_optional and !tprop.is_optional) {
+                    return false
+                }
+                if (!self.is_type_related_to(a, ts, sprop.type_id, tprop.type_id, rel)) {
+                    return false
+                }
+            } else if (!tprop.is_optional) {
+                return false
+            }
+            i = i + 1
+        }
+
+        // 2. Call signatures
+        i = 0
+        while (i < @len(tc)) {
+            var matched = false
+            var j: i64 = 0
+            while (j < @len(sc)) {
+                if (self.is_signature_related_to(a, ts, sc[j], tc[i], rel)) {
+                    matched = true
+                    break
+                }
+                j = j + 1
+            }
+            if (!matched) {
+                return false
+            }
+            i = i + 1
+        }
+
+        // 3. Construct signatures
+        i = 0
+        while (i < @len(tk)) {
+            var matched = false
+            var j: i64 = 0
+            while (j < @len(sk)) {
+                if (self.is_signature_related_to(a, ts, sk[j], tk[i], rel)) {
+                    matched = true
+                    break
+                }
+                j = j + 1
+            }
+            if (!matched) {
+                return false
+            }
+            i = i + 1
+        }
+
+        // 4. Index signatures
+        i = 0
+        while (i < @len(ti)) {
+            const tinfo = ti[i]
+            const key_fl = ts.flags(tinfo.key_type)
+            const s_idx = find_index_info(ts, si, key_fl)
+            if (s_idx >= 0) {
+                if (!self.is_type_related_to(a, ts, si[s_idx].value_type, tinfo.value_type, rel)) {
+                    return false
+                }
+            }
+            // Every property of source must satisfy a target string index signature
+            if (tf.type_flags_has(key_fl, tf.TYPE_FLAGS_STRING)) {
+                var j: i64 = 0
+                while (j < @len(sp)) {
+                    if (!self.is_type_related_to(a, ts, sp[j].type_id, tinfo.value_type, rel)) {
+                        return false
+                    }
+                    j = j + 1
+                }
+            }
+            i = i + 1
+        }
+
+        return true
+    }
+
+    fn is_signature_related_to(inout self: Relater, a: Allocator, ts: types.TypeStore, s_id: types.SignatureId, t_id: types.SignatureId, rel: RelationKind) bool {
+        if (s_id == t_id) {
+            return true
+        }
+        const ss = ts.signature(s_id)
+        const tt = ts.signature(t_id)
+        if (ss.kind != tt.kind) {
+            return false
+        }
+
+        const sp = ts.params_of(ss.params)
+        const tp = ts.params_of(tt.params)
+
+        const s_has_rest = @len(sp) > 0 and sp[@len(sp) - 1].is_rest
+        const t_has_rest = @len(tp) > 0 and tp[@len(tp) - 1].is_rest
+
+        // Count minimum required parameters of source
+        var s_min: i64 = 0
+        var i: i64 = 0
+        while (i < @len(sp)) {
+            if (!sp[i].is_optional and !sp[i].is_rest) {
+                s_min = i + 1
+            }
+            i = i + 1
+        }
+
+        // Source cannot require more parameters than target provides (unless target has rest)
+        if (!t_has_rest and s_min > @len(tp)) {
+            return false
+        }
+
+        // Check parameter types up to the relevant count
+        var param_count = @len(sp)
+        if (@len(tp) < param_count and !t_has_rest) {
+            param_count = @len(tp)
+        }
+        if (s_has_rest and @len(tp) > param_count) {
+            param_count = @len(tp)
+        }
+
+        i = 0
+        while (i < param_count) {
+            const s_type = get_param_type_at(ts, sp, i)
+            const t_type = get_param_type_at(ts, tp, i)
+            if (s_type != types.TYPE_ID_NONE and t_type != types.TYPE_ID_NONE) {
+                const contra = self.is_type_related_to(a, ts, t_type, s_type, rel)
+                if (!contra) {
+                    if (self.opts.strict_function_types) {
+                        return false
+                    }
+                    // Bivariant fallback when !strict_function_types
+                    if (!self.is_type_related_to(a, ts, s_type, t_type, rel)) {
+                        return false
+                    }
+                }
+            }
+            i = i + 1
+        }
+
+        // Return type: in assignable relation, any return type is assignable to `void`
+        if (rel == RELATION_ASSIGNABLE and tf.type_flags_has(ts.flags(tt.return_type), tf.TYPE_FLAGS_VOID)) {
+            return true
+        }
+        return self.is_type_related_to(a, ts, ss.return_type, tt.return_type, rel)
+    }
+}
+
+fn find_prop_by_name(props: []types.PropertyInfo, name: str) i64 {
+    var i: i64 = 0
+    while (i < @len(props)) {
+        if (props[i].name == name) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn find_index_info(ts: types.TypeStore, infos: []types.IndexInfo, key_flag: tf.TypeFlags) i64 {
+    var i: i64 = 0
+    while (i < @len(infos)) {
+        if (tf.type_flags_has(ts.flags(infos[i].key_type), key_flag)) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn get_param_type_at(ts: types.TypeStore, params: []types.SignatureParam, idx: i64) types.TypeId {
+    if (@len(params) == 0) {
+        return types.TYPE_ID_NONE
+    }
+    const last = @len(params) - 1
+    if (idx < last) {
+        return params[idx].type_id
+    }
+    if (params[last].is_rest) {
+        const rest_t = params[last].type_id
+        if (ts.kind(rest_t) == types.TYPE_KIND_ARRAY) {
+            return ts.arrays[ts.data_idx(rest_t)].element_type
+        }
+        return rest_t
+    }
+    if (idx == last) {
+        return params[last].type_id
+    }
+    return types.TYPE_ID_NONE
+}
+
+fn is_empty_object_type(ts: types.TypeStore, id: types.TypeId) bool {
+    if (ts.kind(id) != types.TYPE_KIND_OBJECT) {
+        return false
+    }
+    const o = ts.objects[ts.data_idx(id)]
+    return o.props.len == 0 and o.call_sigs.len == 0 and o.construct_sigs.len == 0 and o.index_infos.len == 0
+}
+
+fn new_relater(opts: RelaterOptions) Relater {
+    return Relater{
+        .opts = opts,
+        .active = .empty,
+        .cache = .empty,
+    }
+}

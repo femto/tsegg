@@ -1,0 +1,870 @@
+// Port of tsc/internal/transformers/tstransforms/typeeraser.go.
+uses alloc
+
+const ast = @import("../ast/ast_generated.egg")
+const hand = @import("../ast/ast.egg")
+const ast_util = @import("../ast/utilities.egg")
+const kind_gen = @import("../ast/kind_generated.egg")
+const mf = @import("../ast/modifierflags.egg")
+const nf = @import("../ast/nodeflags.egg")
+const core = @import("../core/compileroptions.egg")
+
+const TypeEraserOptions = struct {
+    verbatim_module_syntax: bool
+    preserve_const_enums: bool
+}
+
+fn modifier_kind_to_flag(k: kind_gen.Kind) mf.ModifierFlags {
+    switch (k) {
+        kind_gen.KIND_PUBLIC_KEYWORD => { return mf.MODIFIER_FLAGS_PUBLIC }
+        kind_gen.KIND_PRIVATE_KEYWORD => { return mf.MODIFIER_FLAGS_PRIVATE }
+        kind_gen.KIND_PROTECTED_KEYWORD => { return mf.MODIFIER_FLAGS_PROTECTED }
+        kind_gen.KIND_READONLY_KEYWORD => { return mf.MODIFIER_FLAGS_READONLY }
+        kind_gen.KIND_OVERRIDE_KEYWORD => { return mf.MODIFIER_FLAGS_OVERRIDE }
+        kind_gen.KIND_EXPORT_KEYWORD => { return mf.MODIFIER_FLAGS_EXPORT }
+        kind_gen.KIND_ABSTRACT_KEYWORD => { return mf.MODIFIER_FLAGS_ABSTRACT }
+        kind_gen.KIND_DECLARE_KEYWORD => { return mf.MODIFIER_FLAGS_AMBIENT }
+        kind_gen.KIND_STATIC_KEYWORD => { return mf.MODIFIER_FLAGS_STATIC }
+        kind_gen.KIND_ACCESSOR_KEYWORD => { return mf.MODIFIER_FLAGS_ACCESSOR }
+        kind_gen.KIND_ASYNC_KEYWORD => { return mf.MODIFIER_FLAGS_ASYNC }
+        kind_gen.KIND_DEFAULT_KEYWORD => { return mf.MODIFIER_FLAGS_DEFAULT }
+        kind_gen.KIND_CONST_KEYWORD => { return mf.MODIFIER_FLAGS_CONST }
+        kind_gen.KIND_IN_KEYWORD => { return mf.MODIFIER_FLAGS_IN }
+        kind_gen.KIND_OUT_KEYWORD => { return mf.MODIFIER_FLAGS_OUT }
+        kind_gen.KIND_DECORATOR => { return mf.MODIFIER_FLAGS_DECORATOR }
+        else => { return mf.MODIFIER_FLAGS_NONE }
+    }
+}
+
+fn list_modifier_flags(f: ast.AstStore, mods: ast.NodeListId) mf.ModifierFlags {
+    if (mods == ast.NODE_LIST_ID_NONE) {
+        return mf.MODIFIER_FLAGS_NONE
+    }
+    const nodes = f.node_list_nodes(mods)
+    var flags: u32 = 0
+    var i: i64 = 0
+    while (i < @len(nodes)) {
+        flags = flags | @as(u32, modifier_kind_to_flag(f.kind(nodes[i])))
+        i = i + 1
+    }
+    return @as(mf.ModifierFlags, flags)
+}
+
+fn has_any_modifier(f: ast.AstStore, mods: ast.NodeListId, mask: mf.ModifierFlags) bool {
+    return (@as(u32, list_modifier_flags(f, mods)) & @as(u32, mask)) != 0
+}
+
+fn filter_modifiers(inout f: ast.AstStore, a: Allocator, mods: ast.NodeListId, keep_mask: mf.ModifierFlags) ast.NodeListId {
+    if (mods == ast.NODE_LIST_ID_NONE) {
+        return ast.NODE_LIST_ID_NONE
+    }
+    const nodes = f.node_list_nodes(mods)
+    if (@len(nodes) == 0) {
+        return ast.NODE_LIST_ID_NONE
+    }
+    var kept: Buf(ast.NodeId) = .empty
+    defer a.free(kept)
+    var i: i64 = 0
+    while (i < @len(nodes)) {
+        const flag = modifier_kind_to_flag(f.kind(nodes[i]))
+        if ((@as(u32, flag) & @as(u32, keep_mask)) != 0) {
+            a.push(&kept, nodes[i])
+        }
+        i = i + 1
+    }
+    if (@len(kept) == 0) {
+        return ast.NODE_LIST_ID_NONE
+    }
+    return f.new_node_list(a, kept[0..])
+}
+
+fn strip_ts_modifiers(inout f: ast.AstStore, a: Allocator, mods: ast.NodeListId) ast.NodeListId {
+    const keep: mf.ModifierFlags = @as(mf.ModifierFlags, @as(u32, mf.MODIFIER_FLAGS_ALL) & (~@as(u32, mf.MODIFIER_FLAGS_TYPE_SCRIPT_MODIFIER)))
+    return filter_modifiers(&f, a, mods, keep)
+}
+
+fn is_this_parameter(f: ast.AstStore, n: ast.NodeId) bool {
+    if (f.kind(n) != kind_gen.KIND_PARAMETER) {
+        return false
+    }
+    const p = f.parameter_declaration(n)
+    if (p.name == ast.NODE_ID_NONE or f.kind(p.name) != kind_gen.KIND_IDENTIFIER) {
+        return false
+    }
+    return f.identifier(p.name).text == "this"
+}
+
+fn is_instantiated_module(f: ast.AstStore, node: ast.NodeId, preserve_const_enums: bool) bool {
+    if (f.kind(node) != kind_gen.KIND_MODULE_DECLARATION) {
+        return false
+    }
+    const md = f.module_declaration(node)
+    if (md.body == ast.NODE_ID_NONE) {
+        return false
+    }
+    if (f.kind(md.body) == kind_gen.KIND_MODULE_DECLARATION) {
+        return is_instantiated_module(f, md.body, preserve_const_enums)
+    }
+    if (f.kind(md.body) != kind_gen.KIND_MODULE_BLOCK) {
+        return false
+    }
+    const mb = f.module_block(md.body)
+    const stmts = f.node_list_nodes(mb.statements)
+    var i: i64 = 0
+    while (i < @len(stmts)) {
+        const s = stmts[i]
+        const sk = f.kind(s)
+        if (sk == kind_gen.KIND_INTERFACE_DECLARATION or sk == kind_gen.KIND_TYPE_ALIAS_DECLARATION or sk == kind_gen.KIND_EMPTY_STATEMENT) {
+            i = i + 1
+            continue
+        }
+        if (sk == kind_gen.KIND_MODULE_DECLARATION) {
+            if (is_instantiated_module(f, s, preserve_const_enums)) {
+                return true
+            }
+            i = i + 1
+            continue
+        }
+        if (sk == kind_gen.KIND_ENUM_DECLARATION) {
+            const ed = f.enum_declaration(s)
+            if (has_any_modifier(f, ed.modifiers, mf.MODIFIER_FLAGS_AMBIENT)) {
+                i = i + 1
+                continue
+            }
+            if (!has_any_modifier(f, ed.modifiers, mf.MODIFIER_FLAGS_CONST) or preserve_const_enums) {
+                return true
+            }
+            i = i + 1
+            continue
+        }
+        if (sk == kind_gen.KIND_IMPORT_DECLARATION) {
+            const id = f.import_declaration(s)
+            if (id.import_clause != ast.NODE_ID_NONE and f.import_clause(id.import_clause).phase_modifier == kind_gen.KIND_TYPE_KEYWORD) {
+                i = i + 1
+                continue
+            }
+            return true
+        }
+        if (sk == kind_gen.KIND_IMPORT_EQUALS_DECLARATION) {
+            const ie = f.import_equals_declaration(s)
+            if (ie.is_type_only or !has_any_modifier(f, ie.modifiers, mf.MODIFIER_FLAGS_EXPORT)) {
+                i = i + 1
+                continue
+            }
+            return true
+        }
+        // Any other non-ambient statement instantiates the module
+        if (!statement_is_ambient(f, s)) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn statement_is_ambient(f: ast.AstStore, n: ast.NodeId) bool {
+    switch (f.kind(n)) {
+        kind_gen.KIND_VARIABLE_STATEMENT => { return has_any_modifier(f, f.variable_statement(n).modifiers, mf.MODIFIER_FLAGS_AMBIENT) }
+        kind_gen.KIND_FUNCTION_DECLARATION => { return has_any_modifier(f, f.function_declaration(n).modifiers, mf.MODIFIER_FLAGS_AMBIENT) }
+        kind_gen.KIND_CLASS_DECLARATION => { return has_any_modifier(f, f.class_declaration(n).modifiers, mf.MODIFIER_FLAGS_AMBIENT) }
+        kind_gen.KIND_ENUM_DECLARATION => { return has_any_modifier(f, f.enum_declaration(n).modifiers, mf.MODIFIER_FLAGS_AMBIENT) }
+        kind_gen.KIND_MODULE_DECLARATION => { return has_any_modifier(f, f.module_declaration(n).modifiers, mf.MODIFIER_FLAGS_AMBIENT) }
+        kind_gen.KIND_INTERFACE_DECLARATION => { return has_any_modifier(f, f.interface_declaration(n).modifiers, mf.MODIFIER_FLAGS_AMBIENT) }
+        kind_gen.KIND_TYPE_ALIAS_DECLARATION => { return has_any_modifier(f, f.type_alias_declaration(n).modifiers, mf.MODIFIER_FLAGS_AMBIENT) }
+        kind_gen.KIND_IMPORT_DECLARATION => { return has_any_modifier(f, f.import_declaration(n).modifiers, mf.MODIFIER_FLAGS_AMBIENT) }
+        kind_gen.KIND_EXPORT_DECLARATION => { return has_any_modifier(f, f.export_declaration(n).modifiers, mf.MODIFIER_FLAGS_AMBIENT) }
+        kind_gen.KIND_EXPORT_ASSIGNMENT => { return has_any_modifier(f, f.export_assignment(n).modifiers, mf.MODIFIER_FLAGS_AMBIENT) }
+        kind_gen.KIND_IMPORT_EQUALS_DECLARATION => { return has_any_modifier(f, f.import_equals_declaration(n).modifiers, mf.MODIFIER_FLAGS_AMBIENT) }
+        else => { return false }
+    }
+}
+
+fn innermost_module_body(f: ast.AstStore, n: ast.NodeId) ast.NodeId {
+    var cur = n
+    while (cur != ast.NODE_ID_NONE and f.kind(cur) == kind_gen.KIND_MODULE_DECLARATION) {
+        const b = f.module_declaration(cur).body
+        if (b == ast.NODE_ID_NONE) {
+            return ast.NODE_ID_NONE
+        }
+        if (f.kind(b) == kind_gen.KIND_MODULE_DECLARATION) {
+            cur = b
+        } else {
+            return b
+        }
+    }
+    return ast.NODE_ID_NONE
+}
+
+fn is_assertion_or_satisfies_unwrapped(f: ast.AstStore, n: ast.NodeId) bool {
+    var cur = n
+    while (cur != ast.NODE_ID_NONE) {
+        const k = f.kind(cur)
+        if (k == kind_gen.KIND_PARENTHESIZED_EXPRESSION) {
+            cur = f.parenthesized_expression(cur).expression
+        } else if (k == kind_gen.KIND_PARTIALLY_EMITTED_EXPRESSION) {
+            cur = f.partially_emitted_expression(cur).expression
+        } else if (k == kind_gen.KIND_NON_NULL_EXPRESSION) {
+            cur = f.non_null_expression(cur).expression
+        } else {
+            break
+        }
+    }
+    if (cur == ast.NODE_ID_NONE) {
+        return false
+    }
+    const k = f.kind(cur)
+    return k == kind_gen.KIND_AS_EXPRESSION or k == kind_gen.KIND_TYPE_ASSERTION_EXPRESSION or k == kind_gen.KIND_SATISFIES_EXPRESSION
+}
+
+const TypeEraser = struct {
+    opts: TypeEraserOptions
+
+    fn transform_source_file(self: TypeEraser, inout f: ast.AstStore, a: Allocator, sf_id: ast.NodeId) ast.NodeId {
+        const sf = f.source_file(sf_id)
+        const new_stmts = self.visit_list(&f, a, sf.statements, false)
+        return hand.new_source_file(&f, a, sf.parse_options, sf.text, new_stmts, sf.end_of_file_token)
+    }
+
+    fn visit_list(self: TypeEraser, inout f: ast.AstStore, a: Allocator, list_id: ast.NodeListId, is_constructor_params: bool) ast.NodeListId {
+        if (list_id == ast.NODE_LIST_ID_NONE) {
+            return ast.NODE_LIST_ID_NONE
+        }
+        const orig = f.node_list_nodes(list_id)
+        // Copy node ids before mutating AstStore (new_* calls may reallocate backing vectors)
+        var snapshot: Buf(ast.NodeId) = .empty
+        defer a.free(snapshot)
+        var i: i64 = 0
+        while (i < @len(orig)) {
+            a.push(&snapshot, orig[i])
+            i = i + 1
+        }
+        var out: Buf(ast.NodeId) = .empty
+        defer a.free(out)
+        i = 0
+        while (i < @len(snapshot)) {
+            const visited = self.visit_node(&f, a, snapshot[i], is_constructor_params)
+            if (visited != ast.NODE_ID_NONE) {
+                a.push(&out, visited)
+            }
+            i = i + 1
+        }
+        return f.new_node_list(a, out[0..])
+    }
+
+    fn visit_modifiers(self: TypeEraser, inout f: ast.AstStore, a: Allocator, mods: ast.NodeListId, keep_mask: mf.ModifierFlags) ast.NodeListId {
+        if (mods == ast.NODE_LIST_ID_NONE) {
+            return ast.NODE_LIST_ID_NONE
+        }
+        const orig = f.node_list_nodes(mods)
+        if (@len(orig) == 0) {
+            return ast.NODE_LIST_ID_NONE
+        }
+        var snap: Buf(ast.NodeId) = .empty
+        defer a.free(snap)
+        var i: i64 = 0
+        while (i < @len(orig)) {
+            a.push(&snap, orig[i])
+            i = i + 1
+        }
+        var kept: Buf(ast.NodeId) = .empty
+        defer a.free(kept)
+        i = 0
+        while (i < @len(snap)) {
+            const mod = snap[i]
+            const mk = f.kind(mod)
+            const flag = modifier_kind_to_flag(mk)
+            if ((@as(u32, flag) & @as(u32, keep_mask)) != 0) {
+                if (mk == kind_gen.KIND_DECORATOR) {
+                    const dec_expr = f.decorator(mod).expression
+                    const visited_expr = self.visit_node(&f, a, dec_expr, false)
+                    a.push(&kept, f.new_decorator(a, visited_expr))
+                } else {
+                    a.push(&kept, mod)
+                }
+            }
+            i = i + 1
+        }
+        if (@len(kept) == 0) {
+            return ast.NODE_LIST_ID_NONE
+        }
+        return f.new_node_list(a, kept[0..])
+    }
+
+    fn visit_strip_ts_modifiers(self: TypeEraser, inout f: ast.AstStore, a: Allocator, mods: ast.NodeListId) ast.NodeListId {
+        const keep: mf.ModifierFlags = @as(mf.ModifierFlags, @as(u32, mf.MODIFIER_FLAGS_ALL) & (~@as(u32, mf.MODIFIER_FLAGS_TYPE_SCRIPT_MODIFIER)))
+        return self.visit_modifiers(&f, a, mods, keep)
+    }
+
+    fn visit_node(self: TypeEraser, inout f: ast.AstStore, a: Allocator, n: ast.NodeId, is_constructor_param: bool) ast.NodeId {
+        if (n == ast.NODE_ID_NONE) {
+            return ast.NODE_ID_NONE
+        }
+        if (statement_is_ambient(f, n)) {
+            return ast.NODE_ID_NONE
+        }
+        const k = f.kind(n)
+        switch (k) {
+            // Elided type-only declarations
+            kind_gen.KIND_INTERFACE_DECLARATION,
+            kind_gen.KIND_TYPE_ALIAS_DECLARATION,
+            kind_gen.KIND_JS_TYPE_ALIAS_DECLARATION,
+            kind_gen.KIND_NAMESPACE_EXPORT_DECLARATION,
+            kind_gen.KIND_JS_IMPORT_DECLARATION,
+            kind_gen.KIND_INDEX_SIGNATURE => {
+                return ast.NODE_ID_NONE
+            }
+
+            // Module / Namespace
+            kind_gen.KIND_MODULE_DECLARATION => {
+                const md = f.module_declaration(n)
+                if (md.name == ast.NODE_ID_NONE or f.kind(md.name) != kind_gen.KIND_IDENTIFIER) {
+                    return ast.NODE_ID_NONE
+                }
+                if (!is_instantiated_module(f, n, self.opts.preserve_const_enums) or innermost_module_body(f, n) == ast.NODE_ID_NONE) {
+                    return ast.NODE_ID_NONE
+                }
+                const mods = self.visit_strip_ts_modifiers(&f, a, md.modifiers)
+                const body = self.visit_node(&f, a, md.body, false)
+                return f.new_module_declaration(a, mods, md.keyword, md.name, md.attributes, body)
+            }
+            kind_gen.KIND_MODULE_BLOCK => {
+                const mb = f.module_block(n)
+                const stmts = self.visit_list(&f, a, mb.statements, false)
+                return f.new_module_block(a, stmts)
+            }
+
+            // Enum
+            kind_gen.KIND_ENUM_DECLARATION => {
+                const ed = f.enum_declaration(n)
+                if (has_any_modifier(f, ed.modifiers, mf.MODIFIER_FLAGS_CONST)) {
+                    return n
+                }
+                const mods = self.visit_strip_ts_modifiers(&f, a, ed.modifiers)
+                const members = self.visit_list(&f, a, ed.members, false)
+                return f.new_enum_declaration(a, mods, ed.name, members)
+            }
+            kind_gen.KIND_ENUM_MEMBER => {
+                const em = f.enum_member(n)
+                const init = self.visit_node(&f, a, em.initializer, false)
+                return f.new_enum_member(a, em.name, init)
+            }
+
+            // Imports & Exports
+            kind_gen.KIND_IMPORT_EQUALS_DECLARATION => {
+                const ie = f.import_equals_declaration(n)
+                if (ie.is_type_only) {
+                    return ast.NODE_ID_NONE
+                }
+                return n
+            }
+            kind_gen.KIND_IMPORT_DECLARATION => {
+                const id = f.import_declaration(n)
+                if (id.import_clause == ast.NODE_ID_NONE) {
+                    return n
+                }
+                const clause = self.visit_node(&f, a, id.import_clause, false)
+                if (clause == ast.NODE_ID_NONE) {
+                    return ast.NODE_ID_NONE
+                }
+                return f.new_import_declaration(a, id.modifiers, clause, id.module_specifier, id.attributes)
+            }
+            kind_gen.KIND_IMPORT_CLAUSE => {
+                const ic = f.import_clause(n)
+                if (ic.phase_modifier == kind_gen.KIND_TYPE_KEYWORD) {
+                    return ast.NODE_ID_NONE
+                }
+                var named = self.visit_node(&f, a, ic.named_bindings, false)
+                if (ic.name != ast.NODE_ID_NONE and named != ast.NODE_ID_NONE and f.kind(named) == kind_gen.KIND_NAMED_IMPORTS) {
+                    const new_elems = f.node_list_nodes(f.named_imports(named).elements)
+                    const orig_elems = f.node_list_nodes(f.named_imports(ic.named_bindings).elements)
+                    if (@len(new_elems) == 0 and @len(orig_elems) != 0) {
+                        named = ast.NODE_ID_NONE
+                    }
+                }
+                if (ic.name == ast.NODE_ID_NONE and named == ast.NODE_ID_NONE) {
+                    return ast.NODE_ID_NONE
+                }
+                return f.new_import_clause(a, ic.phase_modifier, ic.name, named)
+            }
+            kind_gen.KIND_NAMED_IMPORTS => {
+                const ni = f.named_imports(n)
+                const orig_elems = f.node_list_nodes(ni.elements)
+                if (@len(orig_elems) == 0) {
+                    return n
+                }
+                const elems = self.visit_list(&f, a, ni.elements, false)
+                if (!self.opts.verbatim_module_syntax and @len(f.node_list_nodes(elems)) == 0) {
+                    return ast.NODE_ID_NONE
+                }
+                return f.new_named_imports(a, elems)
+            }
+            kind_gen.KIND_IMPORT_SPECIFIER => {
+                if (f.import_specifier(n).is_type_only) {
+                    return ast.NODE_ID_NONE
+                }
+                return n
+            }
+            kind_gen.KIND_EXPORT_DECLARATION => {
+                const ed = f.export_declaration(n)
+                if (ed.is_type_only) {
+                    return ast.NODE_ID_NONE
+                }
+                var clause = ast.NODE_ID_NONE
+                if (ed.export_clause != ast.NODE_ID_NONE) {
+                    clause = self.visit_node(&f, a, ed.export_clause, false)
+                    if (clause == ast.NODE_ID_NONE) {
+                        return ast.NODE_ID_NONE
+                    }
+                }
+                return f.new_export_declaration(a, ast.NODE_LIST_ID_NONE, false, clause, ed.module_specifier, ed.attributes)
+            }
+            kind_gen.KIND_NAMED_EXPORTS => {
+                const ne = f.named_exports(n)
+                const orig_elems = f.node_list_nodes(ne.elements)
+                if (@len(orig_elems) == 0) {
+                    return n
+                }
+                const elems = self.visit_list(&f, a, ne.elements, false)
+                if (!self.opts.verbatim_module_syntax and @len(f.node_list_nodes(elems)) == 0) {
+                    return ast.NODE_ID_NONE
+                }
+                return f.new_named_exports(a, elems)
+            }
+            kind_gen.KIND_EXPORT_SPECIFIER => {
+                if (f.export_specifier(n).is_type_only) {
+                    return ast.NODE_ID_NONE
+                }
+                return n
+            }
+            kind_gen.KIND_EXPORT_ASSIGNMENT => {
+                const ea = f.export_assignment(n)
+                const expr = self.visit_node(&f, a, ea.expression, false)
+                return f.new_export_assignment(a, ea.modifiers, ea.is_export_equals, ast.NODE_ID_NONE, expr)
+            }
+
+            // Functions & Classes
+            kind_gen.KIND_FUNCTION_DECLARATION => {
+                const fd = f.function_declaration(n)
+                if (fd.body == ast.NODE_ID_NONE) {
+                    return ast.NODE_ID_NONE
+                }
+                const mods = self.visit_strip_ts_modifiers(&f, a, fd.modifiers)
+                const params = self.visit_list(&f, a, fd.parameters, false)
+                const body = self.visit_node(&f, a, fd.body, false)
+                return f.new_function_declaration(a, mods, fd.asterisk_token, fd.name, ast.NODE_LIST_ID_NONE, params, ast.NODE_ID_NONE, ast.NODE_ID_NONE, body)
+            }
+            kind_gen.KIND_FUNCTION_EXPRESSION => {
+                const fe = f.function_expression(n)
+                const mods = self.visit_strip_ts_modifiers(&f, a, fe.modifiers)
+                const params = self.visit_list(&f, a, fe.parameters, false)
+                const body = self.visit_node(&f, a, fe.body, false)
+                return f.new_function_expression(a, mods, fe.asterisk_token, fe.name, ast.NODE_LIST_ID_NONE, params, ast.NODE_ID_NONE, ast.NODE_ID_NONE, body)
+            }
+            kind_gen.KIND_ARROW_FUNCTION => {
+                const af = f.arrow_function(n)
+                const mods = self.visit_strip_ts_modifiers(&f, a, af.modifiers)
+                const params = self.visit_list(&f, a, af.parameters, false)
+                const body = self.visit_node(&f, a, af.body, false)
+                return f.new_arrow_function(a, mods, ast.NODE_LIST_ID_NONE, params, ast.NODE_ID_NONE, ast.NODE_ID_NONE, af.equals_greater_than_token, body)
+            }
+            kind_gen.KIND_PARAMETER => {
+                if (is_this_parameter(f, n)) {
+                    return ast.NODE_ID_NONE
+                }
+                const p = f.parameter_declaration(n)
+                var keep_param_mods: u32 = @as(u32, mf.MODIFIER_FLAGS_DECORATOR)
+                if (is_constructor_param and has_any_modifier(f, p.modifiers, mf.MODIFIER_FLAGS_PARAMETER_PROPERTY_MODIFIER)) {
+                    keep_param_mods = keep_param_mods | @as(u32, mf.MODIFIER_FLAGS_PARAMETER_PROPERTY_MODIFIER)
+                }
+                const mods = self.visit_modifiers(&f, a, p.modifiers, @as(mf.ModifierFlags, keep_param_mods))
+                const name = self.visit_node(&f, a, p.name, false)
+                const init = self.visit_node(&f, a, p.initializer, false)
+                return f.new_parameter_declaration(a, mods, p.dot_dot_dot_token, name, ast.NODE_ID_NONE, ast.NODE_ID_NONE, init)
+            }
+            kind_gen.KIND_CLASS_DECLARATION => {
+                const cd = f.class_declaration(n)
+                const mods = self.visit_strip_ts_modifiers(&f, a, cd.modifiers)
+                const heritage = self.visit_list(&f, a, cd.heritage_clauses, false)
+                const members = self.visit_list(&f, a, cd.members, false)
+                return f.new_class_declaration(a, mods, cd.name, ast.NODE_LIST_ID_NONE, heritage, members)
+            }
+            kind_gen.KIND_CLASS_EXPRESSION => {
+                const ce = f.class_expression(n)
+                const mods = self.visit_strip_ts_modifiers(&f, a, ce.modifiers)
+                const heritage = self.visit_list(&f, a, ce.heritage_clauses, false)
+                const members = self.visit_list(&f, a, ce.members, false)
+                return f.new_class_expression(a, mods, ce.name, ast.NODE_LIST_ID_NONE, heritage, members)
+            }
+            kind_gen.KIND_HERITAGE_CLAUSE => {
+                const hc = f.heritage_clause(n)
+                if (hc.token == kind_gen.KIND_IMPLEMENTS_KEYWORD) {
+                    return ast.NODE_ID_NONE
+                }
+                const types = self.visit_list(&f, a, hc.types, false)
+                return f.new_heritage_clause(a, hc.token, types)
+            }
+            kind_gen.KIND_EXPRESSION_WITH_TYPE_ARGUMENTS => {
+                const ewta = f.expression_with_type_arguments(n)
+                const expr = self.visit_node(&f, a, ewta.expression, false)
+                return f.new_expression_with_type_arguments(a, expr, ast.NODE_LIST_ID_NONE)
+            }
+            kind_gen.KIND_PROPERTY_DECLARATION => {
+                const pd = f.property_declaration(n)
+                if (has_any_modifier(f, pd.modifiers, mf.MODIFIER_FLAGS_AMBIENT | mf.MODIFIER_FLAGS_ABSTRACT)) {
+                    return ast.NODE_ID_NONE
+                }
+                const mods = self.visit_strip_ts_modifiers(&f, a, pd.modifiers)
+                const name = self.visit_node(&f, a, pd.name, false)
+                const init = self.visit_node(&f, a, pd.initializer, false)
+                return f.new_property_declaration(a, mods, name, ast.NODE_ID_NONE, ast.NODE_ID_NONE, init)
+            }
+            kind_gen.KIND_CONSTRUCTOR => {
+                const c = f.constructor_declaration(n)
+                if (c.body == ast.NODE_ID_NONE) {
+                    return ast.NODE_ID_NONE
+                }
+                const params = self.visit_list(&f, a, c.parameters, true)
+                const body = self.visit_node(&f, a, c.body, false)
+                return f.new_constructor_declaration(a, ast.NODE_LIST_ID_NONE, ast.NODE_LIST_ID_NONE, params, ast.NODE_ID_NONE, ast.NODE_ID_NONE, body)
+            }
+            kind_gen.KIND_METHOD_DECLARATION => {
+                const m = f.method_declaration(n)
+                if (m.body == ast.NODE_ID_NONE) {
+                    return ast.NODE_ID_NONE
+                }
+                const mods = self.visit_strip_ts_modifiers(&f, a, m.modifiers)
+                const name = self.visit_node(&f, a, m.name, false)
+                const params = self.visit_list(&f, a, m.parameters, false)
+                const body = self.visit_node(&f, a, m.body, false)
+                return f.new_method_declaration(a, mods, m.asterisk_token, name, ast.NODE_ID_NONE, ast.NODE_LIST_ID_NONE, params, ast.NODE_ID_NONE, ast.NODE_ID_NONE, body)
+            }
+            kind_gen.KIND_GET_ACCESSOR => {
+                const g = f.get_accessor_declaration(n)
+                if (g.body == ast.NODE_ID_NONE and has_any_modifier(f, g.modifiers, mf.MODIFIER_FLAGS_ABSTRACT)) {
+                    return ast.NODE_ID_NONE
+                }
+                const mods = self.visit_strip_ts_modifiers(&f, a, g.modifiers)
+                const name = self.visit_node(&f, a, g.name, false)
+                const params = self.visit_list(&f, a, g.parameters, false)
+                var body = self.visit_node(&f, a, g.body, false)
+                if (body == ast.NODE_ID_NONE) {
+                    const empty_list = f.new_node_list(a, [_]ast.NodeId{ ast.NODE_ID_NONE }[0..0])
+                    body = f.new_block(a, empty_list, false)
+                }
+                return f.new_get_accessor_declaration(a, mods, name, ast.NODE_LIST_ID_NONE, params, ast.NODE_ID_NONE, ast.NODE_ID_NONE, body)
+            }
+            kind_gen.KIND_SET_ACCESSOR => {
+                const s = f.set_accessor_declaration(n)
+                if (s.body == ast.NODE_ID_NONE and has_any_modifier(f, s.modifiers, mf.MODIFIER_FLAGS_ABSTRACT)) {
+                    return ast.NODE_ID_NONE
+                }
+                const mods = self.visit_strip_ts_modifiers(&f, a, s.modifiers)
+                const name = self.visit_node(&f, a, s.name, false)
+                const params = self.visit_list(&f, a, s.parameters, false)
+                var body = self.visit_node(&f, a, s.body, false)
+                if (body == ast.NODE_ID_NONE) {
+                    const empty_list = f.new_node_list(a, [_]ast.NodeId{ ast.NODE_ID_NONE }[0..0])
+                    body = f.new_block(a, empty_list, false)
+                }
+                return f.new_set_accessor_declaration(a, mods, name, ast.NODE_LIST_ID_NONE, params, ast.NODE_ID_NONE, ast.NODE_ID_NONE, body)
+            }
+            kind_gen.KIND_CLASS_STATIC_BLOCK_DECLARATION => {
+                const sb = f.class_static_block_declaration(n)
+                const body = self.visit_node(&f, a, sb.body, false)
+                return f.new_class_static_block_declaration(a, sb.modifiers, body)
+            }
+
+            // Statements
+            kind_gen.KIND_BLOCK => {
+                const b = f.block(n)
+                const stmts = self.visit_list(&f, a, b.statements, false)
+                return f.new_block(a, stmts, b.multi_line)
+            }
+            kind_gen.KIND_VARIABLE_STATEMENT => {
+                const vs = f.variable_statement(n)
+                const mods = self.visit_strip_ts_modifiers(&f, a, vs.modifiers)
+                const dl = self.visit_node(&f, a, vs.declaration_list, false)
+                return f.new_variable_statement(a, mods, dl)
+            }
+            kind_gen.KIND_VARIABLE_DECLARATION_LIST => {
+                const vdl = f.variable_declaration_list(n)
+                const decls = self.visit_list(&f, a, vdl.declarations, false)
+                return f.new_variable_declaration_list(a, decls, f.flags(n))
+            }
+            kind_gen.KIND_VARIABLE_DECLARATION => {
+                const vd = f.variable_declaration(n)
+                const name = self.visit_node(&f, a, vd.name, false)
+                const init = self.visit_node(&f, a, vd.initializer, false)
+                return f.new_variable_declaration(a, name, ast.NODE_ID_NONE, ast.NODE_ID_NONE, init)
+            }
+            kind_gen.KIND_EXPRESSION_STATEMENT => {
+                const es = f.expression_statement(n)
+                const expr = self.visit_node(&f, a, es.expression, false)
+                return f.new_expression_statement(a, expr)
+            }
+            kind_gen.KIND_IF_STATEMENT => {
+                const ifs = f.if_statement(n)
+                const expr = self.visit_node(&f, a, ifs.expression, false)
+                const then_s = self.visit_node(&f, a, ifs.then_statement, false)
+                const else_s = self.visit_node(&f, a, ifs.else_statement, false)
+                return f.new_if_statement(a, expr, then_s, else_s)
+            }
+            kind_gen.KIND_DO_STATEMENT => {
+                const ds = f.do_statement(n)
+                const stmt = self.visit_node(&f, a, ds.statement, false)
+                const expr = self.visit_node(&f, a, ds.expression, false)
+                return f.new_do_statement(a, stmt, expr)
+            }
+            kind_gen.KIND_WHILE_STATEMENT => {
+                const ws = f.while_statement(n)
+                const expr = self.visit_node(&f, a, ws.expression, false)
+                const stmt = self.visit_node(&f, a, ws.statement, false)
+                return f.new_while_statement(a, expr, stmt)
+            }
+            kind_gen.KIND_FOR_STATEMENT => {
+                const fs = f.for_statement(n)
+                const init = self.visit_node(&f, a, fs.initializer, false)
+                const cond = self.visit_node(&f, a, fs.condition, false)
+                const incr = self.visit_node(&f, a, fs.incrementor, false)
+                const stmt = self.visit_node(&f, a, fs.statement, false)
+                return f.new_for_statement(a, init, cond, incr, stmt)
+            }
+            kind_gen.KIND_FOR_IN_STATEMENT, kind_gen.KIND_FOR_OF_STATEMENT => {
+                const fio = f.for_in_or_of_statement(n)
+                const init = self.visit_node(&f, a, fio.initializer, false)
+                const expr = self.visit_node(&f, a, fio.expression, false)
+                const stmt = self.visit_node(&f, a, fio.statement, false)
+                return f.new_for_in_or_of_statement(a, k, fio.await_modifier, init, expr, stmt)
+            }
+            kind_gen.KIND_RETURN_STATEMENT => {
+                const rs = f.return_statement(n)
+                const expr = self.visit_node(&f, a, rs.expression, false)
+                return f.new_return_statement(a, expr)
+            }
+            kind_gen.KIND_WITH_STATEMENT => {
+                const ws = f.with_statement(n)
+                const expr = self.visit_node(&f, a, ws.expression, false)
+                const stmt = self.visit_node(&f, a, ws.statement, false)
+                return f.new_with_statement(a, expr, stmt)
+            }
+            kind_gen.KIND_SWITCH_STATEMENT => {
+                const ss = f.switch_statement(n)
+                const expr = self.visit_node(&f, a, ss.expression, false)
+                const cb = self.visit_node(&f, a, ss.case_block, false)
+                return f.new_switch_statement(a, expr, cb)
+            }
+            kind_gen.KIND_CASE_BLOCK => {
+                const cb = f.case_block(n)
+                const clauses = self.visit_list(&f, a, cb.clauses, false)
+                return f.new_case_block(a, clauses)
+            }
+            kind_gen.KIND_CASE_CLAUSE, kind_gen.KIND_DEFAULT_CLAUSE => {
+                const cc = f.case_or_default_clause(n)
+                const expr = self.visit_node(&f, a, cc.expression, false)
+                const stmts = self.visit_list(&f, a, cc.statements, false)
+                return f.new_case_or_default_clause(a, k, expr, stmts)
+            }
+            kind_gen.KIND_LABELED_STATEMENT => {
+                const ls = f.labeled_statement(n)
+                const stmt = self.visit_node(&f, a, ls.statement, false)
+                return f.new_labeled_statement(a, ls.label, stmt)
+            }
+            kind_gen.KIND_THROW_STATEMENT => {
+                const ts = f.throw_statement(n)
+                const expr = self.visit_node(&f, a, ts.expression, false)
+                return f.new_throw_statement(a, expr)
+            }
+            kind_gen.KIND_TRY_STATEMENT => {
+                const ts = f.try_statement(n)
+                const tb = self.visit_node(&f, a, ts.try_block, false)
+                const cc = self.visit_node(&f, a, ts.catch_clause, false)
+                const fb = self.visit_node(&f, a, ts.finally_block, false)
+                return f.new_try_statement(a, tb, cc, fb)
+            }
+            kind_gen.KIND_CATCH_CLAUSE => {
+                const cc = f.catch_clause(n)
+                const vd = self.visit_node(&f, a, cc.variable_declaration, false)
+                const blk = self.visit_node(&f, a, cc.block, false)
+                return f.new_catch_clause(a, vd, blk)
+            }
+
+            // TypeScript type assertions / non-null / satisfies -> unwrap
+            kind_gen.KIND_AS_EXPRESSION => {
+                const inner = f.as_expression(n).expression
+                const expr = self.visit_node(&f, a, inner, false)
+                return f.new_partially_emitted_expression(a, expr)
+            }
+            kind_gen.KIND_SATISFIES_EXPRESSION => {
+                const inner = f.satisfies_expression(n).expression
+                const expr = self.visit_node(&f, a, inner, false)
+                return f.new_partially_emitted_expression(a, expr)
+            }
+            kind_gen.KIND_TYPE_ASSERTION_EXPRESSION => {
+                const inner = f.type_assertion(n).expression
+                const expr = self.visit_node(&f, a, inner, false)
+                return f.new_partially_emitted_expression(a, expr)
+            }
+            kind_gen.KIND_NON_NULL_EXPRESSION => {
+                const inner = f.non_null_expression(n).expression
+                const expr = self.visit_node(&f, a, inner, false)
+                return f.new_partially_emitted_expression(a, expr)
+            }
+            kind_gen.KIND_PARENTHESIZED_EXPRESSION => {
+                const pe = f.parenthesized_expression(n)
+                if (is_assertion_or_satisfies_unwrapped(f, pe.expression)) {
+                    const expr = self.visit_node(&f, a, pe.expression, false)
+                    return f.new_partially_emitted_expression(a, expr)
+                }
+                const expr = self.visit_node(&f, a, pe.expression, false)
+                return f.new_parenthesized_expression(a, expr)
+            }
+
+            // Expressions with type arguments
+            kind_gen.KIND_CALL_EXPRESSION => {
+                const ce = f.call_expression(n)
+                const expr = self.visit_node(&f, a, ce.expression, false)
+                const args = self.visit_list(&f, a, ce.arguments, false)
+                return f.new_call_expression(a, expr, ce.question_dot_token, ast.NODE_LIST_ID_NONE, args, f.flags(n))
+            }
+            kind_gen.KIND_NEW_EXPRESSION => {
+                const ne = f.new_expression(n)
+                const expr = self.visit_node(&f, a, ne.expression, false)
+                const args = self.visit_list(&f, a, ne.arguments, false)
+                return f.new_new_expression(a, expr, ast.NODE_LIST_ID_NONE, args)
+            }
+            kind_gen.KIND_TAGGED_TEMPLATE_EXPRESSION => {
+                const tte = f.tagged_template_expression(n)
+                const tag = self.visit_node(&f, a, tte.tag, false)
+                const tmpl = self.visit_node(&f, a, tte.template, false)
+                return f.new_tagged_template_expression(a, tag, tte.question_dot_token, ast.NODE_LIST_ID_NONE, tmpl, f.flags(n))
+            }
+
+            // Other JS expressions
+            kind_gen.KIND_ARRAY_LITERAL_EXPRESSION => {
+                const al = f.array_literal_expression(n)
+                const elems = self.visit_list(&f, a, al.elements, false)
+                return f.new_array_literal_expression(a, elems, al.multi_line)
+            }
+            kind_gen.KIND_OBJECT_LITERAL_EXPRESSION => {
+                const ol = f.object_literal_expression(n)
+                const props = self.visit_list(&f, a, ol.properties, false)
+                return f.new_object_literal_expression(a, props, ol.multi_line)
+            }
+            kind_gen.KIND_PROPERTY_ASSIGNMENT => {
+                const pa = f.property_assignment(n)
+                const name = self.visit_node(&f, a, pa.name, false)
+                const init = self.visit_node(&f, a, pa.initializer, false)
+                return f.new_property_assignment(a, pa.modifiers, name, ast.NODE_ID_NONE, ast.NODE_ID_NONE, init)
+            }
+            kind_gen.KIND_SHORTHAND_PROPERTY_ASSIGNMENT => {
+                const spa = f.shorthand_property_assignment(n)
+                const init = self.visit_node(&f, a, spa.object_assignment_initializer, false)
+                return f.new_shorthand_property_assignment(a, spa.modifiers, spa.name, ast.NODE_ID_NONE, ast.NODE_ID_NONE, spa.equals_token, init)
+            }
+            kind_gen.KIND_SPREAD_ASSIGNMENT => {
+                const inner = f.spread_assignment(n).expression
+                const expr = self.visit_node(&f, a, inner, false)
+                return f.new_spread_assignment(a, expr)
+            }
+            kind_gen.KIND_SPREAD_ELEMENT => {
+                const inner = f.spread_element(n).expression
+                const expr = self.visit_node(&f, a, inner, false)
+                return f.new_spread_element(a, expr)
+            }
+            kind_gen.KIND_PROPERTY_ACCESS_EXPRESSION => {
+                const pa = f.property_access_expression(n)
+                const expr = self.visit_node(&f, a, pa.expression, false)
+                return f.new_property_access_expression(a, expr, pa.question_dot_token, pa.name, f.flags(n))
+            }
+            kind_gen.KIND_ELEMENT_ACCESS_EXPRESSION => {
+                const ea = f.element_access_expression(n)
+                const expr = self.visit_node(&f, a, ea.expression, false)
+                const arg = self.visit_node(&f, a, ea.argument_expression, false)
+                return f.new_element_access_expression(a, expr, ea.question_dot_token, arg, f.flags(n))
+            }
+            kind_gen.KIND_BINARY_EXPRESSION => {
+                const be = f.binary_expression(n)
+                const left = self.visit_node(&f, a, be.left, false)
+                const right = self.visit_node(&f, a, be.right, false)
+                return f.new_binary_expression(a, be.modifiers, left, ast.NODE_ID_NONE, be.operator_token, right)
+            }
+            kind_gen.KIND_PREFIX_UNARY_EXPRESSION => {
+                const pu = f.prefix_unary_expression(n)
+                const op = self.visit_node(&f, a, pu.operand, false)
+                return f.new_prefix_unary_expression(a, pu.operator, op)
+            }
+            kind_gen.KIND_POSTFIX_UNARY_EXPRESSION => {
+                const pu = f.postfix_unary_expression(n)
+                const op = self.visit_node(&f, a, pu.operand, false)
+                return f.new_postfix_unary_expression(a, op, pu.operator)
+            }
+            kind_gen.KIND_CONDITIONAL_EXPRESSION => {
+                const ce = f.conditional_expression(n)
+                const cond = self.visit_node(&f, a, ce.condition, false)
+                const wt = self.visit_node(&f, a, ce.when_true, false)
+                const wf = self.visit_node(&f, a, ce.when_false, false)
+                return f.new_conditional_expression(a, cond, ce.question_token, wt, ce.colon_token, wf)
+            }
+            kind_gen.KIND_TEMPLATE_EXPRESSION => {
+                const te = f.template_expression(n)
+                const spans = self.visit_list(&f, a, te.template_spans, false)
+                return f.new_template_expression(a, te.head, spans)
+            }
+            kind_gen.KIND_TEMPLATE_SPAN => {
+                const ts = f.template_span(n)
+                const expr = self.visit_node(&f, a, ts.expression, false)
+                return f.new_template_span(a, expr, ts.literal)
+            }
+            kind_gen.KIND_YIELD_EXPRESSION => {
+                const ye = f.yield_expression(n)
+                const expr = self.visit_node(&f, a, ye.expression, false)
+                return f.new_yield_expression(a, ye.asterisk_token, expr)
+            }
+            kind_gen.KIND_AWAIT_EXPRESSION => {
+                const inner = f.await_expression(n).expression
+                const expr = self.visit_node(&f, a, inner, false)
+                return f.new_await_expression(a, expr)
+            }
+            kind_gen.KIND_DELETE_EXPRESSION => {
+                const inner = f.delete_expression(n).expression
+                const expr = self.visit_node(&f, a, inner, false)
+                return f.new_delete_expression(a, expr)
+            }
+            kind_gen.KIND_TYPE_OF_EXPRESSION => {
+                const inner = f.type_of_expression(n).expression
+                const expr = self.visit_node(&f, a, inner, false)
+                return f.new_type_of_expression(a, expr)
+            }
+            kind_gen.KIND_VOID_EXPRESSION => {
+                const inner = f.void_expression(n).expression
+                const expr = self.visit_node(&f, a, inner, false)
+                return f.new_void_expression(a, expr)
+            }
+            kind_gen.KIND_COMPUTED_PROPERTY_NAME => {
+                const inner = f.computed_property_name(n).expression
+                const expr = self.visit_node(&f, a, inner, false)
+                return f.new_computed_property_name(a, expr)
+            }
+            kind_gen.KIND_OBJECT_BINDING_PATTERN, kind_gen.KIND_ARRAY_BINDING_PATTERN => {
+                const bp = f.binding_pattern(n)
+                const elems = self.visit_list(&f, a, bp.elements, false)
+                return f.new_binding_pattern(a, k, elems)
+            }
+            kind_gen.KIND_BINDING_ELEMENT => {
+                const be = f.binding_element(n)
+                const prop = self.visit_node(&f, a, be.property_name, false)
+                const name = self.visit_node(&f, a, be.name, false)
+                const init = self.visit_node(&f, a, be.initializer, false)
+                return f.new_binding_element(a, be.dot_dot_dot_token, prop, name, init)
+            }
+            else => {
+                return n
+            }
+        }
+    }
+}
+
+fn transform_type_erasure(inout f: ast.AstStore, a: Allocator, sf_id: ast.NodeId, opts: TypeEraserOptions) ast.NodeId {
+    const te = TypeEraser{ .opts = opts }
+    return te.transform_source_file(&f, a, sf_id)
+}

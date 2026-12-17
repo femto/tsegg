@@ -1,0 +1,94 @@
+=== type erasure and assertions
+"use strict";
+function add(a, b) {
+    return a + b;
+}
+function withThis(scale = 1) {
+    return this.x * scale;
+}
+const id = "abc";
+const ok = { x: 1, y: 2 };
+const cast = id;
+const res = add(1, 2);
+=== imports and exports
+import { baz } from "./bar";
+import def from "./def";
+import {} from "./side";
+export { baz };
+export const kept = 42;
+=== classes and parameter properties
+"use strict";
+class Base {
+    id;
+    secret;
+    constructor(id, secret = "x") {
+        this.id = id;
+        this.secret = secret;
+    }
+}
+class Child extends Base {
+    label;
+    count;
+    name;
+    constructor(id, label, count) {
+        super(id);
+        this.label = label;
+        this.count = count;
+        this.name = label;
+    }
+    run() {
+        return this.count;
+    }
+}
+=== enums
+var Color;
+(function (Color) {
+    Color[Color["Red"] = 0] = "Red";
+    Color[Color["Green"] = 2] = "Green";
+    Color[Color["Blue"] = 3] = "Blue";
+    Color[Color["Neg"] = -1] = "Neg";
+    Color[Color["Flags"] = 4] = "Flags";
+    Color[Color["Derived"] = 6] = "Derived";
+})(Color || (Color = {}));
+export var Dir;
+(function (Dir) {
+    Dir["Up"] = "UP";
+    Dir["Down"] = "DOWN";
+})(Dir || (Dir = {}));
+var Hidden;
+(function (Hidden) {
+    Hidden[Hidden["A"] = 1] = "A";
+    Hidden[Hidden["B"] = 2] = "B";
+})(Hidden || (Hidden = {}));
+=== namespaces
+export var MathUtil;
+(function (MathUtil) {
+    MathUtil.PI = 3.14;
+    const internal = 2;
+    function double(n) {
+        return n * internal;
+    }
+    MathUtil.double = double;
+    class Box {
+        v;
+        constructor(v) {
+            this.v = v;
+        }
+    }
+    MathUtil.Box = Box;
+    let Mode;
+    (function (Mode) {
+        Mode[Mode["Fast"] = 0] = "Fast";
+        Mode[Mode["Safe"] = 1] = "Safe";
+    })(Mode = MathUtil.Mode || (MathUtil.Mode = {}));
+})(MathUtil || (MathUtil = {}));
+var A;
+(function (A) {
+    var B;
+    (function (B) {
+        B.val = 10;
+        const src = { p: 1, q: 2 };
+        B.p = src.p, B.q = src.q;
+    })(B = A.B || (A.B = {}));
+})(A || (A = {}));
+var B = A.B;

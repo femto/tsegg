@@ -1,0 +1,58 @@
+uses alloc
+uses io
+
+const ast = @import("tsegg/ast/ast_generated")
+const diag = @import("tsegg/ast/diagnostic")
+const po = @import("tsegg/ast/parseoptions")
+const sk = @import("tsegg/core/scriptkind")
+const rp = @import("tsegg/tspath/rooted_path")
+const parser = @import("tsegg/parser/parser")
+const checker = @import("tsegg/checker/checker")
+
+fn run_case(a: Allocator, io: Io, name: str, src: str) void {
+    io.print("=== ", name)
+    const parse_opts = po.SourceFileParseOptions{
+        .file_name = @as(rp.RootedFilePath, "/test.ts"),
+        .path_key = "",
+        .external_module_indicator_options = po.ExternalModuleIndicatorOptions{
+            .jsx = false,
+            .force = false,
+        },
+    }
+    const factory = ast.new_ast_store(a)
+    const pdiags = diag.new_diagnostic_store(a)
+    const parsed = parser.parse_source_file(a, factory, pdiags, parse_opts, src, sk.SCRIPT_KIND_TS)
+    defer parsed.factory.free(a)
+    defer parsed.diags.free(a)
+
+    const res = checker.check_source_file(a, parsed.factory, parsed.file, checker.default_checker_options())
+    defer res.free(a)
+
+    if (@len(res.diag_ids) == 0) {
+        io.print("0 diagnostics")
+        return
+    }
+    var i: i64 = 0
+    while (i < @len(res.diag_ids)) {
+        const did = res.diag_ids[i]
+        const d = res.diags.get(did)
+        const msg = d.message.localize(a, res.diags.message_args(did))
+        defer a.free(msg)
+        io.print("TS", d.code, ": ", msg)
+        i = i + 1
+    }
+}
+
+fn main(a: Allocator, io: Io) void {
+    run_case(a, io, "valid program (0 errors)",
+        "interface Point {\n    readonly x: number;\n    y: number;\n    label?: string;\n}\n\ntype ID = string | number;\ntype AliasA = AliasB;\ntype AliasB = string;\ninterface Boxed<T> { value: T; }\n\nfunction add(a: number, b: number = 1): number {\n    return a + b;\n}\n\nclass Box {\n    constructor(public value: number, private readonly tag: string) {}\n    public get(): number {\n        return this.value;\n    }\n}\n\nconst p: Point = { x: 1, y: 2 };\nconst id: ID = \"abc\";\nconst sum: number = add(p.x, p.y);\nconst box = new Box(sum, \"ok\");\nconst v: number = box.get();\nconst maybe: Point | null = p;\nconst safeX: number = maybe!.x;\nconst aliasVal: AliasA = \"ok\";\ndeclare const unionObj: { x: number } | { x: string };\nconst ux: number | string = unionObj.x;\nconst boxed: Boxed<string> = { value: \"hi\" };\n")
+
+    run_case(a, io, "assignability and return errors",
+        "let n: number = \"hello\";\nconst flag: boolean = 123;\nlet s: string = \"ok\";\ns = 42;\nfunction badReturn(x: number): string {\n    return x;\n}\nfunction bareReturn(): number {\n    return;\n}\nfunction badDefault(a: number = \"no\"): void {}\n")
+
+    run_case(a, io, "names, properties, readonly, const",
+        "interface User {\n    readonly id: number;\n    name: string;\n}\nconst u: User = { id: 1, name: \"Ada\" };\nconst missing = unknownVar;\nconst badProp = u.age;\nu.id = 2;\nu = { id: 3, name: \"Bob\" };\n")
+
+    run_case(a, io, "calls, arguments, operators, nullability",
+        "interface Function { apply: any; }\nfunction greet(name: string, times: number): string {\n    return name;\n}\ngreet(123, 2);\ngreet(\"hi\");\nconst obj: { x: number } = { x: 1 };\nobj();\nconst badAdd = true + false;\nconst badSub = \"x\" - true;\ndeclare const maybeNull: { x: number } | null;\ndeclare const maybeUndef: { x: number } | undefined;\nconst a = maybeNull.x;\nconst b = maybeUndef.x;\n")
+}

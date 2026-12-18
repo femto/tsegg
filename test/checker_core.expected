@@ -1,0 +1,23 @@
+=== valid program (0 errors)
+0 diagnostics
+=== assignability and return errors
+TS2322: Type 'string' is not assignable to type 'number'.
+TS2322: Type 'number' is not assignable to type 'boolean'.
+TS2322: Type 'number' is not assignable to type 'string'.
+TS2322: Type 'number' is not assignable to type 'string'.
+TS2322: Type 'undefined' is not assignable to type 'number'.
+TS2322: Type 'string' is not assignable to type 'number'.
+=== names, properties, readonly, const
+TS2304: Cannot find name 'unknownVar'.
+TS2339: Property 'age' does not exist on type 'User'.
+TS2540: Cannot assign to 'id' because it is a read-only property.
+TS2588: Cannot assign to 'u' because it is a constant.
+=== calls, arguments, operators, nullability
+TS2345: Argument of type 'number' is not assignable to parameter of type 'string'.
+TS2554: Expected 2 arguments, but got 1.
+TS2349: This expression is not callable.
+TS2365: Operator '+' cannot be applied to types 'boolean' and 'boolean'.
+TS2362: The left-hand side of an arithmetic operation must be of type 'any', 'number', 'bigint' or an enum type.
+TS2363: The right-hand side of an arithmetic operation must be of type 'any', 'number', 'bigint' or an enum type.
+TS18047: 'maybeNull' is possibly 'null'.
+TS18048: 'maybeUndef' is possibly 'undefined'.

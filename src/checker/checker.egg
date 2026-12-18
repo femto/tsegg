@@ -1949,6 +1949,62 @@ const Checker = struct {
     }
 }
 
+fn sort_diagnostics_by_loc(a: Allocator, diags: diag.DiagnosticStore, inout ids: []diag.DiagnosticId) void {
+    const n = @len(ids)
+    if (n <= 1) {
+        return
+    }
+    var scratch: Buf(diag.DiagnosticId) = .empty
+    defer a.free(scratch)
+    var k: i64 = 0
+    while (k < n) {
+        a.push(&scratch, ids[k])
+        k = k + 1
+    }
+    var width: i64 = 1
+    while (width < n) {
+        var left: i64 = 0
+        while (left < n) {
+            const mid = if (left + width < n) left + width else n
+            const right = if (left + width * 2 < n) left + width * 2 else n
+            var i = left
+            var j = mid
+            var out = left
+            while (i < mid and j < right) {
+                const di = diags.get(ids[i])
+                const dj = diags.get(ids[j])
+                const pi = di.loc.pos()
+                const pj = dj.loc.pos()
+                if (pi < pj or (pi == pj and di.loc.end() <= dj.loc.end())) {
+                    scratch[out] = ids[i]
+                    i = i + 1
+                } else {
+                    scratch[out] = ids[j]
+                    j = j + 1
+                }
+                out = out + 1
+            }
+            while (i < mid) {
+                scratch[out] = ids[i]
+                i = i + 1
+                out = out + 1
+            }
+            while (j < right) {
+                scratch[out] = ids[j]
+                j = j + 1
+                out = out + 1
+            }
+            var copy_i = left
+            while (copy_i < right) {
+                ids[copy_i] = scratch[copy_i]
+                copy_i = copy_i + 1
+            }
+            left = left + width * 2
+        }
+        width = width * 2
+    }
+}
+
 fn check_source_file(a: Allocator, f: ast.AstStore, sf_id: ast.NodeId, opts: CheckerOptions) CheckResult {
     var c = Checker{
         .opts = opts,
@@ -1967,28 +2023,7 @@ fn check_source_file(a: Allocator, f: ast.AstStore, sf_id: ast.NodeId, opts: Che
         .current_this_type = types.TYPE_ID_NONE,
     }
     c.check_source_file(a, f, sf_id)
-    // Stable insertion sort diagnostics by source location (pos, end)
-    var si: i64 = 1
-    while (si < @len(c.diag_ids)) {
-        const key_id = c.diag_ids[si]
-        const key_d = c.diags.get(key_id)
-        const key_pos = key_d.loc.pos()
-        const key_end = key_d.loc.end()
-        var sj: i64 = si - 1
-        while (sj >= 0) {
-            const cur_d = c.diags.get(c.diag_ids[sj])
-            const cur_pos = cur_d.loc.pos()
-            const cur_end = cur_d.loc.end()
-            if (cur_pos > key_pos or (cur_pos == key_pos and cur_end > key_end)) {
-                c.diag_ids[sj + 1] = c.diag_ids[sj]
-                sj = sj - 1
-            } else {
-                break
-            }
-        }
-        c.diag_ids[sj + 1] = key_id
-        si = si + 1
-    }
+    sort_diagnostics_by_loc(a, c.diags, &c.diag_ids[0..])
     const out_diags = c.diags
     const out_ids = c.diag_ids
     c.ts.free(a)

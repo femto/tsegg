@@ -120,6 +120,17 @@ const Checker = struct {
         }
     }
 
+    fn lookup_value_in_current_scope(self: Checker, name: str) i64 {
+        var i: i64 = @len(self.values) - 1
+        while (i >= 0 and self.values[i].scope_depth == self.scope_depth) {
+            if (self.values[i].name == name) {
+                return i
+            }
+            i = i - 1
+        }
+        return -1
+    }
+
     fn update_or_define_value(inout self: Checker, a: Allocator, name: str, type_id: types.TypeId, is_const: bool) void {
         var i: i64 = @len(self.values) - 1
         while (i >= 0 and self.values[i].scope_depth == self.scope_depth) {
@@ -508,8 +519,8 @@ const Checker = struct {
                         while (j < @len(decls)) {
                             const vd = f.variable_declaration(decls[j])
                             if (vd.name != ast.NODE_ID_NONE and f.kind(vd.name) == kind_gen.KIND_IDENTIFIER) {
-                                // Hoist `var` name as `any` placeholder; its annotation is resolved once in check_variable_declaration_list
-                                self.define_value(a, f.identifier(vd.name).text, self.ts.any_type, false)
+                                const vt = if (vd.type_ != ast.NODE_ID_NONE) self.get_type_from_type_node(a, f, vd.type_) else self.ts.any_type
+                                self.define_value(a, f.identifier(vd.name).text, vt, false)
                             }
                             j = j + 1
                         }
@@ -1248,14 +1259,20 @@ const Checker = struct {
         if (dl_node == ast.NODE_ID_NONE) {
             return
         }
-        const is_const = (@as(u32, f.flags(dl_node)) & @as(u32, nf.NODE_FLAGS_CONST)) != 0
+        const dl_flags = @as(u32, f.flags(dl_node))
+        const is_const = (dl_flags & @as(u32, nf.NODE_FLAGS_CONST)) != 0
+        const is_block_scoped = (dl_flags & (@as(u32, nf.NODE_FLAGS_LET) | @as(u32, nf.NODE_FLAGS_CONST))) != 0
         const decls = f.node_list_nodes(f.variable_declaration_list(dl_node).declarations)
         var i: i64 = 0
         while (i < @len(decls)) {
             const vd = f.variable_declaration(decls[i])
             var var_type = self.ts.any_type
             if (vd.type_ != ast.NODE_ID_NONE) {
-                var_type = self.get_type_from_type_node(a, f, vd.type_)
+                var hoisted_idx: i64 = -1
+                if (!is_block_scoped and vd.name != ast.NODE_ID_NONE and f.kind(vd.name) == kind_gen.KIND_IDENTIFIER) {
+                    hoisted_idx = self.lookup_value_in_current_scope(f.identifier(vd.name).text)
+                }
+                var_type = if (hoisted_idx >= 0) self.values[hoisted_idx].type_id else self.get_type_from_type_node(a, f, vd.type_)
                 if (vd.initializer != ast.NODE_ID_NONE) {
                     const init_t = self.check_expression(a, f, vd.initializer)
                     self.check_assignable(a, f, init_t, var_type, vd.name)
@@ -1688,6 +1705,13 @@ const Checker = struct {
         }
         if (tf.type_flags_has(ofl, tf.TYPE_FLAGS_NUMBER_LIKE | tf.TYPE_FLAGS_BOOLEAN_LIKE | tf.TYPE_FLAGS_BIG_INT_LIKE)) {
             if (prop_name == "toString") {
+                if (tf.type_flags_has(ofl, tf.TYPE_FLAGS_NUMBER_LIKE | tf.TYPE_FLAGS_BIG_INT_LIKE)) {
+                    const radix_t = self.add_undefined_if_strict(a, self.ts.number_type)
+                    const sig = self.ts.new_signature(a, tf.SIGNATURE_KIND_CALL, [_]types.TypeId{ types.TYPE_ID_NONE }[0..0],
+                        [_]types.SignatureParam{ types.SignatureParam{ .name = "radix", .type_id = radix_t, .is_optional = true, .is_rest = false } }[0..],
+                        self.ts.string_type)
+                    return self.ts.new_function_type(a, sig)
+                }
                 const sig = self.ts.new_signature(a, tf.SIGNATURE_KIND_CALL, [_]types.TypeId{ types.TYPE_ID_NONE }[0..0],
                     [_]types.SignatureParam{ types.SignatureParam{ .name = "", .type_id = types.TYPE_ID_NONE, .is_optional = false, .is_rest = false } }[0..0],
                     self.ts.string_type)

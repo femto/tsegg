@@ -63,3 +63,9 @@ fn_str_to_sn -> fn_str_to_num: false
 ctor_num_ab -> ctor_num_obj: true
 ctor_num_obj -> ctor_num_ab: false
 ctor_str_obj -> ctor_sn_obj: false
+=== assignability (non-strict)
+t_null -> t_str: true
+t_undef -> t_str: true
+t_null -> t_empty: true
+fn_str_to_num -> fn_sn_to_num: true
+ctor_str_obj -> ctor_sn_obj: true

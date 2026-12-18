@@ -187,4 +187,45 @@ declare const ctor_sn_obj: new (x: string | number) => object;
 		t := byName[p[1]]
 		fmt.Printf("%s -> %s: %v\n", p[0], p[1], c.IsTypeAssignableTo(s, t))
 	}
+
+	// Non-strict mode (strictNullChecks: false, strictFunctionTypes: false)
+	fs2 := vfstest.FromMap(map[string]string{
+		"/rel.ts": src,
+		"/tsconfig.json": `{
+			"compilerOptions": { "noLib": true, "strictNullChecks": false, "strictFunctionTypes": false },
+			"files": ["rel.ts"]
+		}`,
+	}, tspath.CaseSensitive)
+	host2 := compiler.NewCompilerHost(fs2, "", nil, nil, nil)
+	parsed2, errs2 := tsoptions.GetParsedCommandLineOfConfigFile("/tsconfig.json", &core.CompilerOptions{}, nil, fs2, nil)
+	if len(errs2) > 0 {
+		panic(errs2[0].String())
+	}
+	prog2 := compiler.NewProgram(compiler.ProgramOptions{Config: parsed2, Host: host2})
+	prog2.BindSourceFiles()
+	c2, done2 := prog2.GetTypeChecker(context.Background())
+	defer done2()
+	file2 := prog2.GetSourceFile("/rel.ts")
+	byName2 := map[string]*checker.Type{}
+	for _, stmt := range file2.Statements.Nodes {
+		if !ast.IsVariableStatement(stmt) {
+			continue
+		}
+		for _, decl := range stmt.AsVariableStatement().DeclarationList.AsVariableDeclarationList().Declarations.Nodes {
+			byName2[decl.Name().Text()] = c2.GetTypeAtLocation(decl)
+		}
+	}
+	nonStrictPairs := [][2]string{
+		{"t_null", "t_str"},
+		{"t_undef", "t_str"},
+		{"t_null", "t_empty"},
+		{"fn_str_to_num", "fn_sn_to_num"},
+		{"ctor_str_obj", "ctor_sn_obj"},
+	}
+	fmt.Println("=== assignability (non-strict)")
+	for _, p := range nonStrictPairs {
+		s := byName2[p[0]]
+		t := byName2[p[1]]
+		fmt.Printf("%s -> %s: %v\n", p[0], p[1], c2.IsTypeAssignableTo(s, t))
+	}
 }

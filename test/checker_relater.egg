@@ -207,6 +207,19 @@ fn main(a: Allocator, io: Io) void {
     check(a, io, &r, ts, "ctor_num_obj", ctor_num_obj, "ctor_num_ab", ctor_num_ab)
     check(a, io, &r, ts, "ctor_str_obj", ctor_str_obj, "ctor_sn_obj", ctor_sn_obj)
 
+    // Non-strict mode (strictNullChecks: false, strictFunctionTypes: false)
+    var r2 = rel.new_relater(rel.RelaterOptions{
+        .strict_null_checks = false,
+        .strict_function_types = false,
+    })
+    defer r2.free(a)
+    io.print("=== assignability (non-strict)")
+    check(a, io, &r2, ts, "t_null", t_null, "t_str", t_str)
+    check(a, io, &r2, ts, "t_undef", t_undef, "t_str", t_str)
+    check(a, io, &r2, ts, "t_null", t_null, "t_empty", t_empty)
+    check(a, io, &r2, ts, "fn_str_to_num", fn_str_to_num, "fn_sn_to_num", fn_sn_to_num)
+    check(a, io, &r2, ts, "ctor_str_obj", ctor_str_obj, "ctor_sn_obj", ctor_sn_obj)
+
     // Sanity checks for subtype and identity relations
     if (r.is_type_subtype_of(a, ts, t_any, t_str)) {
         @panic("any should not be a subtype of string")

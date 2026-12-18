@@ -1967,6 +1967,28 @@ fn check_source_file(a: Allocator, f: ast.AstStore, sf_id: ast.NodeId, opts: Che
         .current_this_type = types.TYPE_ID_NONE,
     }
     c.check_source_file(a, f, sf_id)
+    // Stable insertion sort diagnostics by source location (pos, end)
+    var si: i64 = 1
+    while (si < @len(c.diag_ids)) {
+        const key_id = c.diag_ids[si]
+        const key_d = c.diags.get(key_id)
+        const key_pos = key_d.loc.pos()
+        const key_end = key_d.loc.end()
+        var sj: i64 = si - 1
+        while (sj >= 0) {
+            const cur_d = c.diags.get(c.diag_ids[sj])
+            const cur_pos = cur_d.loc.pos()
+            const cur_end = cur_d.loc.end()
+            if (cur_pos > key_pos or (cur_pos == key_pos and cur_end > key_end)) {
+                c.diag_ids[sj + 1] = c.diag_ids[sj]
+                sj = sj - 1
+            } else {
+                break
+            }
+        }
+        c.diag_ids[sj + 1] = key_id
+        si = si + 1
+    }
     const out_diags = c.diags
     const out_ids = c.diag_ids
     c.ts.free(a)

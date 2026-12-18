@@ -29,6 +29,9 @@ func main() {
 }
 
 type ID = string | number;
+type AliasA = AliasB;
+type AliasB = string;
+interface Boxed<T> { value: T; }
 
 function add(a: number, b: number = 1): number {
     return a + b;
@@ -48,6 +51,9 @@ const box = new Box(sum, "ok");
 const v: number = box.get();
 const maybe: Point | null = p;
 const safeX: number = maybe!.x;
+const aliasVal: AliasA = "ok";
+declare const unionObj: { x: number } | { x: string };
+const ux: number | string = unionObj.x;
 `,
 		},
 		{
@@ -59,6 +65,10 @@ s = 42;
 function badReturn(x: number): string {
     return x;
 }
+function bareReturn(): number {
+    return;
+}
+function badDefault(a: number = "no"): void {}
 `,
 		},
 		{
@@ -85,6 +95,7 @@ greet("hi");
 const obj: { x: number } = { x: 1 };
 obj();
 const badAdd = true + false;
+const badSub = "x" - true;
 declare const maybeNull: { x: number } | null;
 declare const maybeUndef: { x: number } | undefined;
 const a = maybeNull.x;

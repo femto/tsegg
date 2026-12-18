@@ -181,9 +181,11 @@ const Relater = struct {
         if (self.is_active(source, target, rel)) {
             return true
         }
-        const cached = self.lookup_cache(source, target, rel)
-        if (cached >= 0) {
-            return cached == 1
+        if (@len(self.tp_src) == 0) {
+            const cached = self.lookup_cache(source, target, rel)
+            if (cached >= 0) {
+                return cached == 1
+            }
         }
         if (@len(self.active) >= 500) {
             return false
@@ -211,9 +213,11 @@ const Relater = struct {
         if (self.is_active(source, target, RELATION_IDENTITY)) {
             return true
         }
-        const cached = self.lookup_cache(source, target, RELATION_IDENTITY)
-        if (cached >= 0) {
-            return cached == 1
+        if (@len(self.tp_src) == 0) {
+            const cached = self.lookup_cache(source, target, RELATION_IDENTITY)
+            if (cached >= 0) {
+                return cached == 1
+            }
         }
 
         a.push(&self.active, PairKey{ .source = source, .target = target, .rel = RELATION_IDENTITY })
@@ -260,7 +264,9 @@ const Relater = struct {
             }
         }
         _ = a.pop(&self.active)
-        self.store_cache(a, source, target, RELATION_IDENTITY, res)
+        if (@len(self.tp_src) == 0) {
+            self.store_cache(a, source, target, RELATION_IDENTITY, res)
+        }
         return res
     }
 
@@ -523,11 +529,33 @@ const Relater = struct {
                     ts.props_of(to.props), ts.sig_ids_of(to.call_sigs), ts.sig_ids_of(to.construct_sigs), ts.index_infos_of(to.index_infos), rel,
                 )
             }
+            const st = ts.tuples[ts.data_idx(source)]
+            const tup_elems = ts.type_ids_of(st.element_types)
+            const to_iis = ts.index_infos_of(to.index_infos)
+            // Check any target numeric index signature against all tuple element types
+            var ti_i: i64 = 0
+            while (ti_i < @len(to_iis)) {
+                const tinfo = to_iis[ti_i]
+                if (tf.type_flags_has(ts.flags(tinfo.key_type), tf.TYPE_FLAGS_NUMBER)) {
+                    var ei: i64 = 0
+                    while (ei < @len(tup_elems)) {
+                        if (!self.is_type_related_to(a, ts, tup_elems[ei], tinfo.value_type, rel)) {
+                            return false
+                        }
+                        ei = ei + 1
+                    }
+                } else {
+                    return false
+                }
+                ti_i = ti_i + 1
+            }
             return self.check_structural_members(
                 a, ts, tf.OBJECT_FLAGS_INTERFACE,
                 len_prop[0..], [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0], [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0],
                 [_]types.IndexInfo{ types.IndexInfo{ .param_name = "", .key_type = types.TYPE_ID_NONE, .value_type = types.TYPE_ID_NONE, .is_readonly = false } }[0..0],
-                ts.props_of(to.props), ts.sig_ids_of(to.call_sigs), ts.sig_ids_of(to.construct_sigs), ts.index_infos_of(to.index_infos), rel,
+                ts.props_of(to.props), ts.sig_ids_of(to.call_sigs), ts.sig_ids_of(to.construct_sigs),
+                [_]types.IndexInfo{ types.IndexInfo{ .param_name = "", .key_type = types.TYPE_ID_NONE, .value_type = types.TYPE_ID_NONE, .is_readonly = false } }[0..0],
+                rel,
             )
         }
 
@@ -781,11 +809,20 @@ const Relater = struct {
             } else if (!tf.object_flags_has(src_obj_flags, tf.OBJECT_FLAGS_ANONYMOUS)) {
                 return false
             }
-            // Every property of source must satisfy a target string index signature
+            // Every property of source must satisfy a target string index signature,
+            // and numeric-named properties must satisfy a target number index signature.
             if (tf.type_flags_has(key_fl, tf.TYPE_FLAGS_STRING)) {
                 var j: i64 = 0
                 while (j < @len(sp)) {
                     if (!self.is_type_related_to(a, ts, sp[j].type_id, tinfo.value_type, rel)) {
+                        return false
+                    }
+                    j = j + 1
+                }
+            } else if (tf.type_flags_has(key_fl, tf.TYPE_FLAGS_NUMBER)) {
+                var j: i64 = 0
+                while (j < @len(sp)) {
+                    if (is_numeric_prop_name(sp[j].name) and !self.is_type_related_to(a, ts, sp[j].type_id, tinfo.value_type, rel)) {
                         return false
                     }
                     j = j + 1
@@ -910,6 +947,29 @@ const Relater = struct {
         }
         return ok
     }
+}
+
+fn is_numeric_prop_name(name: str) bool {
+    if (@len(name) == 0) {
+        return false
+    }
+    var i: i64 = 0
+    if (name[0] == '-' and @len(name) > 1) {
+        i = 1
+    }
+    var has_dot = false
+    while (i < @len(name)) {
+        const c = name[i]
+        if (c >= '0' and c <= '9') {
+            i = i + 1
+        } else if (c == '.' and !has_dot) {
+            has_dot = true
+            i = i + 1
+        } else {
+            return false
+        }
+    }
+    return true
 }
 
 fn find_prop_by_name(props: []types.PropertyInfo, name: str) i64 {

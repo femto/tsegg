@@ -54,6 +54,7 @@ const safeX: number = maybe!.x;
 const aliasVal: AliasA = "ok";
 declare const unionObj: { x: number } | { x: string };
 const ux: number | string = unionObj.x;
+const boxed: Boxed<string> = { value: "hi" };
 `,
 		},
 		{

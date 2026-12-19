@@ -168,6 +168,7 @@ const MappedTypeData = struct {
 const AliasData = struct {
     name: str
     type_args: Span // into type_id_pool
+    is_origin: bool // name is an origin such as `keyof Person`, not an identifier
 }
 
 const TypeStore = struct {
@@ -271,10 +272,19 @@ const TypeStore = struct {
 
     // A copy of id that is written as name<type_args>; it shares id's data.
     fn with_alias(inout self: TypeStore, a: Allocator, id: TypeId, name: str, type_args: []TypeId) TypeId {
+        return self.with_alias_data(a, id, name, type_args, false)
+    }
+
+    // A copy of id written as its origin, such as `keyof Person`.
+    fn with_origin(inout self: TypeStore, a: Allocator, id: TypeId, origin: str) TypeId {
+        return self.with_alias_data(a, id, origin, [_]TypeId{ TYPE_ID_NONE }[0..0], true)
+    }
+
+    fn with_alias_data(inout self: TypeStore, a: Allocator, id: TypeId, name: str, type_args: []TypeId, is_origin: bool) TypeId {
         const h = self.headers[@as(i64, @as(u32, id))]
         const ta_span = self.push_type_ids(a, type_args)
         const al = @as(u32, @len(self.aliases))
-        a.push(&self.aliases, AliasData{ .name = name, .type_args = ta_span })
+        a.push(&self.aliases, AliasData{ .name = name, .type_args = ta_span, .is_origin = is_origin })
         const nid = @as(TypeId, @as(u32, @len(self.headers)))
         a.push(&self.headers, TypeHeader{
             .flags = h.flags,
@@ -1035,7 +1045,7 @@ fn new_type_store(a: Allocator) TypeStore {
     }
     // Slot 0 is sentinel TYPE_ID_NONE / SIGNATURE_ID_NONE
     a.push(&ts.headers, TypeHeader{ .flags = tf.TYPE_FLAGS_NONE, .object_flags = tf.OBJECT_FLAGS_NONE, .kind = TYPE_KIND_INTRINSIC, .data_idx = 0, .alias = 0 })
-    a.push(&ts.aliases, AliasData{ .name = "", .type_args = empty_span() })
+    a.push(&ts.aliases, AliasData{ .name = "", .type_args = empty_span(), .is_origin = false })
     a.push(&ts.signatures, SignatureData{ .kind = tf.SIGNATURE_KIND_CALL, .type_params = empty_span(), .params = empty_span(), .return_type = TYPE_ID_NONE })
 
     ts.any_type = ts.new_intrinsic(a, tf.TYPE_FLAGS_ANY, "any", false)
@@ -1099,8 +1109,10 @@ fn is_unaliased_conditional(ts: TypeStore, id: TypeId) bool {
 }
 
 fn needs_parens_in_array(ts: TypeStore, id: TypeId) bool {
-    if (ts.alias(id) != 0) {
-        return false
+    const al = ts.alias(id)
+    if (al != 0) {
+        // `keyof Person` needs parentheses as an element type; an alias name does not.
+        return ts.aliases[@as(i64, al)].is_origin
     }
     if (is_unaliased_conditional(ts, id)) {
         return true

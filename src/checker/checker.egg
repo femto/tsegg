@@ -819,7 +819,7 @@ const Checker = struct {
             defer a.free(shown)
             const origin = a.concat("keyof ", shown[0..])
             defer a.free(origin)
-            return self.ts.with_alias(a, result, a.leak(origin), [_]types.TypeId{ types.TYPE_ID_NONE }[0..0])
+            return self.ts.with_origin(a, result, a.leak(origin))
         }
         return result
     }

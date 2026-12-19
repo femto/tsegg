@@ -1,0 +1,2041 @@
+// Control-flow narrowing of references over the binder's flow graph.
+// Ported from tsc/internal/checker/flow.go (and the type-facts helpers of
+// checker.go it relies on).
+uses alloc
+
+const ast = @import("../ast/ast_generated.egg")
+const ast_util = @import("../ast/utilities.egg")
+const kind_gen = @import("../ast/kind_generated.egg")
+const nf = @import("../ast/nodeflags.egg")
+const fl = @import("../ast/flow.egg")
+const sym = @import("../ast/symbol.egg")
+const jsnum = @import("../jsnum/jsnum.egg")
+const tf = @import("typeflags.egg")
+const types = @import("types.egg")
+const ck = @import("checker.egg")
+
+const TypeFacts = distinct u32
+
+const TYPE_FACTS_NONE: TypeFacts = 0
+const TYPE_FACTS_TYPEOF_EQ_STRING: TypeFacts = 1 << 0
+const TYPE_FACTS_TYPEOF_EQ_NUMBER: TypeFacts = 1 << 1
+const TYPE_FACTS_TYPEOF_EQ_BIG_INT: TypeFacts = 1 << 2
+const TYPE_FACTS_TYPEOF_EQ_BOOLEAN: TypeFacts = 1 << 3
+const TYPE_FACTS_TYPEOF_EQ_SYMBOL: TypeFacts = 1 << 4
+const TYPE_FACTS_TYPEOF_EQ_OBJECT: TypeFacts = 1 << 5
+const TYPE_FACTS_TYPEOF_EQ_FUNCTION: TypeFacts = 1 << 6
+const TYPE_FACTS_TYPEOF_EQ_HOST_OBJECT: TypeFacts = 1 << 7
+const TYPE_FACTS_TYPEOF_NE_STRING: TypeFacts = 1 << 8
+const TYPE_FACTS_TYPEOF_NE_NUMBER: TypeFacts = 1 << 9
+const TYPE_FACTS_TYPEOF_NE_BIG_INT: TypeFacts = 1 << 10
+const TYPE_FACTS_TYPEOF_NE_BOOLEAN: TypeFacts = 1 << 11
+const TYPE_FACTS_TYPEOF_NE_SYMBOL: TypeFacts = 1 << 12
+const TYPE_FACTS_TYPEOF_NE_OBJECT: TypeFacts = 1 << 13
+const TYPE_FACTS_TYPEOF_NE_FUNCTION: TypeFacts = 1 << 14
+const TYPE_FACTS_TYPEOF_NE_HOST_OBJECT: TypeFacts = 1 << 15
+const TYPE_FACTS_EQ_UNDEFINED: TypeFacts = 1 << 16
+const TYPE_FACTS_EQ_NULL: TypeFacts = 1 << 17
+const TYPE_FACTS_EQ_UNDEFINED_OR_NULL: TypeFacts = 1 << 18
+const TYPE_FACTS_NE_UNDEFINED: TypeFacts = 1 << 19
+const TYPE_FACTS_NE_NULL: TypeFacts = 1 << 20
+const TYPE_FACTS_NE_UNDEFINED_OR_NULL: TypeFacts = 1 << 21
+const TYPE_FACTS_TRUTHY: TypeFacts = 1 << 22
+const TYPE_FACTS_FALSY: TypeFacts = 1 << 23
+const TYPE_FACTS_IS_UNDEFINED: TypeFacts = 1 << 24
+const TYPE_FACTS_IS_NULL: TypeFacts = 1 << 25
+const TYPE_FACTS_IS_UNDEFINED_OR_NULL: TypeFacts = TYPE_FACTS_IS_UNDEFINED | TYPE_FACTS_IS_NULL
+const TYPE_FACTS_ALL: TypeFacts = (1 << 27) - 1
+const TYPE_FACTS_BASE_STRING_STRICT_FACTS: TypeFacts = TYPE_FACTS_TYPEOF_EQ_STRING | TYPE_FACTS_TYPEOF_NE_NUMBER | TYPE_FACTS_TYPEOF_NE_BIG_INT | TYPE_FACTS_TYPEOF_NE_BOOLEAN | TYPE_FACTS_TYPEOF_NE_SYMBOL | TYPE_FACTS_TYPEOF_NE_OBJECT | TYPE_FACTS_TYPEOF_NE_FUNCTION | TYPE_FACTS_TYPEOF_NE_HOST_OBJECT | TYPE_FACTS_NE_UNDEFINED | TYPE_FACTS_NE_NULL | TYPE_FACTS_NE_UNDEFINED_OR_NULL
+const TYPE_FACTS_BASE_STRING_FACTS: TypeFacts = TYPE_FACTS_BASE_STRING_STRICT_FACTS | TYPE_FACTS_EQ_UNDEFINED | TYPE_FACTS_EQ_NULL | TYPE_FACTS_EQ_UNDEFINED_OR_NULL | TYPE_FACTS_FALSY
+const TYPE_FACTS_STRING_STRICT_FACTS: TypeFacts = TYPE_FACTS_BASE_STRING_STRICT_FACTS | TYPE_FACTS_TRUTHY | TYPE_FACTS_FALSY
+const TYPE_FACTS_STRING_FACTS: TypeFacts = TYPE_FACTS_BASE_STRING_FACTS | TYPE_FACTS_TRUTHY
+const TYPE_FACTS_EMPTY_STRING_STRICT_FACTS: TypeFacts = TYPE_FACTS_BASE_STRING_STRICT_FACTS | TYPE_FACTS_FALSY
+const TYPE_FACTS_EMPTY_STRING_FACTS: TypeFacts = TYPE_FACTS_BASE_STRING_FACTS
+const TYPE_FACTS_NON_EMPTY_STRING_STRICT_FACTS: TypeFacts = TYPE_FACTS_BASE_STRING_STRICT_FACTS | TYPE_FACTS_TRUTHY
+const TYPE_FACTS_NON_EMPTY_STRING_FACTS: TypeFacts = TYPE_FACTS_BASE_STRING_FACTS | TYPE_FACTS_TRUTHY
+const TYPE_FACTS_BASE_NUMBER_STRICT_FACTS: TypeFacts = TYPE_FACTS_TYPEOF_EQ_NUMBER | TYPE_FACTS_TYPEOF_NE_STRING | TYPE_FACTS_TYPEOF_NE_BIG_INT | TYPE_FACTS_TYPEOF_NE_BOOLEAN | TYPE_FACTS_TYPEOF_NE_SYMBOL | TYPE_FACTS_TYPEOF_NE_OBJECT | TYPE_FACTS_TYPEOF_NE_FUNCTION | TYPE_FACTS_TYPEOF_NE_HOST_OBJECT | TYPE_FACTS_NE_UNDEFINED | TYPE_FACTS_NE_NULL | TYPE_FACTS_NE_UNDEFINED_OR_NULL
+const TYPE_FACTS_BASE_NUMBER_FACTS: TypeFacts = TYPE_FACTS_BASE_NUMBER_STRICT_FACTS | TYPE_FACTS_EQ_UNDEFINED | TYPE_FACTS_EQ_NULL | TYPE_FACTS_EQ_UNDEFINED_OR_NULL | TYPE_FACTS_FALSY
+const TYPE_FACTS_NUMBER_STRICT_FACTS: TypeFacts = TYPE_FACTS_BASE_NUMBER_STRICT_FACTS | TYPE_FACTS_TRUTHY | TYPE_FACTS_FALSY
+const TYPE_FACTS_NUMBER_FACTS: TypeFacts = TYPE_FACTS_BASE_NUMBER_FACTS | TYPE_FACTS_TRUTHY
+const TYPE_FACTS_ZERO_NUMBER_STRICT_FACTS: TypeFacts = TYPE_FACTS_BASE_NUMBER_STRICT_FACTS | TYPE_FACTS_FALSY
+const TYPE_FACTS_ZERO_NUMBER_FACTS: TypeFacts = TYPE_FACTS_BASE_NUMBER_FACTS
+const TYPE_FACTS_NON_ZERO_NUMBER_STRICT_FACTS: TypeFacts = TYPE_FACTS_BASE_NUMBER_STRICT_FACTS | TYPE_FACTS_TRUTHY
+const TYPE_FACTS_NON_ZERO_NUMBER_FACTS: TypeFacts = TYPE_FACTS_BASE_NUMBER_FACTS | TYPE_FACTS_TRUTHY
+const TYPE_FACTS_BASE_BIG_INT_STRICT_FACTS: TypeFacts = TYPE_FACTS_TYPEOF_EQ_BIG_INT | TYPE_FACTS_TYPEOF_NE_STRING | TYPE_FACTS_TYPEOF_NE_NUMBER | TYPE_FACTS_TYPEOF_NE_BOOLEAN | TYPE_FACTS_TYPEOF_NE_SYMBOL | TYPE_FACTS_TYPEOF_NE_OBJECT | TYPE_FACTS_TYPEOF_NE_FUNCTION | TYPE_FACTS_TYPEOF_NE_HOST_OBJECT | TYPE_FACTS_NE_UNDEFINED | TYPE_FACTS_NE_NULL | TYPE_FACTS_NE_UNDEFINED_OR_NULL
+const TYPE_FACTS_BASE_BIG_INT_FACTS: TypeFacts = TYPE_FACTS_BASE_BIG_INT_STRICT_FACTS | TYPE_FACTS_EQ_UNDEFINED | TYPE_FACTS_EQ_NULL | TYPE_FACTS_EQ_UNDEFINED_OR_NULL | TYPE_FACTS_FALSY
+const TYPE_FACTS_BIG_INT_STRICT_FACTS: TypeFacts = TYPE_FACTS_BASE_BIG_INT_STRICT_FACTS | TYPE_FACTS_TRUTHY | TYPE_FACTS_FALSY
+const TYPE_FACTS_BIG_INT_FACTS: TypeFacts = TYPE_FACTS_BASE_BIG_INT_FACTS | TYPE_FACTS_TRUTHY
+const TYPE_FACTS_ZERO_BIG_INT_STRICT_FACTS: TypeFacts = TYPE_FACTS_BASE_BIG_INT_STRICT_FACTS | TYPE_FACTS_FALSY
+const TYPE_FACTS_ZERO_BIG_INT_FACTS: TypeFacts = TYPE_FACTS_BASE_BIG_INT_FACTS
+const TYPE_FACTS_NON_ZERO_BIG_INT_STRICT_FACTS: TypeFacts = TYPE_FACTS_BASE_BIG_INT_STRICT_FACTS | TYPE_FACTS_TRUTHY
+const TYPE_FACTS_NON_ZERO_BIG_INT_FACTS: TypeFacts = TYPE_FACTS_BASE_BIG_INT_FACTS | TYPE_FACTS_TRUTHY
+const TYPE_FACTS_BASE_BOOLEAN_STRICT_FACTS: TypeFacts = TYPE_FACTS_TYPEOF_EQ_BOOLEAN | TYPE_FACTS_TYPEOF_NE_STRING | TYPE_FACTS_TYPEOF_NE_NUMBER | TYPE_FACTS_TYPEOF_NE_BIG_INT | TYPE_FACTS_TYPEOF_NE_SYMBOL | TYPE_FACTS_TYPEOF_NE_OBJECT | TYPE_FACTS_TYPEOF_NE_FUNCTION | TYPE_FACTS_TYPEOF_NE_HOST_OBJECT | TYPE_FACTS_NE_UNDEFINED | TYPE_FACTS_NE_NULL | TYPE_FACTS_NE_UNDEFINED_OR_NULL
+const TYPE_FACTS_BASE_BOOLEAN_FACTS: TypeFacts = TYPE_FACTS_BASE_BOOLEAN_STRICT_FACTS | TYPE_FACTS_EQ_UNDEFINED | TYPE_FACTS_EQ_NULL | TYPE_FACTS_EQ_UNDEFINED_OR_NULL | TYPE_FACTS_FALSY
+const TYPE_FACTS_BOOLEAN_STRICT_FACTS: TypeFacts = TYPE_FACTS_BASE_BOOLEAN_STRICT_FACTS | TYPE_FACTS_TRUTHY | TYPE_FACTS_FALSY
+const TYPE_FACTS_BOOLEAN_FACTS: TypeFacts = TYPE_FACTS_BASE_BOOLEAN_FACTS | TYPE_FACTS_TRUTHY
+const TYPE_FACTS_FALSE_STRICT_FACTS: TypeFacts = TYPE_FACTS_BASE_BOOLEAN_STRICT_FACTS | TYPE_FACTS_FALSY
+const TYPE_FACTS_FALSE_FACTS: TypeFacts = TYPE_FACTS_BASE_BOOLEAN_FACTS
+const TYPE_FACTS_TRUE_STRICT_FACTS: TypeFacts = TYPE_FACTS_BASE_BOOLEAN_STRICT_FACTS | TYPE_FACTS_TRUTHY
+const TYPE_FACTS_TRUE_FACTS: TypeFacts = TYPE_FACTS_BASE_BOOLEAN_FACTS | TYPE_FACTS_TRUTHY
+const TYPE_FACTS_SYMBOL_STRICT_FACTS: TypeFacts = TYPE_FACTS_TYPEOF_EQ_SYMBOL | TYPE_FACTS_TYPEOF_NE_STRING | TYPE_FACTS_TYPEOF_NE_NUMBER | TYPE_FACTS_TYPEOF_NE_BIG_INT | TYPE_FACTS_TYPEOF_NE_BOOLEAN | TYPE_FACTS_TYPEOF_NE_OBJECT | TYPE_FACTS_TYPEOF_NE_FUNCTION | TYPE_FACTS_TYPEOF_NE_HOST_OBJECT | TYPE_FACTS_NE_UNDEFINED | TYPE_FACTS_NE_NULL | TYPE_FACTS_NE_UNDEFINED_OR_NULL | TYPE_FACTS_TRUTHY
+const TYPE_FACTS_SYMBOL_FACTS: TypeFacts = TYPE_FACTS_SYMBOL_STRICT_FACTS | TYPE_FACTS_EQ_UNDEFINED | TYPE_FACTS_EQ_NULL | TYPE_FACTS_EQ_UNDEFINED_OR_NULL | TYPE_FACTS_FALSY
+const TYPE_FACTS_OBJECT_STRICT_FACTS: TypeFacts = TYPE_FACTS_TYPEOF_EQ_OBJECT | TYPE_FACTS_TYPEOF_EQ_HOST_OBJECT | TYPE_FACTS_TYPEOF_NE_STRING | TYPE_FACTS_TYPEOF_NE_NUMBER | TYPE_FACTS_TYPEOF_NE_BIG_INT | TYPE_FACTS_TYPEOF_NE_BOOLEAN | TYPE_FACTS_TYPEOF_NE_SYMBOL | TYPE_FACTS_TYPEOF_NE_FUNCTION | TYPE_FACTS_NE_UNDEFINED | TYPE_FACTS_NE_NULL | TYPE_FACTS_NE_UNDEFINED_OR_NULL | TYPE_FACTS_TRUTHY
+const TYPE_FACTS_OBJECT_FACTS: TypeFacts = TYPE_FACTS_OBJECT_STRICT_FACTS | TYPE_FACTS_EQ_UNDEFINED | TYPE_FACTS_EQ_NULL | TYPE_FACTS_EQ_UNDEFINED_OR_NULL | TYPE_FACTS_FALSY
+const TYPE_FACTS_FUNCTION_STRICT_FACTS: TypeFacts = TYPE_FACTS_TYPEOF_EQ_FUNCTION | TYPE_FACTS_TYPEOF_EQ_HOST_OBJECT | TYPE_FACTS_TYPEOF_NE_STRING | TYPE_FACTS_TYPEOF_NE_NUMBER | TYPE_FACTS_TYPEOF_NE_BIG_INT | TYPE_FACTS_TYPEOF_NE_BOOLEAN | TYPE_FACTS_TYPEOF_NE_SYMBOL | TYPE_FACTS_TYPEOF_NE_OBJECT | TYPE_FACTS_NE_UNDEFINED | TYPE_FACTS_NE_NULL | TYPE_FACTS_NE_UNDEFINED_OR_NULL | TYPE_FACTS_TRUTHY
+const TYPE_FACTS_FUNCTION_FACTS: TypeFacts = TYPE_FACTS_FUNCTION_STRICT_FACTS | TYPE_FACTS_EQ_UNDEFINED | TYPE_FACTS_EQ_NULL | TYPE_FACTS_EQ_UNDEFINED_OR_NULL | TYPE_FACTS_FALSY
+const TYPE_FACTS_VOID_FACTS: TypeFacts = TYPE_FACTS_TYPEOF_NE_STRING | TYPE_FACTS_TYPEOF_NE_NUMBER | TYPE_FACTS_TYPEOF_NE_BIG_INT | TYPE_FACTS_TYPEOF_NE_BOOLEAN | TYPE_FACTS_TYPEOF_NE_SYMBOL | TYPE_FACTS_TYPEOF_NE_OBJECT | TYPE_FACTS_TYPEOF_NE_FUNCTION | TYPE_FACTS_TYPEOF_NE_HOST_OBJECT | TYPE_FACTS_EQ_UNDEFINED | TYPE_FACTS_EQ_UNDEFINED_OR_NULL | TYPE_FACTS_NE_NULL | TYPE_FACTS_FALSY
+const TYPE_FACTS_UNDEFINED_FACTS: TypeFacts = TYPE_FACTS_TYPEOF_NE_STRING | TYPE_FACTS_TYPEOF_NE_NUMBER | TYPE_FACTS_TYPEOF_NE_BIG_INT | TYPE_FACTS_TYPEOF_NE_BOOLEAN | TYPE_FACTS_TYPEOF_NE_SYMBOL | TYPE_FACTS_TYPEOF_NE_OBJECT | TYPE_FACTS_TYPEOF_NE_FUNCTION | TYPE_FACTS_TYPEOF_NE_HOST_OBJECT | TYPE_FACTS_EQ_UNDEFINED | TYPE_FACTS_EQ_UNDEFINED_OR_NULL | TYPE_FACTS_NE_NULL | TYPE_FACTS_FALSY | TYPE_FACTS_IS_UNDEFINED
+const TYPE_FACTS_NULL_FACTS: TypeFacts = TYPE_FACTS_TYPEOF_EQ_OBJECT | TYPE_FACTS_TYPEOF_NE_STRING | TYPE_FACTS_TYPEOF_NE_NUMBER | TYPE_FACTS_TYPEOF_NE_BIG_INT | TYPE_FACTS_TYPEOF_NE_BOOLEAN | TYPE_FACTS_TYPEOF_NE_SYMBOL | TYPE_FACTS_TYPEOF_NE_FUNCTION | TYPE_FACTS_TYPEOF_NE_HOST_OBJECT | TYPE_FACTS_EQ_NULL | TYPE_FACTS_EQ_UNDEFINED_OR_NULL | TYPE_FACTS_NE_UNDEFINED | TYPE_FACTS_FALSY | TYPE_FACTS_IS_NULL
+const TYPE_FACTS_EMPTY_OBJECT_STRICT_FACTS: TypeFacts = TYPE_FACTS_ALL & ~(TYPE_FACTS_EQ_UNDEFINED | TYPE_FACTS_EQ_NULL | TYPE_FACTS_EQ_UNDEFINED_OR_NULL | TYPE_FACTS_IS_UNDEFINED_OR_NULL)
+const TYPE_FACTS_EMPTY_OBJECT_FACTS: TypeFacts = TYPE_FACTS_ALL & ~TYPE_FACTS_IS_UNDEFINED_OR_NULL
+const TYPE_FACTS_UNKNOWN_FACTS: TypeFacts = TYPE_FACTS_ALL & ~TYPE_FACTS_IS_UNDEFINED_OR_NULL
+
+// What a reference is narrowed from: Go's FlowState.
+const FlowState = struct {
+    reference: ast.NodeId
+    declared_type: types.TypeId
+    initial_type: types.TypeId
+    flow_container: ast.NodeId
+}
+
+// A loop junction being analyzed for a reference, with the types its
+// antecedents have produced so far (flow_loop_types[types_start..]).
+const FlowLoopInfo = struct {
+    flow: ast.FlowNodeId
+    reference: ast.NodeId
+    types_start: i64
+    types_len: i64
+}
+
+// What filter_type keeps: Go passes a closure; the port names the predicates.
+const FilterKind = distinct u8
+
+const FILTER_HAS_FACTS: FilterKind = 0 // t has some of facts
+const FILTER_HAS_ALL_FACTS: FilterKind = 1 // t has all of facts
+const FILTER_COMPARABLE: FilterKind = 2 // t is comparable with other (or coercible under ==)
+const FILTER_NOT_UNIT_COMPARABLE: FilterKind = 3 // !(t is unit-like and comparable with other)
+const FILTER_MAYBE_ASSIGNED: FilterKind = 4 // other may be assigned to t
+const FILTER_NOT_DERIVED: FilterKind = 5 // t does not derive from other
+const FILTER_PRESENCE_POSSIBLE: FilterKind = 6 // property name may be present (flag: assumeTrue)
+const FILTER_DISCRIMINANT: FilterKind = 7 // t's property name is comparable with other
+const FILTER_NOT_SWITCH_CASE: FilterKind = 8 // t is not a unit type handled by a case of switch_node
+
+const FilterArgs = struct {
+    kind: FilterKind
+    other: types.TypeId
+    facts: TypeFacts
+    name: str
+    flag: bool
+    switch_node: ast.NodeId
+}
+
+fn filter_args(kind: FilterKind, other: types.TypeId, facts: TypeFacts) FilterArgs {
+    return FilterArgs{ .kind = kind, .other = other, .facts = facts, .name = "", .flag = false, .switch_node = ast.NODE_ID_NONE }
+}
+
+// The constituents of t (t itself unless it is a union), with boolean as false and true.
+fn type_constituents(inout c: ck.Checker, a: Allocator, t: types.TypeId) Buf(types.TypeId) {
+    var out: Buf(types.TypeId) = .empty
+    push_constituents(&c, a, t, &out)
+    return out
+}
+
+fn push_constituents(inout c: ck.Checker, a: Allocator, t: types.TypeId, inout out: Buf(types.TypeId)) void {
+    if (c.ts.kind(t) == types.TYPE_KIND_UNION) {
+        const ms = c.ts.union_or_intersection_types(t)
+        var snap: Buf(types.TypeId) = .empty
+        defer a.free(snap)
+        for (ms) |m| {
+            a.push(&snap, m)
+        }
+        for (snap) |m| {
+            push_constituents(&c, a, m, &out)
+        }
+        return
+    }
+    a.push(&out, t)
+}
+
+fn get_union_type(inout c: ck.Checker, a: Allocator, ts_in: []types.TypeId) types.TypeId {
+    return c.ts.get_union_type(a, ts_in)
+}
+
+fn filter_type(inout c: ck.Checker, a: Allocator, f: ast.AstStore, t: types.TypeId, args: FilterArgs) types.TypeId {
+    if (c.ts.kind(t) != types.TYPE_KIND_UNION) {
+        return if (filter_keeps(&c, a, f, t, args)) t else c.ts.never_type
+    }
+    const ms = type_constituents(&c, a, t)
+    defer a.free(ms)
+    var kept: Buf(types.TypeId) = .empty
+    defer a.free(kept)
+    for (ms) |m| {
+        if (filter_keeps(&c, a, f, m, args)) {
+            a.push(&kept, m)
+        }
+    }
+    if (@len(kept) == @len(ms)) {
+        return t
+    }
+    return c.ts.get_union_type(a, kept[0..])
+}
+
+fn filter_keeps(inout c: ck.Checker, a: Allocator, f: ast.AstStore, t: types.TypeId, args: FilterArgs) bool {
+    switch (args.kind) {
+        FILTER_HAS_FACTS => {
+            return has_type_facts(&c, a, t, args.facts)
+        }
+        FILTER_HAS_ALL_FACTS => {
+            return get_type_facts(&c, a, t, args.facts) == args.facts
+        }
+        FILTER_COMPARABLE => {
+            return are_types_comparable(&c, a, t, args.other) or (args.flag and is_coercible_under_double_equals(c, t, args.other))
+        }
+        FILTER_NOT_UNIT_COMPARABLE => {
+            return !(is_unit_like_type(c, t) and are_types_comparable(&c, a, t, args.other))
+        }
+        FILTER_MAYBE_ASSIGNED => {
+            return type_maybe_assignable_to(&c, a, args.other, t)
+        }
+        FILTER_NOT_DERIVED => {
+            return !is_type_derived_from(&c, a, t, args.other)
+        }
+        FILTER_PRESENCE_POSSIBLE => {
+            return is_type_presence_possible(&c, a, t, args.name, args.flag)
+        }
+        FILTER_DISCRIMINANT => {
+            var discriminant_type = c.get_property_type(a, t, args.name)
+            if (discriminant_type == types.TYPE_ID_NONE) {
+                discriminant_type = c.ts.unknown_type
+            }
+            return !tf.type_flags_has(c.ts.flags(discriminant_type), tf.TYPE_FLAGS_NEVER) and
+                !tf.type_flags_has(c.ts.flags(args.other), tf.TYPE_FLAGS_NEVER) and
+                are_types_comparable(&c, a, args.other, discriminant_type)
+        }
+        FILTER_NOT_SWITCH_CASE => {
+            if (!is_unit_like_type(c, t)) {
+                return true
+            }
+            const switch_types = get_switch_clause_types(&c, a, f, args.switch_node)
+            defer a.free(switch_types)
+            var it_220: i64 = 0
+            while (it_220 < @len(switch_types)) {
+                const st = switch_types[it_220]
+                it_220 = it_220 + 1
+                if (is_unit_type(c, st) and are_types_comparable(&c, a, st, t)) {
+                    return false
+                }
+            }
+            return true
+        }
+        else => {
+            return true
+        }
+    }
+}
+
+fn some_type_has_flags(inout c: ck.Checker, a: Allocator, t: types.TypeId, flags: tf.TypeFlags) bool {
+    const ms = type_constituents(&c, a, t)
+    defer a.free(ms)
+    var it_236: i64 = 0
+    while (it_236 < @len(ms)) {
+        const m = ms[it_236]
+        it_236 = it_236 + 1
+        if (tf.type_flags_has(c.ts.flags(m), flags)) {
+            return true
+        }
+    }
+    return false
+}
+
+fn is_unit_type(c: ck.Checker, t: types.TypeId) bool {
+    return tf.type_flags_has(c.ts.flags(t), tf.TYPE_FLAGS_UNIT) and !tf.type_flags_has(c.ts.flags(t), tf.TYPE_FLAGS_UNION)
+}
+
+fn is_unit_like_type(c: ck.Checker, t: types.TypeId) bool {
+    return is_unit_type(c, t)
+}
+
+fn is_coercible_under_double_equals(c: ck.Checker, source: types.TypeId, target: types.TypeId) bool {
+    return tf.type_flags_has(c.ts.flags(source), tf.TYPE_FLAGS_NUMBER | tf.TYPE_FLAGS_STRING | tf.TYPE_FLAGS_BOOLEAN_LITERAL) and
+        tf.type_flags_has(c.ts.flags(target), tf.TYPE_FLAGS_NUMBER | tf.TYPE_FLAGS_STRING | tf.TYPE_FLAGS_BOOLEAN)
+}
+
+fn is_type_comparable_to(inout c: ck.Checker, a: Allocator, source: types.TypeId, target: types.TypeId) bool {
+    if (source == target) {
+        return true
+    }
+    if (c.ts.kind(source) == types.TYPE_KIND_UNION) {
+        const ms = type_constituents(&c, a, source)
+        defer a.free(ms)
+        var it_264: i64 = 0
+        while (it_264 < @len(ms)) {
+            const m = ms[it_264]
+            it_264 = it_264 + 1
+            if (is_type_comparable_to(&c, a, m, target)) {
+                return true
+            }
+        }
+        return false
+    }
+    if (c.ts.kind(target) == types.TYPE_KIND_UNION) {
+        const ms = type_constituents(&c, a, target)
+        defer a.free(ms)
+        var it_274: i64 = 0
+        while (it_274 < @len(ms)) {
+            const m = ms[it_274]
+            it_274 = it_274 + 1
+            if (is_type_comparable_to(&c, a, source, m)) {
+                return true
+            }
+        }
+        return false
+    }
+    return c.relater.is_type_assignable_to(a, c.ts, source, target)
+}
+
+fn are_types_comparable(inout c: ck.Checker, a: Allocator, t1: types.TypeId, t2: types.TypeId) bool {
+    return is_type_comparable_to(&c, a, t1, t2) or is_type_comparable_to(&c, a, t2, t1)
+}
+
+fn type_maybe_assignable_to(inout c: ck.Checker, a: Allocator, source: types.TypeId, target: types.TypeId) bool {
+    if (c.ts.kind(source) != types.TYPE_KIND_UNION) {
+        return c.relater.is_type_assignable_to(a, c.ts, source, target)
+    }
+    const ms = type_constituents(&c, a, source)
+    defer a.free(ms)
+    var it_294: i64 = 0
+    while (it_294 < @len(ms)) {
+        const m = ms[it_294]
+        it_294 = it_294 + 1
+        if (c.relater.is_type_assignable_to(a, c.ts, m, target)) {
+            return true
+        }
+    }
+    return false
+}
+
+// Whether every constituent of source is a constituent of target.
+fn is_type_subset_of(inout c: ck.Checker, a: Allocator, source: types.TypeId, target: types.TypeId) bool {
+    if (source == target) {
+        return true
+    }
+    if (c.ts.kind(target) != types.TYPE_KIND_UNION) {
+        return false
+    }
+    const sm = type_constituents(&c, a, source)
+    defer a.free(sm)
+    const tm = type_constituents(&c, a, target)
+    defer a.free(tm)
+    var it_314: i64 = 0
+    while (it_314 < @len(sm)) {
+        const s = sm[it_314]
+        it_314 = it_314 + 1
+        var found = false
+        for (tm) |t| {
+            if (s == t) {
+                found = true
+            }
+        }
+        if (!found) {
+            return false
+        }
+    }
+    return true
+}
+
+fn same_constituents(inout c: ck.Checker, a: Allocator, t1: types.TypeId, t2: types.TypeId) bool {
+    return is_type_subset_of(&c, a, t1, t2) and is_type_subset_of(&c, a, t2, t1)
+}
+
+fn get_type_facts(inout c: ck.Checker, a: Allocator, t: types.TypeId, mask: TypeFacts) TypeFacts {
+    return get_type_facts_worker(&c, a, t) & mask
+}
+
+fn has_type_facts(inout c: ck.Checker, a: Allocator, t: types.TypeId, mask: TypeFacts) bool {
+    return get_type_facts(&c, a, t, mask) != TYPE_FACTS_NONE
+}
+
+fn get_type_facts_worker(inout c: ck.Checker, a: Allocator, t_in: types.TypeId) TypeFacts {
+    var t = t_in
+    const strict = c.opts.strict_null_checks
+    if (tf.type_flags_has(c.ts.flags(t), tf.TYPE_FLAGS_INSTANTIABLE)) {
+        t = c.get_base_constraint_of_type(a, t)
+        if (t == types.TYPE_ID_NONE) {
+            t = c.ts.unknown_type
+        }
+    }
+    const flags = c.ts.flags(t)
+    if (tf.type_flags_has(flags, tf.TYPE_FLAGS_UNION)) {
+        var facts = TYPE_FACTS_NONE
+        const ms = type_constituents(&c, a, t)
+        defer a.free(ms)
+        for (ms) |m| {
+            facts = facts | get_type_facts_worker(&c, a, m)
+        }
+        return facts
+    }
+    if (tf.type_flags_has(flags, tf.TYPE_FLAGS_STRING)) {
+        return if (strict) TYPE_FACTS_STRING_STRICT_FACTS else TYPE_FACTS_STRING_FACTS
+    }
+    if (tf.type_flags_has(flags, tf.TYPE_FLAGS_STRING_LITERAL)) {
+        const is_empty = @len(c.ts.string_literals[c.ts.data_idx(t)].text) == 0
+        if (strict) {
+            return if (is_empty) TYPE_FACTS_EMPTY_STRING_STRICT_FACTS else TYPE_FACTS_NON_EMPTY_STRING_STRICT_FACTS
+        }
+        return if (is_empty) TYPE_FACTS_EMPTY_STRING_FACTS else TYPE_FACTS_NON_EMPTY_STRING_FACTS
+    }
+    if (tf.type_flags_has(flags, tf.TYPE_FLAGS_NUMBER | tf.TYPE_FLAGS_ENUM)) {
+        return if (strict) TYPE_FACTS_NUMBER_STRICT_FACTS else TYPE_FACTS_NUMBER_FACTS
+    }
+    if (tf.type_flags_has(flags, tf.TYPE_FLAGS_NUMBER_LITERAL)) {
+        const is_zero = @as(f64, c.ts.number_literals[c.ts.data_idx(t)].value) == 0.0
+        if (strict) {
+            return if (is_zero) TYPE_FACTS_ZERO_NUMBER_STRICT_FACTS else TYPE_FACTS_NON_ZERO_NUMBER_STRICT_FACTS
+        }
+        return if (is_zero) TYPE_FACTS_ZERO_NUMBER_FACTS else TYPE_FACTS_NON_ZERO_NUMBER_FACTS
+    }
+    if (tf.type_flags_has(flags, tf.TYPE_FLAGS_BIG_INT)) {
+        return if (strict) TYPE_FACTS_BIG_INT_STRICT_FACTS else TYPE_FACTS_BIG_INT_FACTS
+    }
+    if (tf.type_flags_has(flags, tf.TYPE_FLAGS_BIG_INT_LITERAL)) {
+        const is_zero = c.ts.bigint_literals[c.ts.data_idx(t)].base10 == "0"
+        if (strict) {
+            return if (is_zero) TYPE_FACTS_ZERO_BIG_INT_STRICT_FACTS else TYPE_FACTS_NON_ZERO_BIG_INT_STRICT_FACTS
+        }
+        return if (is_zero) TYPE_FACTS_ZERO_BIG_INT_FACTS else TYPE_FACTS_NON_ZERO_BIG_INT_FACTS
+    }
+    if (tf.type_flags_has(flags, tf.TYPE_FLAGS_BOOLEAN)) {
+        return if (strict) TYPE_FACTS_BOOLEAN_STRICT_FACTS else TYPE_FACTS_BOOLEAN_FACTS
+    }
+    if (tf.type_flags_has(flags, tf.TYPE_FLAGS_BOOLEAN_LIKE)) {
+        const is_false = t == c.ts.false_type
+        if (strict) {
+            return if (is_false) TYPE_FACTS_FALSE_STRICT_FACTS else TYPE_FACTS_TRUE_STRICT_FACTS
+        }
+        return if (is_false) TYPE_FACTS_FALSE_FACTS else TYPE_FACTS_TRUE_FACTS
+    }
+    if (tf.type_flags_has(flags, tf.TYPE_FLAGS_OBJECT)) {
+        if (c.ts.kind(t) == types.TYPE_KIND_OBJECT and tf.object_flags_has(c.ts.object_flags(t), tf.OBJECT_FLAGS_ANONYMOUS) and is_empty_object_type(c, t)) {
+            return if (strict) TYPE_FACTS_EMPTY_OBJECT_STRICT_FACTS else TYPE_FACTS_EMPTY_OBJECT_FACTS
+        }
+        if (is_function_object_type(c, t)) {
+            return if (strict) TYPE_FACTS_FUNCTION_STRICT_FACTS else TYPE_FACTS_FUNCTION_FACTS
+        }
+        return if (strict) TYPE_FACTS_OBJECT_STRICT_FACTS else TYPE_FACTS_OBJECT_FACTS
+    }
+    if (tf.type_flags_has(flags, tf.TYPE_FLAGS_VOID)) {
+        return TYPE_FACTS_VOID_FACTS
+    }
+    if (tf.type_flags_has(flags, tf.TYPE_FLAGS_UNDEFINED)) {
+        return TYPE_FACTS_UNDEFINED_FACTS
+    }
+    if (tf.type_flags_has(flags, tf.TYPE_FLAGS_NULL)) {
+        return TYPE_FACTS_NULL_FACTS
+    }
+    if (tf.type_flags_has(flags, tf.TYPE_FLAGS_ES_SYMBOL_LIKE)) {
+        return if (strict) TYPE_FACTS_SYMBOL_STRICT_FACTS else TYPE_FACTS_SYMBOL_FACTS
+    }
+    if (tf.type_flags_has(flags, tf.TYPE_FLAGS_NON_PRIMITIVE)) {
+        return if (strict) TYPE_FACTS_OBJECT_STRICT_FACTS else TYPE_FACTS_OBJECT_FACTS
+    }
+    if (tf.type_flags_has(flags, tf.TYPE_FLAGS_NEVER)) {
+        return TYPE_FACTS_NONE
+    }
+    if (tf.type_flags_has(flags, tf.TYPE_FLAGS_INTERSECTION)) {
+        // An intersection has the facts all of its constituents have.
+        var facts = TYPE_FACTS_ALL
+        const ms = c.ts.union_or_intersection_types(t)
+        var snap: Buf(types.TypeId) = .empty
+        defer a.free(snap)
+        for (ms) |m| {
+            a.push(&snap, m)
+        }
+        for (snap) |m| {
+            facts = facts & get_type_facts_worker(&c, a, m)
+        }
+        return facts
+    }
+    return TYPE_FACTS_UNKNOWN_FACTS
+}
+
+fn is_empty_object_type(c: ck.Checker, t: types.TypeId) bool {
+    const obj = c.ts.objects[c.ts.data_idx(t)]
+    return obj.props.len == 0 and obj.call_sigs.len == 0 and obj.construct_sigs.len == 0 and obj.index_infos.len == 0
+}
+
+fn is_function_object_type(c: ck.Checker, t: types.TypeId) bool {
+    if (c.ts.kind(t) != types.TYPE_KIND_OBJECT) {
+        return false
+    }
+    const obj = c.ts.objects[c.ts.data_idx(t)]
+    return obj.call_sigs.len > 0 or obj.construct_sigs.len > 0
+}
+
+fn get_type_with_facts(inout c: ck.Checker, a: Allocator, f: ast.AstStore, t: types.TypeId, include: TypeFacts) types.TypeId {
+    return filter_type(&c, a, f, t, filter_args(FILTER_HAS_FACTS, types.TYPE_ID_NONE, include))
+}
+
+// This function is similar to get_type_with_facts, except that in strictNullChecks mode it replaces type
+// unknown with the union {} | null | undefined (and reduces that accordingly), and it intersects remaining
+// instantiable types with {}, {} | null, or {} | undefined in order to remove null and/or undefined.
+fn get_adjusted_type_with_facts(inout c: ck.Checker, a: Allocator, f: ast.AstStore, t: types.TypeId, facts: TypeFacts) types.TypeId {
+    const strict = c.opts.strict_null_checks
+    var source = t
+    if (strict and tf.type_flags_has(c.ts.flags(t), tf.TYPE_FLAGS_UNKNOWN)) {
+        source = get_unknown_union_type(&c, a)
+    }
+    const with_facts = get_type_with_facts(&c, a, f, source, facts)
+    const reduced = recombine_unknown_type(&c, a, with_facts)
+    if (!strict) {
+        return reduced
+    }
+    if (facts == TYPE_FACTS_NE_UNDEFINED) {
+        const other_type = c.ts.null_type
+        return remove_nullable_by_intersection(&c, a, reduced, TYPE_FACTS_EQ_UNDEFINED, TYPE_FACTS_EQ_NULL, TYPE_FACTS_IS_NULL, other_type)
+    }
+    if (facts == TYPE_FACTS_NE_NULL) {
+        const other_type = c.ts.undefined_type
+        return remove_nullable_by_intersection(&c, a, reduced, TYPE_FACTS_EQ_NULL, TYPE_FACTS_EQ_UNDEFINED, TYPE_FACTS_IS_UNDEFINED, other_type)
+    }
+    if (facts == TYPE_FACTS_NE_UNDEFINED_OR_NULL or facts == TYPE_FACTS_TRUTHY) {
+        const ms = type_constituents(&c, a, reduced)
+        defer a.free(ms)
+        var out: Buf(types.TypeId) = .empty
+        defer a.free(out)
+        var changed = false
+        for (ms) |m| {
+            if (has_type_facts(&c, a, m, TYPE_FACTS_EQ_UNDEFINED_OR_NULL)) {
+                // Go instantiates the global NonNullable<T>; without lib.d.ts it is T & {}.
+                const empty_object = c.ts.empty_object_type
+                a.push(&out, c.ts.get_intersection_type(a, [_]types.TypeId{ m, empty_object }[0..]))
+                changed = true
+            } else {
+                a.push(&out, m)
+            }
+        }
+        if (!changed) {
+            return reduced
+        }
+        return c.ts.get_union_type(a, out[0..])
+    }
+    return reduced
+}
+
+// {} | null | undefined, what unknown is narrowed as.
+fn get_unknown_union_type(inout c: ck.Checker, a: Allocator) types.TypeId {
+    const parts = [_]types.TypeId{ c.ts.empty_object_type, c.ts.null_type, c.ts.undefined_type }
+    return c.ts.get_union_type(a, parts[0..])
+}
+
+fn recombine_unknown_type(inout c: ck.Checker, a: Allocator, t: types.TypeId) types.TypeId {
+    if (c.ts.kind(t) != types.TYPE_KIND_UNION) {
+        return t
+    }
+    const unknown_union = get_unknown_union_type(&c, a)
+    if (same_constituents(&c, a, t, unknown_union)) {
+        return c.ts.unknown_type
+    }
+    return t
+}
+
+fn remove_nullable_by_intersection(inout c: ck.Checker, a: Allocator, t: types.TypeId, target_facts: TypeFacts, other_facts: TypeFacts, other_includes_facts: TypeFacts, other_type: types.TypeId) types.TypeId {
+    const facts = get_type_facts(&c, a, t, TYPE_FACTS_EQ_UNDEFINED | TYPE_FACTS_EQ_NULL | TYPE_FACTS_IS_UNDEFINED | TYPE_FACTS_IS_NULL)
+    // Simply return the type if it never compares equal to the target nullable.
+    if (facts & target_facts == TYPE_FACTS_NONE) {
+        return t
+    }
+    // By default we intersect with a union of {} and the opposite nullable.
+    const empty_object = c.ts.empty_object_type
+    const empty_and_other_union = c.ts.get_union_type(a, [_]types.TypeId{ empty_object, other_type }[0..])
+    // For each constituent type that can compare equal to the target nullable, intersect with the above union
+    // if the type doesn't already include the opposite nullable and the constituent can compare equal to the
+    // opposite nullable; otherwise, just intersect with {}.
+    const ms = type_constituents(&c, a, t)
+    defer a.free(ms)
+    var out: Buf(types.TypeId) = .empty
+    defer a.free(out)
+    for (ms) |m| {
+        if (has_type_facts(&c, a, m, target_facts)) {
+            if (facts & other_includes_facts == TYPE_FACTS_NONE and has_type_facts(&c, a, m, other_facts)) {
+                a.push(&out, c.ts.get_intersection_type(a, [_]types.TypeId{ m, empty_and_other_union }[0..]))
+            } else {
+                a.push(&out, c.ts.get_intersection_type(a, [_]types.TypeId{ m, empty_object }[0..]))
+            }
+        } else {
+            a.push(&out, m)
+        }
+    }
+    return c.ts.get_union_type(a, out[0..])
+}
+
+fn get_flow_type_of_reference(inout c: ck.Checker, a: Allocator, f: ast.AstStore, reference: ast.NodeId, declared_type: types.TypeId, initial_type: types.TypeId, flow_container: ast.NodeId) types.TypeId {
+    const flow_node = f.flow_node(reference)
+    if (flow_node == fl.FLOW_NODE_ID_NONE) {
+        return declared_type
+    }
+    if (c.flow_analysis_disabled) {
+        return c.ts.error_type
+    }
+    const fs = FlowState{
+        .reference = reference,
+        .declared_type = declared_type,
+        .initial_type = if (initial_type != types.TYPE_ID_NONE) initial_type else declared_type,
+        .flow_container = flow_container,
+    }
+    return get_type_at_flow_node(&c, a, f, fs, flow_node)
+}
+
+fn get_type_at_flow_node(inout c: ck.Checker, a: Allocator, f: ast.AstStore, fs: FlowState, flow_in: ast.FlowNodeId) types.TypeId {
+    if (c.flow_depth == 2000) {
+        c.flow_analysis_disabled = true
+        return c.ts.error_type
+    }
+    c.flow_depth = c.flow_depth + 1
+    var flow = flow_in
+    var t = types.TYPE_ID_NONE
+    while (true) {
+        const node = c.flows.get(flow)
+        const flags = node.flags
+        if (flags & fl.FLOW_FLAGS_ASSIGNMENT != 0) {
+            t = get_type_at_flow_assignment(&c, a, f, fs, flow)
+            if (t == types.TYPE_ID_NONE) {
+                flow = node.antecedent
+                continue
+            }
+        } else if (flags & fl.FLOW_FLAGS_CALL != 0) {
+            // Assertion signatures and never-returning calls are not ported yet.
+            flow = node.antecedent
+            continue
+        } else if (flags & fl.FLOW_FLAGS_CONDITION != 0) {
+            t = get_type_at_flow_condition(&c, a, f, fs, flow)
+        } else if (flags & fl.FLOW_FLAGS_SWITCH_CLAUSE != 0) {
+            t = get_type_at_switch_clause(&c, a, f, fs, flow)
+        } else if (flags & fl.FLOW_FLAGS_BRANCH_LABEL != 0) {
+            const antecedents = get_branch_label_antecedents(c, flow)
+            if (c.flows.list(antecedents).next == fl.FLOW_LIST_ID_NONE) {
+                flow = c.flows.list(antecedents).flow
+                continue
+            }
+            t = get_type_at_flow_branch_label(&c, a, f, fs, antecedents)
+        } else if (flags & fl.FLOW_FLAGS_LOOP_LABEL != 0) {
+            if (c.flows.list(node.antecedents).next == fl.FLOW_LIST_ID_NONE) {
+                flow = c.flows.list(node.antecedents).flow
+                continue
+            }
+            t = get_type_at_flow_loop_label(&c, a, f, fs, flow)
+        } else if (flags & fl.FLOW_FLAGS_ARRAY_MUTATION != 0) {
+            // Evolving array types are not ported yet.
+            flow = node.antecedent
+            continue
+        } else if (flags & fl.FLOW_FLAGS_REDUCE_LABEL != 0) {
+            a.push(&c.reduce_labels, c.flows.reduce_label(flow))
+            t = get_type_at_flow_node(&c, a, f, fs, node.antecedent)
+            _ = a.pop(&c.reduce_labels)
+        } else if (flags & fl.FLOW_FLAGS_START != 0) {
+            // Check if we should continue with the control flow of the containing function.
+            const container = node.node
+            const rk = f.kind(fs.reference)
+            if (container != ast.NODE_ID_NONE and container != fs.flow_container and
+                rk != kind_gen.KIND_PROPERTY_ACCESS_EXPRESSION and rk != kind_gen.KIND_ELEMENT_ACCESS_EXPRESSION and
+                !(rk == kind_gen.KIND_THIS_KEYWORD and f.kind(container) != kind_gen.KIND_ARROW_FUNCTION)) {
+                flow = f.flow_node(container)
+                continue
+            }
+            // At the top of the flow we have the initial type.
+            t = fs.initial_type
+        } else {
+            // Unreachable code errors are reported in the binding phase. Here we
+            // simply return the declared type to reduce follow-on errors.
+            t = fs.declared_type
+        }
+        break
+    }
+    c.flow_depth = c.flow_depth - 1
+    return t
+}
+
+fn get_branch_label_antecedents(c: ck.Checker, flow: ast.FlowNodeId) fl.FlowListId {
+    var i = @len(c.reduce_labels)
+    while (i != 0) {
+        i = i - 1
+        const data = c.reduce_labels[i]
+        if (data.target == flow) {
+            return data.antecedents
+        }
+    }
+    return c.flows.get(flow).antecedents
+}
+
+fn get_type_at_flow_assignment(inout c: ck.Checker, a: Allocator, f: ast.AstStore, fs: FlowState, flow: ast.FlowNodeId) types.TypeId {
+    const node = c.flows.get(flow).node
+    // Assignments only narrow the computed type if the declared type is a union type. Thus, we
+    // only need to evaluate the assigned type if the declared type is a union type.
+    if (is_matching_reference(&c, a, f, fs.reference, node)) {
+        if (get_assignment_target_kind(f, node) == ASSIGNMENT_KIND_COMPOUND) {
+            const antecedent = c.flows.get(flow).antecedent
+            const flow_type = get_type_at_flow_node(&c, a, f, fs, antecedent)
+            return c.widen_literal_type(flow_type)
+        }
+        const t = fs.declared_type
+        if (c.ts.kind(t) == types.TYPE_KIND_UNION) {
+            const assigned_type = get_initial_or_assigned_type(&c, a, f, fs, flow)
+            return get_assignment_reduced_type(&c, a, f, t, assigned_type)
+        }
+        return t
+    }
+    // We didn't have a direct match. However, if the reference is a dotted name, this
+    // may be an assignment to a left hand part of the reference. For example, for a
+    // reference 'x.y.z', we may be at an assignment to 'x.y' or 'x'. In that case,
+    // return the declared type.
+    if (contains_matching_reference(&c, a, f, fs.reference, node)) {
+        return fs.declared_type
+    }
+    // Assignment doesn't affect reference
+    return types.TYPE_ID_NONE
+}
+
+const ASSIGNMENT_KIND_NONE: i64 = 0
+const ASSIGNMENT_KIND_DEFINITE: i64 = 1
+const ASSIGNMENT_KIND_COMPOUND: i64 = 2
+
+fn get_assignment_target_kind(f: ast.AstStore, node_in: ast.NodeId) i64 {
+    var node = node_in
+    var parent = f.parent(node)
+    while (parent != ast.NODE_ID_NONE and (f.kind(parent) == kind_gen.KIND_PARENTHESIZED_EXPRESSION or f.kind(parent) == kind_gen.KIND_NON_NULL_EXPRESSION)) {
+        node = parent
+        parent = f.parent(node)
+    }
+    if (parent == ast.NODE_ID_NONE) {
+        return ASSIGNMENT_KIND_NONE
+    }
+    switch (f.kind(parent)) {
+        kind_gen.KIND_BINARY_EXPRESSION => {
+            const be = f.binary_expression(parent)
+            if (be.left != node) {
+                return ASSIGNMENT_KIND_NONE
+            }
+            const op = f.kind(be.operator_token)
+            if (op == kind_gen.KIND_EQUALS_TOKEN) {
+                return ASSIGNMENT_KIND_DEFINITE
+            }
+            if (kind_gen.KIND_FIRST_COMPOUND_ASSIGNMENT <= op and op <= kind_gen.KIND_LAST_COMPOUND_ASSIGNMENT) {
+                return ASSIGNMENT_KIND_COMPOUND
+            }
+            return ASSIGNMENT_KIND_NONE
+        }
+        kind_gen.KIND_PREFIX_UNARY_EXPRESSION => {
+            const op = f.prefix_unary_expression(parent).operator
+            return if (op == kind_gen.KIND_PLUS_PLUS_TOKEN or op == kind_gen.KIND_MINUS_MINUS_TOKEN) ASSIGNMENT_KIND_COMPOUND else ASSIGNMENT_KIND_NONE
+        }
+        kind_gen.KIND_POSTFIX_UNARY_EXPRESSION => {
+            return ASSIGNMENT_KIND_COMPOUND
+        }
+        kind_gen.KIND_FOR_IN_STATEMENT, kind_gen.KIND_FOR_OF_STATEMENT => {
+            return if (f.for_in_or_of_statement(parent).initializer == node) ASSIGNMENT_KIND_DEFINITE else ASSIGNMENT_KIND_NONE
+        }
+        else => {
+            return ASSIGNMENT_KIND_NONE
+        }
+    }
+}
+
+fn get_initial_or_assigned_type(inout c: ck.Checker, a: Allocator, f: ast.AstStore, fs: FlowState, flow: ast.FlowNodeId) types.TypeId {
+    const node = c.flows.get(flow).node
+    if (f.kind(node) == kind_gen.KIND_VARIABLE_DECLARATION) {
+        return get_initial_type_of_variable_declaration(&c, a, f, node)
+    }
+    return get_assigned_type(&c, a, f, node)
+}
+
+fn get_initial_type_of_variable_declaration(inout c: ck.Checker, a: Allocator, f: ast.AstStore, node: ast.NodeId) types.TypeId {
+    const vd = f.variable_declaration(node)
+    if (vd.initializer != ast.NODE_ID_NONE) {
+        return c.get_type_of_expression(a, f, vd.initializer)
+    }
+    const gp = f.parent(f.parent(node))
+    if (gp != ast.NODE_ID_NONE and f.kind(gp) == kind_gen.KIND_FOR_IN_STATEMENT) {
+        return c.ts.string_type
+    }
+    if (gp != ast.NODE_ID_NONE and f.kind(gp) == kind_gen.KIND_FOR_OF_STATEMENT) {
+        return c.get_for_of_element_type(a, f, gp)
+    }
+    return c.ts.error_type
+}
+
+fn get_assigned_type(inout c: ck.Checker, a: Allocator, f: ast.AstStore, node: ast.NodeId) types.TypeId {
+    const parent = f.parent(node)
+    switch (f.kind(parent)) {
+        kind_gen.KIND_FOR_IN_STATEMENT => {
+            return c.ts.string_type
+        }
+        kind_gen.KIND_FOR_OF_STATEMENT => {
+            return c.get_for_of_element_type(a, f, parent)
+        }
+        kind_gen.KIND_BINARY_EXPRESSION => {
+            return c.get_type_of_expression(a, f, f.binary_expression(parent).right)
+        }
+        kind_gen.KIND_DELETE_EXPRESSION => {
+            return c.ts.undefined_type
+        }
+        else => {
+            return c.ts.error_type
+        }
+    }
+}
+
+fn get_assignment_reduced_type(inout c: ck.Checker, a: Allocator, f: ast.AstStore, declared_type: types.TypeId, assigned_type: types.TypeId) types.TypeId {
+    if (declared_type == assigned_type) {
+        return declared_type
+    }
+    if (tf.type_flags_has(c.ts.flags(assigned_type), tf.TYPE_FLAGS_NEVER)) {
+        return assigned_type
+    }
+    const filtered_type = filter_type(&c, a, f, declared_type, filter_args(FILTER_MAYBE_ASSIGNED, assigned_type, TYPE_FACTS_NONE))
+    // Our crude heuristic produces an invalid result in some cases: see GH#26130.
+    // For now, when that happens, we give up and don't narrow at all.  (This also
+    // means we'll never narrow for erroneous assignments where the assigned type
+    // is not assignable to the declared type.)
+    if (c.relater.is_type_assignable_to(a, c.ts, assigned_type, filtered_type)) {
+        return filtered_type
+    }
+    return declared_type
+}
+
+fn get_type_at_flow_condition(inout c: ck.Checker, a: Allocator, f: ast.AstStore, fs: FlowState, flow: ast.FlowNodeId) types.TypeId {
+    const node = c.flows.get(flow)
+    const flow_type = get_type_at_flow_node(&c, a, f, fs, node.antecedent)
+    if (tf.type_flags_has(c.ts.flags(flow_type), tf.TYPE_FLAGS_NEVER)) {
+        return flow_type
+    }
+    const assume_true = node.flags & fl.FLOW_FLAGS_TRUE_CONDITION != 0
+    return narrow_type(&c, a, f, fs, flow_type, node.node, assume_true)
+}
+
+// Narrow the given type based on the given expression having the assumed boolean value. The returned type
+// will be a subtype or the same type as the argument.
+fn narrow_type(inout c: ck.Checker, a: Allocator, f: ast.AstStore, fs: FlowState, t: types.TypeId, expr: ast.NodeId, assume_true: bool) types.TypeId {
+    // for `a?.b`, we emulate a synthetic `a !== null && a !== undefined` condition for `a`
+    const parent = f.parent(expr)
+    if (ast_util.is_expression_of_optional_chain_root(f, a, expr) or
+        (parent != ast.NODE_ID_NONE and f.kind(parent) == kind_gen.KIND_BINARY_EXPRESSION and
+            (f.kind(f.binary_expression(parent).operator_token) == kind_gen.KIND_QUESTION_QUESTION_TOKEN or
+                f.kind(f.binary_expression(parent).operator_token) == kind_gen.KIND_QUESTION_QUESTION_EQUALS_TOKEN) and
+            f.binary_expression(parent).left == expr)) {
+        return narrow_type_by_optionality(&c, a, f, fs, t, expr, assume_true)
+    }
+    switch (f.kind(expr)) {
+        kind_gen.KIND_IDENTIFIER, kind_gen.KIND_THIS_KEYWORD, kind_gen.KIND_SUPER_KEYWORD,
+        kind_gen.KIND_PROPERTY_ACCESS_EXPRESSION, kind_gen.KIND_ELEMENT_ACCESS_EXPRESSION => {
+            return narrow_type_by_truthiness(&c, a, f, fs, t, expr, assume_true)
+        }
+        kind_gen.KIND_PARENTHESIZED_EXPRESSION => {
+            return narrow_type(&c, a, f, fs, t, f.parenthesized_expression(expr).expression, assume_true)
+        }
+        kind_gen.KIND_NON_NULL_EXPRESSION => {
+            return narrow_type(&c, a, f, fs, t, f.non_null_expression(expr).expression, assume_true)
+        }
+        kind_gen.KIND_SATISFIES_EXPRESSION => {
+            return narrow_type(&c, a, f, fs, t, f.satisfies_expression(expr).expression, assume_true)
+        }
+        kind_gen.KIND_BINARY_EXPRESSION => {
+            return narrow_type_by_binary_expression(&c, a, f, fs, t, expr, assume_true)
+        }
+        kind_gen.KIND_PREFIX_UNARY_EXPRESSION => {
+            const pu = f.prefix_unary_expression(expr)
+            if (pu.operator == kind_gen.KIND_EXCLAMATION_TOKEN) {
+                return narrow_type(&c, a, f, fs, t, pu.operand, !assume_true)
+            }
+        }
+        else => {}
+    }
+    return t
+}
+
+fn narrow_type_by_optionality(inout c: ck.Checker, a: Allocator, f: ast.AstStore, fs: FlowState, t: types.TypeId, expr: ast.NodeId, assume_present: bool) types.TypeId {
+    const facts = if (assume_present) TYPE_FACTS_NE_UNDEFINED_OR_NULL else TYPE_FACTS_EQ_UNDEFINED_OR_NULL
+    if (is_matching_reference(&c, a, f, fs.reference, expr)) {
+        return get_adjusted_type_with_facts(&c, a, f, t, facts)
+    }
+    const access = get_discriminant_property_access(&c, a, f, fs, expr, t)
+    if (access != ast.NODE_ID_NONE) {
+        const prop_name = get_accessed_property_name(f, access)
+        const prop_type = get_type_of_property_of_type(&c, a, f, t, prop_name)
+        if (prop_type == types.TYPE_ID_NONE) {
+            return t
+        }
+        const narrowed_prop_type = get_type_with_facts(&c, a, f, prop_type, facts)
+        return narrow_type_by_discriminant(&c, a, f, t, access, narrowed_prop_type)
+    }
+    return t
+}
+
+fn narrow_type_by_truthiness(inout c: ck.Checker, a: Allocator, f: ast.AstStore, fs: FlowState, t_in: types.TypeId, expr: ast.NodeId, assume_true: bool) types.TypeId {
+    var t = t_in
+    const facts = if (assume_true) TYPE_FACTS_TRUTHY else TYPE_FACTS_FALSY
+    if (is_matching_reference(&c, a, f, fs.reference, expr)) {
+        return get_adjusted_type_with_facts(&c, a, f, t, facts)
+    }
+    if (c.opts.strict_null_checks and assume_true and optional_chain_contains_reference(&c, a, f, expr, fs.reference)) {
+        t = get_adjusted_type_with_facts(&c, a, f, t, TYPE_FACTS_NE_UNDEFINED_OR_NULL)
+    }
+    const access = get_discriminant_property_access(&c, a, f, fs, expr, t)
+    if (access != ast.NODE_ID_NONE) {
+        const prop_type = get_type_of_property_of_type(&c, a, f, t, get_accessed_property_name(f, access))
+        if (prop_type == types.TYPE_ID_NONE) {
+            return t
+        }
+        const narrowed_prop_type = get_type_with_facts(&c, a, f, prop_type, facts)
+        return narrow_type_by_discriminant(&c, a, f, t, access, narrowed_prop_type)
+    }
+    return t
+}
+
+fn narrow_type_by_binary_expression(inout c: ck.Checker, a: Allocator, f: ast.AstStore, fs: FlowState, t_in: types.TypeId, node: ast.NodeId, assume_true: bool) types.TypeId {
+    const t = t_in
+    const expr = f.binary_expression(node)
+    const op = f.kind(expr.operator_token)
+    switch (op) {
+        kind_gen.KIND_EQUALS_TOKEN, kind_gen.KIND_BAR_BAR_EQUALS_TOKEN, kind_gen.KIND_AMPERSAND_AMPERSAND_EQUALS_TOKEN, kind_gen.KIND_QUESTION_QUESTION_EQUALS_TOKEN => {
+            const narrowed = narrow_type(&c, a, f, fs, t, expr.right, assume_true)
+            return narrow_type_by_truthiness(&c, a, f, fs, narrowed, expr.left, assume_true)
+        }
+        kind_gen.KIND_EQUALS_EQUALS_TOKEN, kind_gen.KIND_EXCLAMATION_EQUALS_TOKEN, kind_gen.KIND_EQUALS_EQUALS_EQUALS_TOKEN, kind_gen.KIND_EXCLAMATION_EQUALS_EQUALS_TOKEN => {
+            const left = get_reference_candidate(f, expr.left)
+            const right = get_reference_candidate(f, expr.right)
+            if (f.kind(left) == kind_gen.KIND_TYPE_OF_EXPRESSION and ast_util.is_string_literal_like(f, right)) {
+                return narrow_type_by_typeof(&c, a, f, fs, t, left, op, right, assume_true)
+            }
+            if (f.kind(right) == kind_gen.KIND_TYPE_OF_EXPRESSION and ast_util.is_string_literal_like(f, left)) {
+                return narrow_type_by_typeof(&c, a, f, fs, t, right, op, left, assume_true)
+            }
+            if (is_matching_reference(&c, a, f, fs.reference, left)) {
+                return narrow_type_by_equality(&c, a, f, t, op, right, assume_true)
+            }
+            if (is_matching_reference(&c, a, f, fs.reference, right)) {
+                return narrow_type_by_equality(&c, a, f, t, op, left, assume_true)
+            }
+            const left_access = get_discriminant_property_access(&c, a, f, fs, left, t)
+            if (left_access != ast.NODE_ID_NONE) {
+                return narrow_type_by_discriminant_property(&c, a, f, t, left_access, op, right, assume_true)
+            }
+            const right_access = get_discriminant_property_access(&c, a, f, fs, right, t)
+            if (right_access != ast.NODE_ID_NONE) {
+                return narrow_type_by_discriminant_property(&c, a, f, t, right_access, op, left, assume_true)
+            }
+        }
+        kind_gen.KIND_INSTANCE_OF_KEYWORD => {
+            return narrow_type_by_instanceof(&c, a, f, fs, t, node, assume_true)
+        }
+        kind_gen.KIND_IN_KEYWORD => {
+            if (f.kind(expr.left) == kind_gen.KIND_PRIVATE_IDENTIFIER) {
+                return t
+            }
+            const target = get_reference_candidate(f, expr.right)
+            if (is_matching_reference(&c, a, f, fs.reference, target)) {
+                const left_type = c.get_type_of_expression(a, f, expr.left)
+                if (c.ts.kind(left_type) == types.TYPE_KIND_STRING_LITERAL) {
+                    const name = c.ts.string_literals[c.ts.data_idx(left_type)].text
+                    return narrow_type_by_in_keyword(&c, a, f, t, name, assume_true)
+                }
+            }
+        }
+        kind_gen.KIND_COMMA_TOKEN => {
+            return narrow_type(&c, a, f, fs, t, expr.right, assume_true)
+        }
+        kind_gen.KIND_AMPERSAND_AMPERSAND_TOKEN => {
+            // Ordinarily we won't see && and || expressions in control flow analysis because the Binder breaks those
+            // expressions down to individual conditional control flows. However, we may encounter them when analyzing
+            // aliased conditional expressions.
+            if (assume_true) {
+                const narrowed = narrow_type(&c, a, f, fs, t, expr.left, true)
+                return narrow_type(&c, a, f, fs, narrowed, expr.right, true)
+            }
+            const l = narrow_type(&c, a, f, fs, t, expr.left, false)
+            const r = narrow_type(&c, a, f, fs, t, expr.right, false)
+            return c.ts.get_union_type(a, [_]types.TypeId{ l, r }[0..])
+        }
+        kind_gen.KIND_BAR_BAR_TOKEN => {
+            if (assume_true) {
+                const l = narrow_type(&c, a, f, fs, t, expr.left, true)
+                const r = narrow_type(&c, a, f, fs, t, expr.right, true)
+                return c.ts.get_union_type(a, [_]types.TypeId{ l, r }[0..])
+            }
+            const narrowed = narrow_type(&c, a, f, fs, t, expr.left, false)
+            return narrow_type(&c, a, f, fs, narrowed, expr.right, false)
+        }
+        else => {}
+    }
+    return t
+}
+
+fn narrow_type_by_equality(inout c: ck.Checker, a: Allocator, f: ast.AstStore, t: types.TypeId, op: kind_gen.Kind, value: ast.NodeId, assume_true_in: bool) types.TypeId {
+    if (tf.type_flags_has(c.ts.flags(t), tf.TYPE_FLAGS_ANY)) {
+        return t
+    }
+    var assume_true = assume_true_in
+    if (op == kind_gen.KIND_EXCLAMATION_EQUALS_TOKEN or op == kind_gen.KIND_EXCLAMATION_EQUALS_EQUALS_TOKEN) {
+        assume_true = !assume_true
+    }
+    const value_type = c.get_type_of_expression(a, f, value)
+    const double_equals = op == kind_gen.KIND_EQUALS_EQUALS_TOKEN or op == kind_gen.KIND_EXCLAMATION_EQUALS_TOKEN
+    const vfl = c.ts.flags(value_type)
+    if (tf.type_flags_has(vfl, tf.TYPE_FLAGS_NULLABLE)) {
+        if (!c.opts.strict_null_checks) {
+            return t
+        }
+        var facts = TYPE_FACTS_NONE
+        if (double_equals) {
+            facts = if (assume_true) TYPE_FACTS_EQ_UNDEFINED_OR_NULL else TYPE_FACTS_NE_UNDEFINED_OR_NULL
+        } else if (tf.type_flags_has(vfl, tf.TYPE_FLAGS_NULL)) {
+            facts = if (assume_true) TYPE_FACTS_EQ_NULL else TYPE_FACTS_NE_NULL
+        } else {
+            facts = if (assume_true) TYPE_FACTS_EQ_UNDEFINED else TYPE_FACTS_NE_UNDEFINED
+        }
+        return get_adjusted_type_with_facts(&c, a, f, t, facts)
+    }
+    if (assume_true) {
+        if (!double_equals and tf.type_flags_has(c.ts.flags(t), tf.TYPE_FLAGS_UNKNOWN)) {
+            if (tf.type_flags_has(vfl, tf.TYPE_FLAGS_PRIMITIVE | tf.TYPE_FLAGS_NON_PRIMITIVE)) {
+                return value_type
+            }
+            if (tf.type_flags_has(vfl, tf.TYPE_FLAGS_OBJECT)) {
+                return c.ts.non_primitive_type
+            }
+        }
+        var args = filter_args(FILTER_COMPARABLE, value_type, TYPE_FACTS_NONE)
+        args.flag = double_equals
+        const filtered_type = filter_type(&c, a, f, t, args)
+        return replace_primitives_with_literals(&c, a, filtered_type, value_type)
+    }
+    if (is_unit_type(c, value_type)) {
+        return filter_type(&c, a, f, t, filter_args(FILTER_NOT_UNIT_COMPARABLE, value_type, TYPE_FACTS_NONE))
+    }
+    return t
+}
+
+fn narrow_type_by_typeof(inout c: ck.Checker, a: Allocator, f: ast.AstStore, fs: FlowState, t_in: types.TypeId, type_of_expr: ast.NodeId, op: kind_gen.Kind, literal: ast.NodeId, assume_true_in: bool) types.TypeId {
+    var t = t_in
+    var assume_true = assume_true_in
+    // We have '==', '!=', '===', or !==' operator with 'typeof xxx' and string literal operands
+    if (op == kind_gen.KIND_EXCLAMATION_EQUALS_TOKEN or op == kind_gen.KIND_EXCLAMATION_EQUALS_EQUALS_TOKEN) {
+        assume_true = !assume_true
+    }
+    const text = string_literal_text(f, literal)
+    const target = get_reference_candidate(f, f.type_of_expression(type_of_expr).expression)
+    if (!is_matching_reference(&c, a, f, fs.reference, target)) {
+        if (c.opts.strict_null_checks and optional_chain_contains_reference(&c, a, f, target, fs.reference) and assume_true == (text != "undefined")) {
+            t = get_adjusted_type_with_facts(&c, a, f, t, TYPE_FACTS_NE_UNDEFINED_OR_NULL)
+        }
+        const property_access = get_discriminant_property_access(&c, a, f, fs, target, t)
+        if (property_access != ast.NODE_ID_NONE) {
+            const prop_type = get_type_of_property_of_type(&c, a, f, t, get_accessed_property_name(f, property_access))
+            if (prop_type == types.TYPE_ID_NONE) {
+                return t
+            }
+            const narrowed_prop_type = narrow_type_by_literal_expression(&c, a, f, prop_type, text, assume_true)
+            return narrow_type_by_discriminant(&c, a, f, t, property_access, narrowed_prop_type)
+        }
+        return t
+    }
+    return narrow_type_by_literal_expression(&c, a, f, t, text, assume_true)
+}
+
+fn typeof_ne_facts(text: str) TypeFacts {
+    if (text == "string") { return TYPE_FACTS_TYPEOF_NE_STRING }
+    if (text == "number") { return TYPE_FACTS_TYPEOF_NE_NUMBER }
+    if (text == "bigint") { return TYPE_FACTS_TYPEOF_NE_BIG_INT }
+    if (text == "boolean") { return TYPE_FACTS_TYPEOF_NE_BOOLEAN }
+    if (text == "symbol") { return TYPE_FACTS_TYPEOF_NE_SYMBOL }
+    if (text == "undefined") { return TYPE_FACTS_NE_UNDEFINED }
+    if (text == "object") { return TYPE_FACTS_TYPEOF_NE_OBJECT }
+    if (text == "function") { return TYPE_FACTS_TYPEOF_NE_FUNCTION }
+    return TYPE_FACTS_TYPEOF_NE_HOST_OBJECT
+}
+
+fn narrow_type_by_literal_expression(inout c: ck.Checker, a: Allocator, f: ast.AstStore, t: types.TypeId, text: str, assume_true: bool) types.TypeId {
+    if (assume_true) {
+        return narrow_type_by_type_name(&c, a, f, t, text)
+    }
+    return get_adjusted_type_with_facts(&c, a, f, t, typeof_ne_facts(text))
+}
+
+fn narrow_type_by_type_name(inout c: ck.Checker, a: Allocator, f: ast.AstStore, t: types.TypeId, type_name: str) types.TypeId {
+    if (type_name == "string") {
+        const implied_type = c.ts.string_type
+        return narrow_type_by_type_facts(&c, a, f, t, implied_type, TYPE_FACTS_TYPEOF_EQ_STRING)
+    }
+    if (type_name == "number") {
+        const implied_type = c.ts.number_type
+        return narrow_type_by_type_facts(&c, a, f, t, implied_type, TYPE_FACTS_TYPEOF_EQ_NUMBER)
+    }
+    if (type_name == "bigint") {
+        const implied_type = c.ts.bigint_type
+        return narrow_type_by_type_facts(&c, a, f, t, implied_type, TYPE_FACTS_TYPEOF_EQ_BIG_INT)
+    }
+    if (type_name == "boolean") {
+        const implied_type = c.ts.boolean_type
+        return narrow_type_by_type_facts(&c, a, f, t, implied_type, TYPE_FACTS_TYPEOF_EQ_BOOLEAN)
+    }
+    if (type_name == "symbol") {
+        const implied_type = c.ts.es_symbol_type
+        return narrow_type_by_type_facts(&c, a, f, t, implied_type, TYPE_FACTS_TYPEOF_EQ_SYMBOL)
+    }
+    if (type_name == "object") {
+        if (tf.type_flags_has(c.ts.flags(t), tf.TYPE_FLAGS_ANY)) {
+            return t
+        }
+        const object_type = c.ts.non_primitive_type
+        const o = narrow_type_by_type_facts(&c, a, f, t, object_type, TYPE_FACTS_TYPEOF_EQ_OBJECT)
+        const null_type = c.ts.null_type
+        const n = narrow_type_by_type_facts(&c, a, f, t, null_type, TYPE_FACTS_EQ_NULL)
+        return c.ts.get_union_type(a, [_]types.TypeId{ o, n }[0..])
+    }
+    if (type_name == "function") {
+        if (tf.type_flags_has(c.ts.flags(t), tf.TYPE_FLAGS_ANY)) {
+            return t
+        }
+        // Go narrows to the global Function type; without lib.d.ts the
+        // callable constituents are kept.
+        return get_type_with_facts(&c, a, f, t, TYPE_FACTS_TYPEOF_EQ_FUNCTION)
+    }
+    if (type_name == "undefined") {
+        const implied_type = c.ts.undefined_type
+        return narrow_type_by_type_facts(&c, a, f, t, implied_type, TYPE_FACTS_EQ_UNDEFINED)
+    }
+    const implied_type = c.ts.non_primitive_type
+    return narrow_type_by_type_facts(&c, a, f, t, implied_type, TYPE_FACTS_TYPEOF_EQ_HOST_OBJECT)
+}
+
+fn narrow_type_by_type_facts(inout c: ck.Checker, a: Allocator, f: ast.AstStore, t: types.TypeId, implied_type: types.TypeId, facts: TypeFacts) types.TypeId {
+    const ms = type_constituents(&c, a, t)
+    defer a.free(ms)
+    var out: Buf(types.TypeId) = .empty
+    defer a.free(out)
+    for (ms) |m| {
+        if (c.relater.is_type_subtype_of(a, c.ts, m, implied_type)) {
+            if (has_type_facts(&c, a, m, facts)) {
+                a.push(&out, m)
+            }
+        } else if (c.relater.is_type_subtype_of(a, c.ts, implied_type, m)) {
+            a.push(&out, implied_type)
+        } else if (has_type_facts(&c, a, m, facts)) {
+            a.push(&out, c.ts.get_intersection_type(a, [_]types.TypeId{ m, implied_type }[0..]))
+        }
+    }
+    if (c.ts.kind(t) == types.TYPE_KIND_UNION and @len(out) == @len(ms)) {
+        var same = true
+        var i: i64 = 0
+        while (i < @len(ms)) {
+            if (ms[i] != out[i]) {
+                same = false
+            }
+            i = i + 1
+        }
+        if (same) {
+            return t
+        }
+    }
+    return c.ts.get_union_type(a, out[0..])
+}
+
+fn narrow_type_by_discriminant_property(inout c: ck.Checker, a: Allocator, f: ast.AstStore, t: types.TypeId, access: ast.NodeId, op: kind_gen.Kind, value: ast.NodeId, assume_true: bool) types.TypeId {
+    const prop_type = get_type_of_property_of_type(&c, a, f, t, get_accessed_property_name(f, access))
+    if (prop_type == types.TYPE_ID_NONE) {
+        return t
+    }
+    const narrowed_prop_type = narrow_type_by_equality(&c, a, f, prop_type, op, value, assume_true)
+    return narrow_type_by_discriminant(&c, a, f, t, access, narrowed_prop_type)
+}
+
+// Go passes narrowType, a function of the property type; the port passes its result.
+fn narrow_type_by_discriminant(inout c: ck.Checker, a: Allocator, f: ast.AstStore, t: types.TypeId, access: ast.NodeId, narrowed_prop_type: types.TypeId) types.TypeId {
+    var args = filter_args(FILTER_DISCRIMINANT, narrowed_prop_type, TYPE_FACTS_NONE)
+    args.name = get_accessed_property_name(f, access)
+    return filter_type(&c, a, f, t, args)
+}
+
+// The property type narrow_type_by_discriminant narrows, as Go computes it there.
+fn get_type_of_property_of_type(inout c: ck.Checker, a: Allocator, f: ast.AstStore, t: types.TypeId, name: str) types.TypeId {
+    var non_null_type = t
+    if (c.opts.strict_null_checks and some_type_has_flags(&c, a, t, tf.TYPE_FLAGS_NULLABLE)) {
+        non_null_type = get_type_with_facts(&c, a, f, t, TYPE_FACTS_NE_UNDEFINED_OR_NULL)
+    }
+    if (c.ts.kind(non_null_type) != types.TYPE_KIND_UNION) {
+        return c.get_property_type(a, non_null_type, name)
+    }
+    const ms = type_constituents(&c, a, non_null_type)
+    defer a.free(ms)
+    var pts: Buf(types.TypeId) = .empty
+    defer a.free(pts)
+    for (ms) |m| {
+        const pt = c.get_property_type(a, m, name)
+        if (pt != types.TYPE_ID_NONE) {
+            a.push(&pts, pt)
+        }
+    }
+    if (@len(pts) == 0) {
+        return types.TYPE_ID_NONE
+    }
+    return c.ts.get_union_type(a, pts[0..])
+}
+
+fn narrow_type_by_instanceof(inout c: ck.Checker, a: Allocator, f: ast.AstStore, fs: FlowState, t: types.TypeId, node: ast.NodeId, assume_true: bool) types.TypeId {
+    const expr = f.binary_expression(node)
+    const left = get_reference_candidate(f, expr.left)
+    if (!is_matching_reference(&c, a, f, fs.reference, left)) {
+        if (assume_true and c.opts.strict_null_checks and optional_chain_contains_reference(&c, a, f, left, fs.reference)) {
+            return get_adjusted_type_with_facts(&c, a, f, t, TYPE_FACTS_NE_UNDEFINED_OR_NULL)
+        }
+        return t
+    }
+    const right_type = c.get_type_of_expression(a, f, expr.right)
+    if (!tf.type_flags_has(c.ts.flags(right_type), tf.TYPE_FLAGS_OBJECT)) {
+        return t
+    }
+    const instance_type = get_instance_type(&c, a, right_type)
+    if (instance_type == types.TYPE_ID_NONE) {
+        return t
+    }
+    // Don't narrow in the false branch unless the target is a non-empty object type.
+    if (!assume_true and !(tf.type_flags_has(c.ts.flags(instance_type), tf.TYPE_FLAGS_OBJECT) and !(c.ts.kind(instance_type) == types.TYPE_KIND_OBJECT and is_empty_object_type(c, instance_type)))) {
+        return t
+    }
+    return get_narrowed_type(&c, a, f, t, instance_type, assume_true, true)
+}
+
+// The type of `new C()`: the union of the return types of the construct signatures.
+fn get_instance_type(inout c: ck.Checker, a: Allocator, constructor_type: types.TypeId) types.TypeId {
+    if (c.ts.kind(constructor_type) != types.TYPE_KIND_OBJECT) {
+        return types.TYPE_ID_NONE
+    }
+    const obj = c.ts.objects[c.ts.data_idx(constructor_type)]
+    const ks = c.ts.sig_ids_of(obj.construct_sigs)
+    var rets: Buf(types.TypeId) = .empty
+    defer a.free(rets)
+    for (ks) |k| {
+        a.push(&rets, c.ts.signature(k).return_type)
+    }
+    if (@len(rets) == 0) {
+        return types.TYPE_ID_NONE
+    }
+    return c.ts.get_union_type(a, rets[0..])
+}
+
+fn get_narrowed_type(inout c: ck.Checker, a: Allocator, f: ast.AstStore, t: types.TypeId, candidate: types.TypeId, assume_true: bool, check_derived: bool) types.TypeId {
+    if (!assume_true) {
+        if (t == candidate) {
+            return c.ts.never_type
+        }
+        if (check_derived) {
+            return filter_type(&c, a, f, t, filter_args(FILTER_NOT_DERIVED, candidate, TYPE_FACTS_NONE))
+        }
+        const true_type = get_narrowed_type(&c, a, f, t, candidate, true, false)
+        const ms = type_constituents(&c, a, t)
+        defer a.free(ms)
+        var kept: Buf(types.TypeId) = .empty
+        defer a.free(kept)
+        for (ms) |m| {
+            if (!is_type_subset_of(&c, a, m, true_type)) {
+                a.push(&kept, m)
+            }
+        }
+        return c.ts.get_union_type(a, kept[0..])
+    }
+    if (tf.type_flags_has(c.ts.flags(t), tf.TYPE_FLAGS_ANY_OR_UNKNOWN)) {
+        return candidate
+    }
+    if (t == candidate) {
+        return candidate
+    }
+    // We first attempt to filter the current type, narrowing constituents as appropriate and removing
+    // constituents that are unrelated to the candidate.
+    const cands = type_constituents(&c, a, candidate)
+    defer a.free(cands)
+    const ms = type_constituents(&c, a, t)
+    defer a.free(ms)
+    var out: Buf(types.TypeId) = .empty
+    defer a.free(out)
+    for (cands) |n| {
+        for (ms) |m| {
+            if (check_derived) {
+                if (is_type_derived_from(&c, a, m, n)) {
+                    a.push(&out, m)
+                } else if (is_type_derived_from(&c, a, n, m)) {
+                    a.push(&out, n)
+                }
+            } else if (c.relater.is_type_subtype_of(a, c.ts, m, n)) {
+                a.push(&out, m)
+            } else if (c.relater.is_type_subtype_of(a, c.ts, n, m)) {
+                a.push(&out, n)
+            }
+        }
+    }
+    const narrowed_type = c.ts.get_union_type(a, out[0..])
+    // If filtering produced a non-empty type, return that. Otherwise, pick the most specific of the two
+    // based on assignability, or as a last resort produce an intersection.
+    if (!tf.type_flags_has(c.ts.flags(narrowed_type), tf.TYPE_FLAGS_NEVER)) {
+        return narrowed_type
+    }
+    if (c.relater.is_type_subtype_of(a, c.ts, candidate, t)) {
+        return candidate
+    }
+    if (c.relater.is_type_assignable_to(a, c.ts, t, candidate)) {
+        return t
+    }
+    if (c.relater.is_type_assignable_to(a, c.ts, candidate, t)) {
+        return candidate
+    }
+    return c.ts.get_intersection_type(a, [_]types.TypeId{ t, candidate }[0..])
+}
+
+// Go: hasBaseType(source, target). Classes here have no base type links
+// yet, so a class derives only from itself.
+fn is_type_derived_from(inout c: ck.Checker, a: Allocator, source: types.TypeId, target: types.TypeId) bool {
+    if (c.ts.kind(source) == types.TYPE_KIND_UNION) {
+        const ms = type_constituents(&c, a, source)
+        defer a.free(ms)
+        var it_1194: i64 = 0
+        while (it_1194 < @len(ms)) {
+            const m = ms[it_1194]
+            it_1194 = it_1194 + 1
+            if (!is_type_derived_from(&c, a, m, target)) {
+                return false
+            }
+        }
+        return true
+    }
+    if (c.ts.kind(target) == types.TYPE_KIND_UNION) {
+        const ms = type_constituents(&c, a, target)
+        defer a.free(ms)
+        var it_1204: i64 = 0
+        while (it_1204 < @len(ms)) {
+            const m = ms[it_1204]
+            it_1204 = it_1204 + 1
+            if (is_type_derived_from(&c, a, source, m)) {
+                return true
+            }
+        }
+        return false
+    }
+    if (tf.type_flags_has(c.ts.flags(source), tf.TYPE_FLAGS_UNKNOWN)) {
+        return false
+    }
+    if (tf.type_flags_has(c.ts.flags(source), tf.TYPE_FLAGS_INSTANTIABLE_NON_PRIMITIVE)) {
+        var constraint = c.get_base_constraint_of_type(a, source)
+        if (constraint == types.TYPE_ID_NONE) {
+            constraint = c.ts.unknown_type
+        }
+        return is_type_derived_from(&c, a, constraint, target)
+    }
+    if (c.ts.kind(target) == types.TYPE_KIND_OBJECT and is_empty_object_type(c, target) and tf.object_flags_has(c.ts.object_flags(target), tf.OBJECT_FLAGS_ANONYMOUS)) {
+        return tf.type_flags_has(c.ts.flags(source), tf.TYPE_FLAGS_OBJECT | tf.TYPE_FLAGS_NON_PRIMITIVE)
+    }
+    return source == target or c.is_base_type_of(source, target)
+}
+
+fn narrow_type_by_in_keyword(inout c: ck.Checker, a: Allocator, f: ast.AstStore, t: types.TypeId, name: str, assume_true: bool) types.TypeId {
+    const ms = type_constituents(&c, a, t)
+    defer a.free(ms)
+    var is_known_property = false
+    for (ms) |m| {
+        if (is_type_presence_possible(&c, a, m, name, true)) {
+            is_known_property = true
+        }
+    }
+    if (is_known_property) {
+        // If the check is for a known property (i.e. a property declared in some constituent of
+        // the target type), we filter the target type by presence of absence of the property.
+        var args = filter_args(FILTER_PRESENCE_POSSIBLE, types.TYPE_ID_NONE, TYPE_FACTS_NONE)
+        args.name = name
+        args.flag = assume_true
+        return filter_type(&c, a, f, t, args)
+    }
+    // Go intersects with Record<name, unknown> when lib.d.ts provides Record.
+    return t
+}
+
+fn is_type_presence_possible(inout c: ck.Checker, a: Allocator, t: types.TypeId, prop_name: str, assume_true: bool) bool {
+    if (c.ts.kind(t) == types.TYPE_KIND_OBJECT) {
+        const obj = c.ts.objects[c.ts.data_idx(t)]
+        const props = c.ts.props_of(obj.props)
+        for (props) |p| {
+            if (p.name == prop_name) {
+                return p.is_optional or assume_true
+            }
+        }
+        const iis = c.ts.index_infos_of(obj.index_infos)
+        for (iis) |ii| {
+            if (tf.type_flags_has(c.ts.flags(ii.key_type), tf.TYPE_FLAGS_STRING)) {
+                return true
+            }
+        }
+        return !assume_true
+    }
+    if (c.get_property_type(a, t, prop_name) != types.TYPE_ID_NONE) {
+        return true
+    }
+    return !assume_true
+}
+
+fn get_type_at_switch_clause(inout c: ck.Checker, a: Allocator, f: ast.AstStore, fs: FlowState, flow: ast.FlowNodeId) types.TypeId {
+    const data = c.flows.switch_clause(flow)
+    const expr = ast_util.skip_parentheses(f, a, f.switch_statement(data.switch_statement).expression)
+    const antecedent = c.flows.get(flow).antecedent
+    var t = get_type_at_flow_node(&c, a, f, fs, antecedent)
+    if (is_matching_reference(&c, a, f, fs.reference, expr)) {
+        t = narrow_type_by_switch_on_discriminant(&c, a, f, t, data)
+    } else if (f.kind(expr) == kind_gen.KIND_TYPE_OF_EXPRESSION and is_matching_reference(&c, a, f, fs.reference, f.type_of_expression(expr).expression)) {
+        t = narrow_type_by_switch_on_type_of(&c, a, f, t, data)
+    } else if (f.kind(expr) == kind_gen.KIND_TRUE_KEYWORD) {
+        t = narrow_type_by_switch_on_true(&c, a, f, fs, t, data)
+    } else {
+        const access = get_discriminant_property_access(&c, a, f, fs, expr, t)
+        if (access != ast.NODE_ID_NONE) {
+            const prop_type = get_type_of_property_of_type(&c, a, f, t, get_accessed_property_name(f, access))
+            if (prop_type != types.TYPE_ID_NONE) {
+                const narrowed_prop_type = narrow_type_by_switch_on_discriminant(&c, a, f, prop_type, data)
+                t = narrow_type_by_discriminant(&c, a, f, t, access, narrowed_prop_type)
+            }
+        }
+    }
+    return t
+}
+
+fn get_switch_clause_types(inout c: ck.Checker, a: Allocator, f: ast.AstStore, switch_node: ast.NodeId) Buf(types.TypeId) {
+    var out: Buf(types.TypeId) = .empty
+    const clauses = f.node_list_nodes(f.case_block(f.switch_statement(switch_node).case_block).clauses)
+    for (clauses) |clause| {
+        if (f.kind(clause) == kind_gen.KIND_CASE_CLAUSE) {
+            a.push(&out, c.get_type_of_expression(a, f, f.case_or_default_clause(clause).expression))
+        } else {
+            a.push(&out, c.ts.never_type)
+        }
+    }
+    return out
+}
+
+fn narrow_type_by_switch_on_discriminant(inout c: ck.Checker, a: Allocator, f: ast.AstStore, t: types.TypeId, data: fl.FlowSwitchClauseData) types.TypeId {
+    // We only narrow if all case expressions specify
+    // values with unit types, except for the case where
+    // `type` is unknown. In this instance we map object
+    // types to the nonPrimitive type and narrow with that.
+    const switch_types = get_switch_clause_types(&c, a, f, data.switch_statement)
+    defer a.free(switch_types)
+    if (@len(switch_types) == 0) {
+        return t
+    }
+    const start = @as(i64, data.clause_start)
+    const end = @as(i64, data.clause_end)
+    var clause_types: Buf(types.TypeId) = .empty
+    defer a.free(clause_types)
+    var has_default_clause = start == end
+    var i = start
+    while (i < end) {
+        a.push(&clause_types, switch_types[i])
+        if (switch_types[i] == c.ts.never_type) {
+            has_default_clause = true
+        }
+        i = i + 1
+    }
+    if (tf.type_flags_has(c.ts.flags(t), tf.TYPE_FLAGS_UNKNOWN) and !has_default_clause) {
+        return c.ts.get_union_type(a, clause_types[0..])
+    }
+    const discriminant_type = c.ts.get_union_type(a, clause_types[0..])
+    var case_type = c.ts.never_type
+    if (!tf.type_flags_has(c.ts.flags(discriminant_type), tf.TYPE_FLAGS_NEVER)) {
+        const filtered = filter_type(&c, a, f, t, filter_args(FILTER_COMPARABLE, discriminant_type, TYPE_FACTS_NONE))
+        case_type = replace_primitives_with_literals(&c, a, filtered, discriminant_type)
+    }
+    if (!has_default_clause) {
+        return case_type
+    }
+    var args = filter_args(FILTER_NOT_SWITCH_CASE, types.TYPE_ID_NONE, TYPE_FACTS_NONE)
+    args.switch_node = data.switch_statement
+    const default_type = filter_type(&c, a, f, t, args)
+    if (tf.type_flags_has(c.ts.flags(case_type), tf.TYPE_FLAGS_NEVER)) {
+        return default_type
+    }
+    return c.ts.get_union_type(a, [_]types.TypeId{ case_type, default_type }[0..])
+}
+
+// The string literal of each case clause of a switch on typeof, "" for default;
+// has_witnesses is false when a case expression is not a string literal.
+fn get_switch_clause_type_of_witnesses(a: Allocator, f: ast.AstStore, switch_node: ast.NodeId, inout witnesses: Buf(str)) bool {
+    const clauses = f.node_list_nodes(f.case_block(f.switch_statement(switch_node).case_block).clauses)
+    for (clauses) |clause| {
+        var text = ""
+        if (f.kind(clause) == kind_gen.KIND_CASE_CLAUSE) {
+            const e = f.case_or_default_clause(clause).expression
+            if (!ast_util.is_string_literal_like(f, e)) {
+                return false
+            }
+            text = string_literal_text(f, e)
+            for (witnesses) |w| {
+                if (w == text) {
+                    text = ""
+                }
+            }
+        }
+        a.push(&witnesses, text)
+    }
+    return true
+}
+
+// Return the combined not-equal type facts for all cases except those between the start and end indices.
+fn get_not_equal_facts_from_typeof_switch(start: i64, end: i64, witnesses: []str) TypeFacts {
+    var facts = TYPE_FACTS_NONE
+    var i: i64 = 0
+    while (i < @len(witnesses)) {
+        if ((i < start or i >= end) and @len(witnesses[i]) != 0) {
+            facts = facts | typeof_ne_facts(witnesses[i])
+        }
+        i = i + 1
+    }
+    return facts
+}
+
+fn narrow_type_by_switch_on_type_of(inout c: ck.Checker, a: Allocator, f: ast.AstStore, t: types.TypeId, data: fl.FlowSwitchClauseData) types.TypeId {
+    var witnesses: Buf(str) = .empty
+    defer a.free(witnesses)
+    if (!get_switch_clause_type_of_witnesses(a, f, data.switch_statement, &witnesses)) {
+        return t
+    }
+    const clauses = f.node_list_nodes(f.case_block(f.switch_statement(data.switch_statement).case_block).clauses)
+    // Equal start and end denotes implicit fallthrough; undefined marks explicit default clause.
+    var default_index: i64 = -1
+    var ci: i64 = 0
+    while (ci < @len(clauses)) {
+        if (f.kind(clauses[ci]) == kind_gen.KIND_DEFAULT_CLAUSE and default_index < 0) {
+            default_index = ci
+        }
+        ci = ci + 1
+    }
+    const clause_start = @as(i64, data.clause_start)
+    const clause_end = @as(i64, data.clause_end)
+    const has_default_clause = clause_start == clause_end or (default_index >= clause_start and default_index < clause_end)
+    if (has_default_clause) {
+        // In the default clause we filter constituents down to those that are not-equal to all handled cases.
+        const not_equal_facts = get_not_equal_facts_from_typeof_switch(clause_start, clause_end, witnesses[0..])
+        return filter_type(&c, a, f, t, filter_args(FILTER_HAS_ALL_FACTS, types.TYPE_ID_NONE, not_equal_facts))
+    }
+    // In the non-default cause we create a union of the type narrowed by each of the listed cases.
+    var narrowed: Buf(types.TypeId) = .empty
+    defer a.free(narrowed)
+    var i = clause_start
+    while (i < clause_end) {
+        if (@len(witnesses[i]) != 0) {
+            a.push(&narrowed, narrow_type_by_type_name(&c, a, f, t, witnesses[i]))
+        } else {
+            a.push(&narrowed, c.ts.never_type)
+        }
+        i = i + 1
+    }
+    return c.ts.get_union_type(a, narrowed[0..])
+}
+
+fn narrow_type_by_switch_on_true(inout c: ck.Checker, a: Allocator, f: ast.AstStore, fs: FlowState, t: types.TypeId, data: fl.FlowSwitchClauseData) types.TypeId {
+    const clauses = f.node_list_nodes(f.case_block(f.switch_statement(data.switch_statement).case_block).clauses)
+    var default_index: i64 = -1
+    var ci: i64 = 0
+    while (ci < @len(clauses)) {
+        if (f.kind(clauses[ci]) == kind_gen.KIND_DEFAULT_CLAUSE and default_index < 0) {
+            default_index = ci
+        }
+        ci = ci + 1
+    }
+    const clause_start = @as(i64, data.clause_start)
+    const clause_end = @as(i64, data.clause_end)
+    const has_default_clause = clause_start == clause_end or (default_index >= clause_start and default_index < clause_end)
+    // First, narrow away all of the cases that preceded this set of cases.
+    var result = t
+    var i: i64 = 0
+    while (i < clause_start) {
+        if (f.kind(clauses[i]) == kind_gen.KIND_CASE_CLAUSE) {
+            result = narrow_type(&c, a, f, fs, result, f.case_or_default_clause(clauses[i]).expression, false)
+        }
+        i = i + 1
+    }
+    // If our current set has a default, then none the other cases were hit.
+    if (has_default_clause) {
+        i = clause_end
+        while (i < @len(clauses)) {
+            if (f.kind(clauses[i]) == kind_gen.KIND_CASE_CLAUSE) {
+                result = narrow_type(&c, a, f, fs, result, f.case_or_default_clause(clauses[i]).expression, false)
+            }
+            i = i + 1
+        }
+        return result
+    }
+    // Now, narrow based on the cases in this set.
+    var narrowed: Buf(types.TypeId) = .empty
+    defer a.free(narrowed)
+    i = clause_start
+    while (i < clause_end) {
+        if (f.kind(clauses[i]) == kind_gen.KIND_CASE_CLAUSE) {
+            a.push(&narrowed, narrow_type(&c, a, f, fs, result, f.case_or_default_clause(clauses[i]).expression, true))
+        }
+        i = i + 1
+    }
+    return c.ts.get_union_type(a, narrowed[0..])
+}
+
+fn get_type_at_flow_branch_label(inout c: ck.Checker, a: Allocator, f: ast.AstStore, fs: FlowState, antecedents: fl.FlowListId) types.TypeId {
+    var antecedent_types: Buf(types.TypeId) = .empty
+    defer a.free(antecedent_types)
+    var bypass_flow = fl.FLOW_NODE_ID_NONE
+    var list = antecedents
+    while (list != fl.FLOW_LIST_ID_NONE) {
+        const antecedent = c.flows.list(list).flow
+        list = c.flows.list(list).next
+        const an = c.flows.get(antecedent)
+        if (bypass_flow == fl.FLOW_NODE_ID_NONE and an.flags & fl.FLOW_FLAGS_SWITCH_CLAUSE != 0 and c.flows.switch_clause(antecedent).is_empty()) {
+            // The antecedent is the bypass branch of a potentially exhaustive switch statement.
+            bypass_flow = antecedent
+            continue
+        }
+        const flow_type = get_type_at_flow_node(&c, a, f, fs, antecedent)
+        // If the type at a particular antecedent path is the declared type and the
+        // reference is known to always be assigned (i.e. when declared and initial types
+        // are the same), there is no reason to process more antecedents since the only
+        // possible outcome is subtypes that will be removed in the final union type anyway.
+        if (flow_type == fs.declared_type and fs.declared_type == fs.initial_type) {
+            return flow_type
+        }
+        append_if_unique(a, &antecedent_types, flow_type)
+    }
+    if (bypass_flow != fl.FLOW_NODE_ID_NONE) {
+        const flow_type = get_type_at_flow_node(&c, a, f, fs, bypass_flow)
+        // If the bypass flow contributes a type we haven't seen yet and the switch statement
+        // isn't exhaustive, process the bypass flow type. Since exhaustiveness checks increase
+        // the risk of circularities, we only want to perform them when they make a difference.
+        if (!tf.type_flags_has(c.ts.flags(flow_type), tf.TYPE_FLAGS_NEVER) and !contains_type_id(antecedent_types[0..], flow_type)) {
+            if (flow_type == fs.declared_type and fs.declared_type == fs.initial_type) {
+                return flow_type
+            }
+            a.push(&antecedent_types, flow_type)
+        }
+    }
+    return get_union_or_evolving_array_type(&c, a, fs, antecedent_types[0..])
+}
+
+fn contains_type_id(ts_in: []types.TypeId, t: types.TypeId) bool {
+    for (ts_in) |x| {
+        if (x == t) {
+            return true
+        }
+    }
+    return false
+}
+
+fn append_if_unique(a: Allocator, inout out: Buf(types.TypeId), t: types.TypeId) void {
+    if (!contains_type_id(out[0..], t)) {
+        a.push(&out, t)
+    }
+}
+
+// At flow control branch or loop junctions, the union of the antecedent types
+// (Go also combines evolving array types here).
+fn get_union_or_evolving_array_type(inout c: ck.Checker, a: Allocator, fs: FlowState, ts_in: []types.TypeId) types.TypeId {
+    const result = c.ts.get_union_type(a, ts_in)
+    if (result != fs.declared_type and c.ts.kind(result) == types.TYPE_KIND_UNION and c.ts.kind(fs.declared_type) == types.TYPE_KIND_UNION and same_union_types(c, result, fs.declared_type)) {
+        return fs.declared_type
+    }
+    return result
+}
+
+fn same_union_types(c: ck.Checker, t1: types.TypeId, t2: types.TypeId) bool {
+    const m1 = c.ts.union_or_intersection_types(t1)
+    const m2 = c.ts.union_or_intersection_types(t2)
+    if (@len(m1) != @len(m2)) {
+        return false
+    }
+    var i: i64 = 0
+    while (i < @len(m1)) {
+        if (m1[i] != m2[i]) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn get_type_at_flow_loop_label(inout c: ck.Checker, a: Allocator, f: ast.AstStore, fs: FlowState, flow: ast.FlowNodeId) types.TypeId {
+    // If this flow loop junction and reference are already being processed, return
+    // the union of the types computed for each branch so far, marked as incomplete.
+    // It is possible to see an empty array in cases where loops are nested and the
+    // back edge of the outer loop reaches an inner loop that is already being analyzed.
+    // In such cases we restart the analysis of the inner loop, which will then see
+    // a non-empty in-process array for the outer loop and eventually terminate because
+    // the first antecedent of a loop junction is always the non-looping control flow
+    // path that leads to the top.
+    for (c.flow_loop_stack) |info| {
+        if (info.flow == flow and info.reference == fs.reference and info.types_len != 0) {
+            var so_far: Buf(types.TypeId) = .empty
+            defer a.free(so_far)
+            var k: i64 = 0
+            while (k < info.types_len) {
+                a.push(&so_far, c.flow_loop_types[info.types_start + k])
+                k = k + 1
+            }
+            return get_union_or_evolving_array_type(&c, a, fs, so_far[0..])
+        }
+    }
+    // Add the flow loop junction and reference to the in-process stack and analyze
+    // each antecedent code path.
+    var antecedent_types: Buf(types.TypeId) = .empty
+    defer a.free(antecedent_types)
+    var first = true
+    var list = c.flows.get(flow).antecedents
+    while (list != fl.FLOW_LIST_ID_NONE) {
+        const antecedent = c.flows.list(list).flow
+        list = c.flows.list(list).next
+        var flow_type = types.TYPE_ID_NONE
+        if (first) {
+            // The first antecedent of a loop junction is always the non-looping control
+            // flow path that leads to the top.
+            flow_type = get_type_at_flow_node(&c, a, f, fs, antecedent)
+            first = false
+        } else {
+            // All but the first antecedent are the looping control flow paths that lead
+            // back to the loop junction. We track these on the flow loop stack.
+            const start = @len(c.flow_loop_types)
+            for (antecedent_types) |at| {
+                a.push(&c.flow_loop_types, at)
+            }
+            a.push(&c.flow_loop_stack, FlowLoopInfo{
+                .flow = flow,
+                .reference = fs.reference,
+                .types_start = start,
+                .types_len = @len(antecedent_types),
+            })
+            flow_type = get_type_at_flow_node(&c, a, f, fs, antecedent)
+            _ = a.pop(&c.flow_loop_stack)
+            while (@len(c.flow_loop_types) > start) {
+                _ = a.pop(&c.flow_loop_types)
+            }
+        }
+        append_if_unique(a, &antecedent_types, flow_type)
+        // If the type at a particular antecedent path is the declared type there is no
+        // reason to process more antecedents since the only possible outcome is subtypes
+        // that will be removed in the final union type anyway.
+        if (flow_type == fs.declared_type) {
+            break
+        }
+    }
+    return get_union_or_evolving_array_type(&c, a, fs, antecedent_types[0..])
+}
+
+fn get_discriminant_property_access(inout c: ck.Checker, a: Allocator, f: ast.AstStore, fs: FlowState, expr: ast.NodeId, computed_type: types.TypeId) ast.NodeId {
+    // As long as the computed type is a subset of the declared type, we use the full declared type to detect
+    // a discriminant property. In cases where the computed type isn't a subset, e.g because of a preceding type
+    // predicate narrowing, we use the actual computed type.
+    const declared_is_union = c.ts.kind(fs.declared_type) == types.TYPE_KIND_UNION
+    if (declared_is_union or c.ts.kind(computed_type) == types.TYPE_KIND_UNION) {
+        const access = get_candidate_discriminant_property_access(&c, a, f, fs, expr)
+        if (access != ast.NODE_ID_NONE) {
+            const name = get_accessed_property_name(f, access)
+            if (@len(name) != 0) {
+                var t = computed_type
+                if (declared_is_union and is_type_subset_of(&c, a, computed_type, fs.declared_type)) {
+                    t = fs.declared_type
+                }
+                if (is_discriminant_property(&c, a, t, name)) {
+                    return access
+                }
+            }
+        }
+    }
+    return ast.NODE_ID_NONE
+}
+
+fn get_candidate_discriminant_property_access(inout c: ck.Checker, a: Allocator, f: ast.AstStore, fs: FlowState, expr: ast.NodeId) ast.NodeId {
+    if (ast_util.is_access_expression(f, expr)) {
+        // An access expression is a candidate if the reference matches the left hand expression.
+        if (is_matching_reference(&c, a, f, fs.reference, access_expression_of(f, expr))) {
+            return expr
+        }
+        return ast.NODE_ID_NONE
+    }
+    if (f.kind(expr) == kind_gen.KIND_IDENTIFIER) {
+        // Given 'const x = obj.kind', allow 'x' as an alias for 'obj.kind'
+        const symbol = c.get_resolved_symbol(a, f, expr)
+        if (symbol != sym.SYMBOL_ID_NONE and c.is_constant_variable(f, symbol)) {
+            const declaration = c.symbols.value_declaration(symbol)
+            if (declaration != ast.NODE_ID_NONE and f.kind(declaration) == kind_gen.KIND_VARIABLE_DECLARATION) {
+                const vd = f.variable_declaration(declaration)
+                if (vd.type_ == ast.NODE_ID_NONE and vd.initializer != ast.NODE_ID_NONE) {
+                    const initializer = ast_util.skip_parentheses(f, a, vd.initializer)
+                    if (ast_util.is_access_expression(f, initializer) and is_matching_reference(&c, a, f, fs.reference, access_expression_of(f, initializer))) {
+                        return initializer
+                    }
+                }
+            }
+        }
+    }
+    return ast.NODE_ID_NONE
+}
+
+// A property is a discriminant of a union when its types differ between the
+// constituents and some constituent gives it a unit (literal) type.
+fn is_discriminant_property(inout c: ck.Checker, a: Allocator, t: types.TypeId, name: str) bool {
+    if (c.ts.kind(t) != types.TYPE_KIND_UNION) {
+        return false
+    }
+    const ms = type_constituents(&c, a, t)
+    defer a.free(ms)
+    var prop_types: Buf(types.TypeId) = .empty
+    defer a.free(prop_types)
+    for (ms) |m| {
+        if (tf.type_flags_has(c.ts.flags(m), tf.TYPE_FLAGS_NULLABLE)) {
+            continue
+        }
+        const pt = c.get_property_type(a, m, name)
+        if (pt != types.TYPE_ID_NONE) {
+            a.push(&prop_types, pt)
+        }
+    }
+    if (@len(prop_types) == 0) {
+        return false
+    }
+    var has_literal_part = false
+    var has_non_uniform_type = false
+    var it_1693: i64 = 0
+    while (it_1693 < @len(prop_types)) {
+        const pt = prop_types[it_1693]
+        it_1693 = it_1693 + 1
+        if (pt != prop_types[0]) {
+            has_non_uniform_type = true
+        }
+        if (some_type_has_flags(&c, a, pt, tf.TYPE_FLAGS_UNIT)) {
+            has_literal_part = true
+        }
+        if (c.is_generic_type(a, pt)) {
+            return false
+        }
+    }
+    return has_literal_part and has_non_uniform_type
+}
+
+fn replace_primitives_with_literals(inout c: ck.Checker, a: Allocator, type_with_primitives: types.TypeId, type_with_literals: types.TypeId) types.TypeId {
+    if (!some_type_has_flags(&c, a, type_with_primitives, tf.TYPE_FLAGS_STRING | tf.TYPE_FLAGS_NUMBER | tf.TYPE_FLAGS_BIG_INT) or
+        !some_type_has_flags(&c, a, type_with_literals, tf.TYPE_FLAGS_STRING_LITERAL | tf.TYPE_FLAGS_NUMBER_LITERAL | tf.TYPE_FLAGS_BIG_INT_LITERAL)) {
+        return type_with_primitives
+    }
+    const ms = type_constituents(&c, a, type_with_primitives)
+    defer a.free(ms)
+    const lits = type_constituents(&c, a, type_with_literals)
+    defer a.free(lits)
+    var out: Buf(types.TypeId) = .empty
+    defer a.free(out)
+    for (ms) |m| {
+        const mfl = c.ts.flags(m)
+        var kinds = tf.TYPE_FLAGS_NONE
+        if (tf.type_flags_has(mfl, tf.TYPE_FLAGS_STRING)) {
+            kinds = tf.TYPE_FLAGS_STRING | tf.TYPE_FLAGS_STRING_LITERAL
+        } else if (tf.type_flags_has(mfl, tf.TYPE_FLAGS_NUMBER)) {
+            kinds = tf.TYPE_FLAGS_NUMBER | tf.TYPE_FLAGS_NUMBER_LITERAL
+        } else if (tf.type_flags_has(mfl, tf.TYPE_FLAGS_BIG_INT)) {
+            kinds = tf.TYPE_FLAGS_BIG_INT | tf.TYPE_FLAGS_BIG_INT_LITERAL
+        }
+        if (kinds == tf.TYPE_FLAGS_NONE) {
+            a.push(&out, m)
+            continue
+        }
+        for (lits) |l| {
+            if (tf.type_flags_has(c.ts.flags(l), kinds)) {
+                a.push(&out, l)
+            }
+        }
+    }
+    return c.ts.get_union_type(a, out[0..])
+}
+
+fn access_expression_of(f: ast.AstStore, node: ast.NodeId) ast.NodeId {
+    if (f.kind(node) == kind_gen.KIND_PROPERTY_ACCESS_EXPRESSION) {
+        return f.property_access_expression(node).expression
+    }
+    return f.element_access_expression(node).expression
+}
+
+fn string_literal_text(f: ast.AstStore, node: ast.NodeId) str {
+    if (f.kind(node) == kind_gen.KIND_STRING_LITERAL) {
+        return f.string_literal(node).text
+    }
+    if (f.kind(node) == kind_gen.KIND_NO_SUBSTITUTION_TEMPLATE_LITERAL) {
+        return f.no_substitution_template_literal(node).text
+    }
+    return ""
+}
+
+// The name an access expression reads ("" when it is not a literal name).
+fn get_accessed_property_name(f: ast.AstStore, access: ast.NodeId) str {
+    if (f.kind(access) == kind_gen.KIND_PROPERTY_ACCESS_EXPRESSION) {
+        const name = f.property_access_expression(access).name
+        if (f.kind(name) == kind_gen.KIND_IDENTIFIER) {
+            return f.identifier(name).text
+        }
+        return ""
+    }
+    if (f.kind(access) == kind_gen.KIND_ELEMENT_ACCESS_EXPRESSION) {
+        const arg = skip_outer_parentheses(f, f.element_access_expression(access).argument_expression)
+        if (ast_util.is_string_literal_like(f, arg)) {
+            return string_literal_text(f, arg)
+        }
+        if (f.kind(arg) == kind_gen.KIND_NUMERIC_LITERAL) {
+            return f.numeric_literal(arg).text
+        }
+    }
+    return ""
+}
+
+fn skip_outer_parentheses(f: ast.AstStore, node_in: ast.NodeId) ast.NodeId {
+    var node = node_in
+    while (f.kind(node) == kind_gen.KIND_PARENTHESIZED_EXPRESSION) {
+        node = f.parenthesized_expression(node).expression
+    }
+    return node
+}
+
+fn get_reference_candidate(f: ast.AstStore, node: ast.NodeId) ast.NodeId {
+    switch (f.kind(node)) {
+        kind_gen.KIND_PARENTHESIZED_EXPRESSION => {
+            return get_reference_candidate(f, f.parenthesized_expression(node).expression)
+        }
+        kind_gen.KIND_BINARY_EXPRESSION => {
+            const be = f.binary_expression(node)
+            switch (f.kind(be.operator_token)) {
+                kind_gen.KIND_EQUALS_TOKEN, kind_gen.KIND_BAR_BAR_EQUALS_TOKEN, kind_gen.KIND_AMPERSAND_AMPERSAND_EQUALS_TOKEN, kind_gen.KIND_QUESTION_QUESTION_EQUALS_TOKEN => {
+                    return get_reference_candidate(f, be.left)
+                }
+                kind_gen.KIND_COMMA_TOKEN => {
+                    return get_reference_candidate(f, be.right)
+                }
+                else => {}
+            }
+        }
+        else => {}
+    }
+    return node
+}
+
+fn is_assignment_operator(op: kind_gen.Kind) bool {
+    return kind_gen.KIND_FIRST_ASSIGNMENT <= op and op <= kind_gen.KIND_LAST_ASSIGNMENT
+}
+
+fn is_matching_reference(inout c: ck.Checker, a: Allocator, f: ast.AstStore, source: ast.NodeId, target: ast.NodeId) bool {
+    if (source == ast.NODE_ID_NONE or target == ast.NODE_ID_NONE) {
+        return false
+    }
+    switch (f.kind(target)) {
+        kind_gen.KIND_PARENTHESIZED_EXPRESSION => {
+            return is_matching_reference(&c, a, f, source, f.parenthesized_expression(target).expression)
+        }
+        kind_gen.KIND_NON_NULL_EXPRESSION => {
+            return is_matching_reference(&c, a, f, source, f.non_null_expression(target).expression)
+        }
+        kind_gen.KIND_BINARY_EXPRESSION => {
+            const be = f.binary_expression(target)
+            const op = f.kind(be.operator_token)
+            return is_assignment_operator(op) and is_matching_reference(&c, a, f, source, be.left) or
+                op == kind_gen.KIND_COMMA_TOKEN and is_matching_reference(&c, a, f, source, be.right)
+        }
+        else => {}
+    }
+    switch (f.kind(source)) {
+        kind_gen.KIND_IDENTIFIER => {
+            if (f.kind(target) == kind_gen.KIND_IDENTIFIER) {
+                const s = c.get_resolved_symbol(a, f, source)
+                return s != sym.SYMBOL_ID_NONE and s == c.get_resolved_symbol(a, f, target)
+            }
+            if (f.kind(target) == kind_gen.KIND_VARIABLE_DECLARATION or f.kind(target) == kind_gen.KIND_BINDING_ELEMENT) {
+                const s = c.get_resolved_symbol(a, f, source)
+                return s != sym.SYMBOL_ID_NONE and c.get_export_symbol_of_value_symbol_if_exported(s) == c.get_symbol_of_declaration(f, target)
+            }
+            return false
+        }
+        kind_gen.KIND_THIS_KEYWORD => {
+            return f.kind(target) == kind_gen.KIND_THIS_KEYWORD
+        }
+        kind_gen.KIND_SUPER_KEYWORD => {
+            return f.kind(target) == kind_gen.KIND_SUPER_KEYWORD
+        }
+        kind_gen.KIND_NON_NULL_EXPRESSION => {
+            return is_matching_reference(&c, a, f, f.non_null_expression(source).expression, target)
+        }
+        kind_gen.KIND_PARENTHESIZED_EXPRESSION => {
+            return is_matching_reference(&c, a, f, f.parenthesized_expression(source).expression, target)
+        }
+        kind_gen.KIND_SATISFIES_EXPRESSION => {
+            return is_matching_reference(&c, a, f, f.satisfies_expression(source).expression, target)
+        }
+        kind_gen.KIND_PROPERTY_ACCESS_EXPRESSION, kind_gen.KIND_ELEMENT_ACCESS_EXPRESSION => {
+            const source_property_name = get_accessed_property_name(f, source)
+            if (@len(source_property_name) != 0 and ast_util.is_access_expression(f, target)) {
+                const target_property_name = get_accessed_property_name(f, target)
+                if (@len(target_property_name) != 0) {
+                    return target_property_name == source_property_name and is_matching_reference(&c, a, f, access_expression_of(f, source), access_expression_of(f, target))
+                }
+            }
+            return false
+        }
+        kind_gen.KIND_BINARY_EXPRESSION => {
+            const be = f.binary_expression(source)
+            return f.kind(be.operator_token) == kind_gen.KIND_COMMA_TOKEN and is_matching_reference(&c, a, f, be.right, target)
+        }
+        else => {}
+    }
+    return false
+}
+
+fn contains_matching_reference(inout c: ck.Checker, a: Allocator, f: ast.AstStore, source_in: ast.NodeId, target: ast.NodeId) bool {
+    var source = source_in
+    while (ast_util.is_access_expression(f, source)) {
+        source = access_expression_of(f, source)
+        if (is_matching_reference(&c, a, f, source, target)) {
+            return true
+        }
+    }
+    return false
+}
+
+fn optional_chain_contains_reference(inout c: ck.Checker, a: Allocator, f: ast.AstStore, source_in: ast.NodeId, target: ast.NodeId) bool {
+    var source = source_in
+    while (ast_util.is_optional_chain(f, source)) {
+        source = access_expression_of_any(f, source)
+        if (is_matching_reference(&c, a, f, source, target)) {
+            return true
+        }
+    }
+    return false
+}
+
+fn access_expression_of_any(f: ast.AstStore, node: ast.NodeId) ast.NodeId {
+    switch (f.kind(node)) {
+        kind_gen.KIND_PROPERTY_ACCESS_EXPRESSION => { return f.property_access_expression(node).expression }
+        kind_gen.KIND_ELEMENT_ACCESS_EXPRESSION => { return f.element_access_expression(node).expression }
+        kind_gen.KIND_CALL_EXPRESSION => { return f.call_expression(node).expression }
+        kind_gen.KIND_NON_NULL_EXPRESSION => { return f.non_null_expression(node).expression }
+        else => { return ast.NODE_ID_NONE }
+    }
+}
+
+// The innermost function, module block, source file or property declaration
+// whose control flow node starts the analysis of node.
+fn get_control_flow_container(a: Allocator, f: ast.AstStore, node: ast.NodeId) ast.NodeId {
+    var n = f.parent(node)
+    while (n != ast.NODE_ID_NONE) {
+        const k = f.kind(n)
+        if (ast_util.is_function_like(f, n) and ast_util.get_immediately_invoked_function_expression(f, a, n) == ast.NODE_ID_NONE) {
+            return n
+        }
+        if (k == kind_gen.KIND_MODULE_BLOCK or k == kind_gen.KIND_SOURCE_FILE or k == kind_gen.KIND_PROPERTY_DECLARATION) {
+            return n
+        }
+        n = f.parent(n)
+    }
+    return ast.NODE_ID_NONE
+}
+
+fn is_function_expression_or_arrow_function(f: ast.AstStore, n: ast.NodeId) bool {
+    return f.kind(n) == kind_gen.KIND_FUNCTION_EXPRESSION or f.kind(n) == kind_gen.KIND_ARROW_FUNCTION
+}

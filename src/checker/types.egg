@@ -34,6 +34,10 @@ const TYPE_KIND_ARRAY: TypeKind = 8
 const TYPE_KIND_TUPLE: TypeKind = 9
 const TYPE_KIND_UNION: TypeKind = 10
 const TYPE_KIND_INTERSECTION: TypeKind = 11
+const TYPE_KIND_INDEX: TypeKind = 12
+const TYPE_KIND_INDEXED_ACCESS: TypeKind = 13
+const TYPE_KIND_CONDITIONAL: TypeKind = 14
+const TYPE_KIND_MAPPED: TypeKind = 15
 
 const PropertyInfo = struct {
     name: str
@@ -68,6 +72,7 @@ const TypeHeader = struct {
     object_flags: tf.ObjectFlags
     kind: TypeKind
     data_idx: u32
+    alias: u32 // index into TypeStore.aliases (0 if none)
 }
 
 const IntrinsicData = struct {
@@ -127,6 +132,45 @@ const UnionOrIntersectionData = struct {
     types: Span // into type_id_pool
 }
 
+// keyof T for a generic T (resolved eagerly otherwise).
+const IndexTypeData = struct {
+    target: TypeId
+}
+
+// T[K] with a generic object or index type (resolved eagerly otherwise).
+const IndexedAccessTypeData = struct {
+    object_type: TypeId
+    index_type: TypeId
+}
+
+// T extends U ? X : Y with a generic check or extends type.
+const ConditionalTypeData = struct {
+    check_type: TypeId
+    extends_type: TypeId
+    true_type: TypeId
+    false_type: TypeId
+    infer_type_params: Span // into type_id_pool
+    is_distributive: bool
+}
+
+// { [P in K]: X } with a generic constraint type K.
+const MappedTypeData = struct {
+    type_parameter: TypeId
+    constraint_type: TypeId
+    template_type: TypeId
+    modifiers_type: TypeId // the T of a homomorphic { [P in keyof T]: X }, else TYPE_ID_NONE
+    readonly_modifier: i8 // 1 for readonly/+readonly, -1 for -readonly, 0 for none
+    optional_modifier: i8 // 1 for ?/+?, -1 for -?, 0 for none
+}
+
+// The name a type is written as: a type alias (with its type arguments), or the
+// origin of a union, as in `keyof Person`.
+const AliasData = struct {
+    name: str
+    type_args: Span // into type_id_pool
+    is_origin: bool // name is an origin such as `keyof Person`, not an identifier
+}
+
 const TypeStore = struct {
     headers: Buf(TypeHeader)
     intrinsics: Buf(IntrinsicData)
@@ -140,6 +184,11 @@ const TypeStore = struct {
     arrays: Buf(ArrayTypeData)
     tuples: Buf(TupleTypeData)
     unions_intersections: Buf(UnionOrIntersectionData)
+    index_types: Buf(IndexTypeData)
+    indexed_accesses: Buf(IndexedAccessTypeData)
+    conditionals: Buf(ConditionalTypeData)
+    mappeds: Buf(MappedTypeData)
+    aliases: Buf(AliasData)
 
     signatures: Buf(SignatureData)
     type_id_pool: Buf(TypeId)
@@ -185,6 +234,11 @@ const TypeStore = struct {
         a.free(self.arrays)
         a.free(self.tuples)
         a.free(self.unions_intersections)
+        a.free(self.index_types)
+        a.free(self.indexed_accesses)
+        a.free(self.conditionals)
+        a.free(self.mappeds)
+        a.free(self.aliases)
         a.free(self.signatures)
         a.free(self.type_id_pool)
         a.free(self.sig_id_pool)
@@ -204,8 +258,93 @@ const TypeStore = struct {
             .object_flags = object_flags,
             .kind = kind,
             .data_idx = data_idx,
+            .alias = 0,
         })
         return id
+    }
+
+    fn alias(self: TypeStore, id: TypeId) u32 {
+        if (id == TYPE_ID_NONE) {
+            return 0
+        }
+        return self.headers[@as(i64, @as(u32, id))].alias
+    }
+
+    // A copy of id that is written as name<type_args>; it shares id's data.
+    fn with_alias(inout self: TypeStore, a: Allocator, id: TypeId, name: str, type_args: []TypeId) TypeId {
+        return self.with_alias_data(a, id, name, type_args, false)
+    }
+
+    // A copy of id written as its origin, such as `keyof Person`.
+    fn with_origin(inout self: TypeStore, a: Allocator, id: TypeId, origin: str) TypeId {
+        return self.with_alias_data(a, id, origin, [_]TypeId{ TYPE_ID_NONE }[0..0], true)
+    }
+
+    fn with_alias_data(inout self: TypeStore, a: Allocator, id: TypeId, name: str, type_args: []TypeId, is_origin: bool) TypeId {
+        const h = self.headers[@as(i64, @as(u32, id))]
+        const ta_span = self.push_type_ids(a, type_args)
+        const al = @as(u32, @len(self.aliases))
+        a.push(&self.aliases, AliasData{ .name = name, .type_args = ta_span, .is_origin = is_origin })
+        const nid = @as(TypeId, @as(u32, @len(self.headers)))
+        a.push(&self.headers, TypeHeader{
+            .flags = h.flags,
+            .object_flags = h.object_flags,
+            .kind = h.kind,
+            .data_idx = h.data_idx,
+            .alias = al,
+        })
+        return nid
+    }
+
+    fn get_index_type_deferred(inout self: TypeStore, a: Allocator, target: TypeId) TypeId {
+        var i: i64 = 1
+        while (i < @len(self.headers)) {
+            const h = self.headers[i]
+            if (h.kind == TYPE_KIND_INDEX and h.alias == 0 and self.index_types[@as(i64, h.data_idx)].target == target) {
+                return @as(TypeId, @as(u32, i))
+            }
+            i = i + 1
+        }
+        const idx = @as(u32, @len(self.index_types))
+        a.push(&self.index_types, IndexTypeData{ .target = target })
+        return self.alloc_header(a, tf.TYPE_FLAGS_INDEX, tf.OBJECT_FLAGS_NONE, TYPE_KIND_INDEX, idx)
+    }
+
+    fn get_indexed_access_type_deferred(inout self: TypeStore, a: Allocator, object_type: TypeId, index_type: TypeId) TypeId {
+        var i: i64 = 1
+        while (i < @len(self.headers)) {
+            const h = self.headers[i]
+            if (h.kind == TYPE_KIND_INDEXED_ACCESS and h.alias == 0) {
+                const d = self.indexed_accesses[@as(i64, h.data_idx)]
+                if (d.object_type == object_type and d.index_type == index_type) {
+                    return @as(TypeId, @as(u32, i))
+                }
+            }
+            i = i + 1
+        }
+        const idx = @as(u32, @len(self.indexed_accesses))
+        a.push(&self.indexed_accesses, IndexedAccessTypeData{ .object_type = object_type, .index_type = index_type })
+        return self.alloc_header(a, tf.TYPE_FLAGS_INDEXED_ACCESS, tf.OBJECT_FLAGS_NONE, TYPE_KIND_INDEXED_ACCESS, idx)
+    }
+
+    fn new_conditional_type(inout self: TypeStore, a: Allocator, check_type: TypeId, extends_type: TypeId, true_type: TypeId, false_type: TypeId, infer_type_params: []TypeId, is_distributive: bool) TypeId {
+        const sp = self.push_type_ids(a, infer_type_params)
+        const idx = @as(u32, @len(self.conditionals))
+        a.push(&self.conditionals, ConditionalTypeData{
+            .check_type = check_type,
+            .extends_type = extends_type,
+            .true_type = true_type,
+            .false_type = false_type,
+            .infer_type_params = sp,
+            .is_distributive = is_distributive,
+        })
+        return self.alloc_header(a, tf.TYPE_FLAGS_CONDITIONAL, tf.OBJECT_FLAGS_NONE, TYPE_KIND_CONDITIONAL, idx)
+    }
+
+    fn new_mapped_type(inout self: TypeStore, a: Allocator, d: MappedTypeData) TypeId {
+        const idx = @as(u32, @len(self.mappeds))
+        a.push(&self.mappeds, d)
+        return self.alloc_header(a, tf.TYPE_FLAGS_OBJECT, tf.OBJECT_FLAGS_MAPPED, TYPE_KIND_MAPPED, idx)
     }
 
     fn flags(self: TypeStore, id: TypeId) tf.TypeFlags {
@@ -872,6 +1011,11 @@ fn new_type_store(a: Allocator) TypeStore {
         .arrays = .empty,
         .tuples = .empty,
         .unions_intersections = .empty,
+        .index_types = .empty,
+        .indexed_accesses = .empty,
+        .conditionals = .empty,
+        .mappeds = .empty,
+        .aliases = .empty,
         .signatures = .empty,
         .type_id_pool = .empty,
         .sig_id_pool = .empty,
@@ -900,7 +1044,8 @@ fn new_type_store(a: Allocator) TypeStore {
         .interned_bigints = .empty,
     }
     // Slot 0 is sentinel TYPE_ID_NONE / SIGNATURE_ID_NONE
-    a.push(&ts.headers, TypeHeader{ .flags = tf.TYPE_FLAGS_NONE, .object_flags = tf.OBJECT_FLAGS_NONE, .kind = TYPE_KIND_INTRINSIC, .data_idx = 0 })
+    a.push(&ts.headers, TypeHeader{ .flags = tf.TYPE_FLAGS_NONE, .object_flags = tf.OBJECT_FLAGS_NONE, .kind = TYPE_KIND_INTRINSIC, .data_idx = 0, .alias = 0 })
+    a.push(&ts.aliases, AliasData{ .name = "", .type_args = empty_span(), .is_origin = false })
     a.push(&ts.signatures, SignatureData{ .kind = tf.SIGNATURE_KIND_CALL, .type_params = empty_span(), .params = empty_span(), .return_type = TYPE_ID_NONE })
 
     ts.any_type = ts.new_intrinsic(a, tf.TYPE_FLAGS_ANY, "any", false)
@@ -959,7 +1104,19 @@ fn is_single_call_or_construct_function(ts: TypeStore, id: TypeId) bool {
     return (obj.call_sigs.len == 1 and obj.construct_sigs.len == 0) or (obj.call_sigs.len == 0 and obj.construct_sigs.len == 1)
 }
 
+fn is_unaliased_conditional(ts: TypeStore, id: TypeId) bool {
+    return id != TYPE_ID_NONE and ts.kind(id) == TYPE_KIND_CONDITIONAL and ts.alias(id) == 0
+}
+
 fn needs_parens_in_array(ts: TypeStore, id: TypeId) bool {
+    const al = ts.alias(id)
+    if (al != 0) {
+        // `keyof Person` needs parentheses as an element type; an alias name does not.
+        return ts.aliases[@as(i64, al)].is_origin
+    }
+    if (is_unaliased_conditional(ts, id)) {
+        return true
+    }
     const fl = ts.flags(id)
     if (tf.type_flags_has(fl, tf.TYPE_FLAGS_BOOLEAN)) {
         return false
@@ -1023,7 +1180,7 @@ fn append_escaped_string(a: Allocator, inout out: Buf(u8), s: str) void {
     a.push(&out, '"')
 }
 
-fn write_signature(a: Allocator, ts: TypeStore, sig_id: SignatureId, arrow_style: bool, inout out: Buf(u8)) void {
+fn write_signature(a: Allocator, ts: TypeStore, sig_id: SignatureId, arrow_style: bool, infer: []TypeId, inout out: Buf(u8)) void {
     const sig = ts.signature(sig_id)
     if (sig.kind == tf.SIGNATURE_KIND_CONSTRUCT) {
         a.append_str(&out, "new ")
@@ -1042,14 +1199,14 @@ fn write_signature(a: Allocator, ts: TypeStore, sig_id: SignatureId, arrow_style
                 a.append_str(&out, tp.name)
                 if (tp.constraint != TYPE_ID_NONE) {
                     a.append_str(&out, " extends ")
-                    write_type(a, ts, tp.constraint, &out)
+                    write_type_in(a, ts, tp.constraint, infer, &out)
                 }
                 if (tp.default_type != TYPE_ID_NONE) {
                     a.append_str(&out, " = ")
-                    write_type(a, ts, tp.default_type, &out)
+                    write_type_in(a, ts, tp.default_type, infer, &out)
                 }
             } else {
-                write_type(a, ts, tp_id, &out)
+                write_type_in(a, ts, tp_id, infer, &out)
             }
             i = i + 1
         }
@@ -1071,7 +1228,7 @@ fn write_signature(a: Allocator, ts: TypeStore, sig_id: SignatureId, arrow_style
             a.push(&out, '?')
         }
         a.append_str(&out, ": ")
-        write_type(a, ts, p.type_id, &out)
+        write_type_in(a, ts, p.type_id, infer, &out)
         i = i + 1
     }
     a.push(&out, ')')
@@ -1080,12 +1237,36 @@ fn write_signature(a: Allocator, ts: TypeStore, sig_id: SignatureId, arrow_style
     } else {
         a.append_str(&out, ": ")
     }
-    write_type(a, ts, sig.return_type, &out)
+    write_type_in(a, ts, sig.return_type, infer, &out)
 }
 
 fn write_type(a: Allocator, ts: TypeStore, id: TypeId, inout out: Buf(u8)) void {
+    write_type_in(a, ts, id, [_]TypeId{ TYPE_ID_NONE }[0..0], &out)
+}
+
+// infer lists the `infer X` type parameters of the extends type being written.
+fn write_type_in(a: Allocator, ts: TypeStore, id: TypeId, infer: []TypeId, inout out: Buf(u8)) void {
     if (id == TYPE_ID_NONE) {
         a.append_str(&out, "any")
+        return
+    }
+    const al = ts.alias(id)
+    if (al != 0) {
+        const ad = ts.aliases[@as(i64, al)]
+        a.append_str(&out, ad.name)
+        const targs = ts.type_ids_of(ad.type_args)
+        if (@len(targs) > 0) {
+            a.push(&out, '<')
+            var i: i64 = 0
+            while (i < @len(targs)) {
+                if (i > 0) {
+                    a.append_str(&out, ", ")
+                }
+                write_type_in(a, ts, targs[i], infer, &out)
+                i = i + 1
+            }
+            a.push(&out, '>')
+        }
         return
     }
     const fl = ts.flags(id)
@@ -1121,6 +1302,11 @@ fn write_type(a: Allocator, ts: TypeStore, id: TypeId, inout out: Buf(u8)) void 
             a.append_str(&out, "unique symbol")
         }
         TYPE_KIND_TYPE_PARAMETER => {
+            for (infer) |itp| {
+                if (itp == id) {
+                    a.append_str(&out, "infer ")
+                }
+            }
             a.append_str(&out, ts.type_params[ts.data_idx(id)].name)
         }
         TYPE_KIND_ARRAY => {
@@ -1132,7 +1318,7 @@ fn write_type(a: Allocator, ts: TypeStore, id: TypeId, inout out: Buf(u8)) void 
             if (parens) {
                 a.push(&out, '(')
             }
-            write_type(a, ts, arr.element_type, &out)
+            write_type_in(a, ts, arr.element_type, infer, &out)
             if (parens) {
                 a.push(&out, ')')
             }
@@ -1161,7 +1347,7 @@ fn write_type(a: Allocator, ts: TypeStore, id: TypeId, inout out: Buf(u8)) void 
                 if (parens) {
                     a.push(&out, '(')
                 }
-                write_type(a, ts, elems[i], &out)
+                write_type_in(a, ts, elems[i], infer, &out)
                 if (parens) {
                     a.push(&out, ')')
                 }
@@ -1186,7 +1372,7 @@ fn write_type(a: Allocator, ts: TypeStore, id: TypeId, inout out: Buf(u8)) void 
                         if (i > 0) {
                             a.append_str(&out, ", ")
                         }
-                        write_type(a, ts, targs[i], &out)
+                        write_type_in(a, ts, targs[i], infer, &out)
                         i = i + 1
                     }
                     a.push(&out, '>')
@@ -1196,10 +1382,10 @@ fn write_type(a: Allocator, ts: TypeStore, id: TypeId, inout out: Buf(u8)) void 
             if (is_single_call_or_construct_function(ts, id)) {
                 const cs = ts.sig_ids_of(obj.call_sigs)
                 if (@len(cs) == 1) {
-                    write_signature(a, ts, cs[0], true, &out)
+                    write_signature(a, ts, cs[0], true, infer, &out)
                 } else {
                     const ks = ts.sig_ids_of(obj.construct_sigs)
-                    write_signature(a, ts, ks[0], true, &out)
+                    write_signature(a, ts, ks[0], true, infer, &out)
                 }
                 return
             }
@@ -1217,7 +1403,7 @@ fn write_type(a: Allocator, ts: TypeStore, id: TypeId, inout out: Buf(u8)) void 
             while (i < @len(cs)) {
                 if (!first) { a.push(&out, ' ') }
                 first = false
-                write_signature(a, ts, cs[i], false, &out)
+                write_signature(a, ts, cs[i], false, infer, &out)
                 a.push(&out, ';')
                 i = i + 1
             }
@@ -1225,7 +1411,7 @@ fn write_type(a: Allocator, ts: TypeStore, id: TypeId, inout out: Buf(u8)) void 
             while (i < @len(ks)) {
                 if (!first) { a.push(&out, ' ') }
                 first = false
-                write_signature(a, ts, ks[i], false, &out)
+                write_signature(a, ts, ks[i], false, infer, &out)
                 a.push(&out, ';')
                 i = i + 1
             }
@@ -1241,9 +1427,9 @@ fn write_type(a: Allocator, ts: TypeStore, id: TypeId, inout out: Buf(u8)) void 
                 a.push(&out, '[')
                 a.append_str(&out, pname)
                 a.append_str(&out, ": ")
-                write_type(a, ts, ii.key_type, &out)
+                write_type_in(a, ts, ii.key_type, infer, &out)
                 a.append_str(&out, "]: ")
-                write_type(a, ts, ii.value_type, &out)
+                write_type_in(a, ts, ii.value_type, infer, &out)
                 a.push(&out, ';')
                 i = i + 1
             }
@@ -1260,7 +1446,7 @@ fn write_type(a: Allocator, ts: TypeStore, id: TypeId, inout out: Buf(u8)) void 
                     a.push(&out, '?')
                 }
                 a.append_str(&out, ": ")
-                write_type(a, ts, p.type_id, &out)
+                write_type_in(a, ts, p.type_id, infer, &out)
                 a.push(&out, ';')
                 i = i + 1
             }
@@ -1284,9 +1470,9 @@ fn write_type(a: Allocator, ts: TypeStore, id: TypeId, inout out: Buf(u8)) void 
                     if (emitted > 0) {
                         a.append_str(&out, " | ")
                     }
-                    const parens = is_single_call_or_construct_function(ts, m)
+                    const parens = is_single_call_or_construct_function(ts, m) or is_unaliased_conditional(ts, m)
                     if (parens) { a.push(&out, '(') }
-                    write_type(a, ts, m, &out)
+                    write_type_in(a, ts, m, infer, &out)
                     if (parens) { a.push(&out, ')') }
                     emitted = emitted + 1
                 }
@@ -1302,6 +1488,62 @@ fn write_type(a: Allocator, ts: TypeStore, id: TypeId, inout out: Buf(u8)) void 
                 a.append_str(&out, "undefined")
             }
         }
+        TYPE_KIND_INDEX => {
+            a.append_str(&out, "keyof ")
+            const target = ts.index_types[ts.data_idx(id)].target
+            const parens = tf.type_flags_has(ts.flags(target), tf.TYPE_FLAGS_UNION_OR_INTERSECTION) and ts.alias(target) == 0
+            if (parens) { a.push(&out, '(') }
+            write_type_in(a, ts, target, infer, &out)
+            if (parens) { a.push(&out, ')') }
+        }
+        TYPE_KIND_INDEXED_ACCESS => {
+            const d = ts.indexed_accesses[ts.data_idx(id)]
+            const parens = needs_parens_in_array(ts, d.object_type)
+            if (parens) { a.push(&out, '(') }
+            write_type_in(a, ts, d.object_type, infer, &out)
+            if (parens) { a.push(&out, ')') }
+            a.push(&out, '[')
+            write_type_in(a, ts, d.index_type, infer, &out)
+            a.push(&out, ']')
+        }
+        TYPE_KIND_CONDITIONAL => {
+            const d = ts.conditionals[ts.data_idx(id)]
+            const check_parens = is_unaliased_conditional(ts, d.check_type)
+            if (check_parens) { a.push(&out, '(') }
+            write_type_in(a, ts, d.check_type, infer, &out)
+            if (check_parens) { a.push(&out, ')') }
+            a.append_str(&out, " extends ")
+            const ext_parens = is_unaliased_conditional(ts, d.extends_type)
+            if (ext_parens) { a.push(&out, '(') }
+            write_type_in(a, ts, d.extends_type, ts.type_ids_of(d.infer_type_params), &out)
+            if (ext_parens) { a.push(&out, ')') }
+            a.append_str(&out, " ? ")
+            write_type_in(a, ts, d.true_type, infer, &out)
+            a.append_str(&out, " : ")
+            write_type_in(a, ts, d.false_type, infer, &out)
+        }
+        TYPE_KIND_MAPPED => {
+            const d = ts.mappeds[ts.data_idx(id)]
+            a.append_str(&out, "{ ")
+            if (d.readonly_modifier > 0) {
+                a.append_str(&out, "readonly ")
+            } else if (d.readonly_modifier < 0) {
+                a.append_str(&out, "-readonly ")
+            }
+            a.push(&out, '[')
+            a.append_str(&out, ts.type_params[ts.data_idx(d.type_parameter)].name)
+            a.append_str(&out, " in ")
+            write_type_in(a, ts, d.constraint_type, infer, &out)
+            a.push(&out, ']')
+            if (d.optional_modifier > 0) {
+                a.push(&out, '?')
+            } else if (d.optional_modifier < 0) {
+                a.append_str(&out, "-?")
+            }
+            a.append_str(&out, ": ")
+            write_type_in(a, ts, d.template_type, infer, &out)
+            a.append_str(&out, "; }")
+        }
         TYPE_KIND_INTERSECTION => {
             const members = ts.union_or_intersection_types(id)
             var i: i64 = 0
@@ -1311,9 +1553,10 @@ fn write_type(a: Allocator, ts: TypeStore, id: TypeId, inout out: Buf(u8)) void 
                 }
                 const m = members[i]
                 const mfl = ts.flags(m)
-                const parens = (tf.type_flags_has(mfl, tf.TYPE_FLAGS_UNION) and !tf.type_flags_has(mfl, tf.TYPE_FLAGS_BOOLEAN)) or is_single_call_or_construct_function(ts, m)
+                const parens = (tf.type_flags_has(mfl, tf.TYPE_FLAGS_UNION) and !tf.type_flags_has(mfl, tf.TYPE_FLAGS_BOOLEAN) and ts.alias(m) == 0) or
+                    is_single_call_or_construct_function(ts, m) or is_unaliased_conditional(ts, m)
                 if (parens) { a.push(&out, '(') }
-                write_type(a, ts, m, &out)
+                write_type_in(a, ts, m, infer, &out)
                 if (parens) { a.push(&out, ')') }
                 i = i + 1
             }

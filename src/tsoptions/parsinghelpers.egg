@@ -1,0 +1,147 @@
+// Port of tsc/internal/tsoptions/parsinghelpers.go: turning checked option
+// values into CompilerOptions fields.
+uses alloc
+
+const co = @import("../core/compileroptions.egg")
+const tristate = @import("../core/tristate.egg")
+const tspath = @import("../tspath/path.egg")
+const rp = @import("../tspath/rooted_path.egg")
+const values = @import("values.egg")
+const clo = @import("commandlineoption.egg")
+const namemap = @import("namemap.egg")
+const og = @import("options_generated.egg")
+
+fn parse_tristate(store: values.ValueStore, value: values.ValueId) tristate.Tristate {
+    if (value == values.VALUE_ID_NONE or store.kind(value) == values.VALUE_KIND_NULL) {
+        return tristate.TS_UNKNOWN
+    }
+    const v = store.get(value)
+    if (v.kind == values.VALUE_KIND_BOOLEAN and v.boolean) {
+        return tristate.TS_TRUE
+    }
+    return tristate.TS_FALSE
+}
+
+fn parse_string(store: values.ValueStore, value: values.ValueId) str {
+    if (value != values.VALUE_ID_NONE and store.kind(value) == values.VALUE_KIND_STRING) {
+        return store.get(value).string
+    }
+    return ""
+}
+
+// Go returns *int; -1 is nil here.
+fn parse_number(store: values.ValueStore, value: values.ValueId) i64 {
+    if (value != values.VALUE_ID_NONE and store.kind(value) == values.VALUE_KIND_NUMBER) {
+        const v = store.get(value)
+        return if (v.is_integer) v.integer else @as(i64, v.number)
+    }
+    return -1
+}
+
+fn float_or_int32_to_flag(store: values.ValueStore, value: values.ValueId) i32 {
+    return @as(i32, store.get(value).number)
+}
+
+// ParseStringArray into a CompilerPathOptions list.
+fn set_string_list(a: Allocator, inout out: Buf(Buf(u8)), store: values.ValueStore, value: values.ValueId) void {
+    a.resize(&out, 0, .empty)
+    if (value == values.VALUE_ID_NONE or store.kind(value) != values.VALUE_KIND_LIST) {
+        return
+    }
+    for (store.items_of(value)) |item| {
+        if (store.kind(item) == values.VALUE_KIND_STRING) {
+            a.push(&out, a.concat(store.get(item).string, ""))
+        }
+    }
+}
+
+// parseStringMap into CompilerPathOptions.paths.
+fn set_paths(a: Allocator, inout out: Buf(co.PathMappingEntry), store: values.ValueStore, value: values.ValueId) void {
+    a.resize(&out, 0, co.PathMappingEntry{ .pattern = .empty, .substitutions = .empty })
+    if (value == values.VALUE_ID_NONE or store.kind(value) != values.VALUE_KIND_OBJECT) {
+        return
+    }
+    const keys = store.keys_of(value)
+    const items = store.items_of(value)
+    var i: i64 = 0
+    while (i < @len(keys)) {
+        var subs: Buf(Buf(u8)) = .empty
+        set_string_list(a, &subs, store, items[i])
+        a.push(&out, co.PathMappingEntry{ .pattern = a.concat(keys[i], ""), .substitutions = subs })
+        i = i + 1
+    }
+}
+
+fn set_plugin_names(a: Allocator, inout out: Buf(Buf(u8)), store: values.ValueStore, value: values.ValueId) void {
+    a.resize(&out, 0, .empty)
+    if (value == values.VALUE_ID_NONE or store.kind(value) != values.VALUE_KIND_LIST) {
+        return
+    }
+    for (store.items_of(value)) |item| {
+        var name = ""
+        if (store.kind(item) == values.VALUE_KIND_OBJECT) {
+            const n = store.object_get(item, "name")
+            if (n != values.VALUE_ID_NONE and store.kind(n) == values.VALUE_KIND_STRING) {
+                name = store.get(n).string
+            }
+        }
+        a.push(&out, a.concat(name, ""))
+    }
+}
+
+fn parse_compiler_options(a: Allocator, key: str, value: values.ValueId, store: values.ValueStore, inout options: co.CompilerOptions, inout path_options: co.CompilerPathOptions) void {
+    if (value == values.VALUE_ID_NONE or store.kind(value) == values.VALUE_KIND_NULL) {
+        return
+    }
+    var name = key
+    const oi = namemap.compiler_option_index(key)
+    if (oi >= 0) {
+        name = namemap.compiler_option(oi).name
+    }
+    _ = og.parse_compiler_options(a, name, value, store, &options, &path_options)
+}
+
+// convertMapToOptions for compiler options: values have already been validated and converted.
+fn convert_map_to_compiler_options(a: Allocator, m: values.OptionMap, store: values.ValueStore, inout options: co.CompilerOptions, inout path_options: co.CompilerPathOptions) void {
+    var i: i64 = 0
+    while (i < @len(m.keys)) {
+        parse_compiler_options(a, m.keys[i], m.values[i], store, &options, &path_options)
+        i = i + 1
+    }
+}
+
+// convertToOptionsWithAbsolutePaths: makes file path option values absolute against cwd.
+fn convert_to_options_with_absolute_paths(a: Allocator, inout m: values.OptionMap, inout store: values.ValueStore, cwd: str) void {
+    var i: i64 = 0
+    while (i < @len(m.keys)) {
+        const oi = namemap.compiler_option_index(m.keys[i])
+        if (oi >= 0) {
+            const option = namemap.compiler_option(oi)
+            const v = m.values[i]
+            if (option.kind == clo.COMMAND_LINE_OPTION_TYPE_LIST) {
+                if (option.has_elements() and option.elements().is_file_path and store.kind(v) == values.VALUE_KIND_LIST) {
+                    var items: Buf(values.ValueId) = .empty
+                    defer a.free(items)
+                    for (store.items_of(v)) |item| {
+                        a.push(&items, item)
+                    }
+                    var j: i64 = 0
+                    while (j < @len(items)) {
+                        if (store.kind(items[j]) == values.VALUE_KIND_STRING) {
+                            const abs = tspath.get_normalized_absolute_path(a, store.get(items[j]).string, @as(rp.RootedDirectoryPath, cwd))
+                            defer a.free(abs)
+                            items[j] = store.new_string(a, a.leak(abs))
+                        }
+                        j = j + 1
+                    }
+                    m.values[i] = store.new_list(a, items[0..])
+                }
+            } else if (option.is_file_path and store.kind(v) == values.VALUE_KIND_STRING) {
+                const abs = tspath.get_normalized_absolute_path(a, store.get(v).string, @as(rp.RootedDirectoryPath, cwd))
+                defer a.free(abs)
+                m.values[i] = store.new_string(a, a.leak(abs))
+            }
+        }
+        i = i + 1
+    }
+}

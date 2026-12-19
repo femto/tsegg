@@ -1,0 +1,166 @@
+// Go's tsoptions passes option values as `any`: nil, bool, float64/int,
+// string, []any and *collections.OrderedMap[string, any]. Here they live in
+// a ValueStore and are referred to by ValueId, as PORTING.md (Memory: ids,
+// not pointers) has it; enum values are numbers, as in Go.
+uses alloc
+
+const ValueId = distinct u32
+const VALUE_ID_NONE: ValueId = 0 // absent (not Go's nil, which is a NULL value)
+
+const ValueKind = distinct u8
+
+const VALUE_KIND_NULL: ValueKind = 0
+const VALUE_KIND_BOOLEAN: ValueKind = 1
+const VALUE_KIND_NUMBER: ValueKind = 2
+const VALUE_KIND_STRING: ValueKind = 3
+const VALUE_KIND_LIST: ValueKind = 4
+const VALUE_KIND_OBJECT: ValueKind = 5
+
+const Value = struct {
+    kind: ValueKind
+    boolean: bool
+    number: f64
+    integer: i64 // a number parsed as a Go int keeps its exact value here
+    is_integer: bool
+    string: str
+    start: u32 // a list's items or an object's entries: ValueStore.items[start..start+len]
+    len: u32
+}
+
+const ValueStore = struct {
+    values: Buf(Value)
+    items: Buf(ValueId)
+    keys: Buf(str) // an object's keys, parallel to its items
+
+    fn free(sink self: ValueStore, a: Allocator) void {
+        a.free(self.values)
+        a.free(self.items)
+        a.free(self.keys)
+    }
+
+    fn get(self: ValueStore, id: ValueId) Value {
+        return self.values[@as(i64, @as(u32, id))]
+    }
+
+    fn kind(self: ValueStore, id: ValueId) ValueKind {
+        return self.get(id).kind
+    }
+
+    fn add(inout self: ValueStore, a: Allocator, v: Value) ValueId {
+        const id = @as(ValueId, @as(u32, @len(self.values)))
+        a.push(&self.values, v)
+        return id
+    }
+
+    fn new_null(inout self: ValueStore, a: Allocator) ValueId {
+        return self.add(a, Value{ .kind = VALUE_KIND_NULL, .boolean = false, .number = 0.0, .integer = 0, .is_integer = false, .string = "", .start = 0, .len = 0 })
+    }
+
+    fn new_boolean(inout self: ValueStore, a: Allocator, b: bool) ValueId {
+        return self.add(a, Value{ .kind = VALUE_KIND_BOOLEAN, .boolean = b, .number = 0.0, .integer = 0, .is_integer = false, .string = "", .start = 0, .len = 0 })
+    }
+
+    fn new_number(inout self: ValueStore, a: Allocator, n: f64) ValueId {
+        return self.add(a, Value{ .kind = VALUE_KIND_NUMBER, .boolean = false, .number = n, .integer = 0, .is_integer = false, .string = "", .start = 0, .len = 0 })
+    }
+
+    // A Go int (from strconv.Atoi): exact, and a number like any other.
+    fn new_integer(inout self: ValueStore, a: Allocator, n: i64) ValueId {
+        return self.add(a, Value{ .kind = VALUE_KIND_NUMBER, .boolean = false, .number = @as(f64, n), .integer = n, .is_integer = true, .string = "", .start = 0, .len = 0 })
+    }
+
+    fn new_string(inout self: ValueStore, a: Allocator, s: str) ValueId {
+        return self.add(a, Value{ .kind = VALUE_KIND_STRING, .boolean = false, .number = 0.0, .integer = 0, .is_integer = false, .string = s, .start = 0, .len = 0 })
+    }
+
+    fn new_list(inout self: ValueStore, a: Allocator, items: []ValueId) ValueId {
+        const start = @as(u32, @len(self.items))
+        for (items) |it| {
+            a.push(&self.items, it)
+            a.push(&self.keys, "")
+        }
+        return self.add(a, Value{ .kind = VALUE_KIND_LIST, .boolean = false, .number = 0.0, .integer = 0, .is_integer = false, .string = "", .start = start, .len = @as(u32, @len(items)) })
+    }
+
+    fn new_object(inout self: ValueStore, a: Allocator, keys: []str, items: []ValueId) ValueId {
+        const start = @as(u32, @len(self.items))
+        var i: i64 = 0
+        while (i < @len(items)) {
+            a.push(&self.items, items[i])
+            a.push(&self.keys, keys[i])
+            i = i + 1
+        }
+        return self.add(a, Value{ .kind = VALUE_KIND_OBJECT, .boolean = false, .number = 0.0, .integer = 0, .is_integer = false, .string = "", .start = start, .len = @as(u32, @len(items)) })
+    }
+
+    // The items of a list or the values of an object.
+    fn items_of(self: ValueStore, id: ValueId) []ValueId from self {
+        const v = self.get(id)
+        return self.items[@as(i64, v.start)..@as(i64, v.start + v.len)]
+    }
+
+    fn keys_of(self: ValueStore, id: ValueId) []str from self {
+        const v = self.get(id)
+        return self.keys[@as(i64, v.start)..@as(i64, v.start + v.len)]
+    }
+
+    // An object's value for key, or VALUE_ID_NONE.
+    fn object_get(self: ValueStore, id: ValueId, key: str) ValueId {
+        const v = self.get(id)
+        var i = @as(i64, v.start)
+        while (i < @as(i64, v.start + v.len)) {
+            if (self.keys[i] == key) {
+                return self.items[i]
+            }
+            i = i + 1
+        }
+        return VALUE_ID_NONE
+    }
+}
+
+fn new_value_store(a: Allocator) ValueStore {
+    var s = ValueStore{ .values = .empty, .items = .empty, .keys = .empty }
+    // Id 0 is none.
+    a.push(&s.values, Value{ .kind = VALUE_KIND_NULL, .boolean = false, .number = 0.0, .integer = 0, .is_integer = false, .string = "", .start = 0, .len = 0 })
+    return s
+}
+
+// Go's *collections.OrderedMap[string, any] of options: insertion ordered,
+// and setting a key that is there replaces its value in place.
+const OptionMap = struct {
+    keys: Buf(str)
+    values: Buf(ValueId)
+
+    fn free(sink self: OptionMap, a: Allocator) void {
+        a.free(self.keys)
+        a.free(self.values)
+    }
+
+    fn set(inout self: OptionMap, a: Allocator, key: str, value: ValueId) void {
+        var i: i64 = 0
+        while (i < @len(self.keys)) {
+            if (self.keys[i] == key) {
+                self.values[i] = value
+                return
+            }
+            i = i + 1
+        }
+        a.push(&self.keys, key)
+        a.push(&self.values, value)
+    }
+
+    fn get(self: OptionMap, key: str) ValueId {
+        var i: i64 = 0
+        while (i < @len(self.keys)) {
+            if (self.keys[i] == key) {
+                return self.values[i]
+            }
+            i = i + 1
+        }
+        return VALUE_ID_NONE
+    }
+}
+
+fn new_option_map() OptionMap {
+    return OptionMap{ .keys = .empty, .values = .empty }
+}

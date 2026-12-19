@@ -1,0 +1,145 @@
+// Port of tsc/internal/tsoptions/namemap.go, and the CommandLineOptionNameMap
+// of tsconfigparsing.go: looking options up by name, case-insensitively,
+// and by short name.
+uses alloc
+
+const strings = @import("../go/strings.egg")
+const spelling = @import("../core/spelling.egg")
+const clo = @import("commandlineoption.egg")
+const decls = @import("declarations_generated.egg")
+
+fn concat_options(a: Allocator, first: []clo.CommandLineOption, second: []clo.CommandLineOption) Buf(clo.CommandLineOption) {
+    var b: Buf(clo.CommandLineOption) = .empty
+    for (first) |o| {
+        a.push(&b, o)
+    }
+    for (second) |o| {
+        a.push(&b, o)
+    }
+    return b
+}
+
+// OptionsDeclarations and BuildOpts.
+const OPTIONS_DECLARATIONS = comptime concat_options(@comptimeAllocator(), decls.COMMON_OPTIONS_WITH_BUILD[0..], decls.OPTIONS_FOR_COMPILER[0..])
+const BUILD_OPTS = comptime concat_options(@comptimeAllocator(), decls.COMMON_OPTIONS_WITH_BUILD[0..], decls.OPTIONS_FOR_BUILD[0..])
+
+// Which option list a NameMap or CommandLineOptionNameMap is over.
+const OptionList = distinct u8
+
+const OPTION_LIST_COMPILER: OptionList = 0 // OptionsDeclarations
+const OPTION_LIST_BUILD: OptionList = 1 // BuildOpts
+
+fn options_len(list: OptionList) i64 {
+    if (list == OPTION_LIST_BUILD) {
+        return @len(BUILD_OPTS)
+    }
+    return @len(OPTIONS_DECLARATIONS)
+}
+
+fn option_at(list: OptionList, i: i64) clo.CommandLineOption {
+    if (list == OPTION_LIST_BUILD) {
+        return BUILD_OPTS[i]
+    }
+    return OPTIONS_DECLARATIONS[i]
+}
+
+fn ascii_equal_fold(s: []u8, t: []u8) bool {
+    if (@len(s) != @len(t)) {
+        return false
+    }
+    var i: i64 = 0
+    while (i < @len(s)) {
+        var c1 = s[i]
+        var c2 = t[i]
+        if (c1 >= 'A' and c1 <= 'Z') {
+            c1 = c1 + 32
+        }
+        if (c2 >= 'A' and c2 <= 'Z') {
+            c2 = c2 + 32
+        }
+        if (c1 != c2) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// NameMap.Get: the last option whose lower-cased name is name's (an
+// OrderedMap keeps the last Set), or -1.
+fn name_map_get(list: OptionList, name: []u8) i64 {
+    var found: i64 = -1
+    var i: i64 = 0
+    while (i < options_len(list)) {
+        if (ascii_equal_fold(option_at(list, i).name, name)) {
+            found = i
+        }
+        i = i + 1
+    }
+    return found
+}
+
+// NameMap.GetOptionDeclarationFromName.
+fn get_option_declaration_from_name(list: OptionList, option_name: []u8, allow_short: bool) i64 {
+    // Try to translate short option names to their full equivalents.
+    if (allow_short) {
+        var short: i64 = -1
+        var i: i64 = 0
+        while (i < options_len(list)) {
+            const o = option_at(list, i)
+            if (@len(o.short_name) != 0 and ascii_equal_fold(o.short_name, option_name)) {
+                short = i
+            }
+            i = i + 1
+        }
+        if (short >= 0) {
+            return name_map_get(list, option_at(list, short).name)
+        }
+    }
+    return name_map_get(list, option_name)
+}
+
+// CommandLineCompilerOptionsMap.Get: the exact name, else the lower-cased one.
+fn compiler_option_index(name: []u8) i64 {
+    var i: i64 = 0
+    while (i < @len(OPTIONS_DECLARATIONS)) {
+        if (OPTIONS_DECLARATIONS[i].name == name) {
+            return i
+        }
+        i = i + 1
+    }
+    i = 0
+    while (i < @len(OPTIONS_DECLARATIONS)) {
+        if (ascii_equal_fold(OPTIONS_DECLARATIONS[i].name, name) and is_lower(name)) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn is_lower(s: []u8) bool {
+    for (s) |c| {
+        if (c >= 'A' and c <= 'Z') {
+            return false
+        }
+    }
+    return true
+}
+
+fn compiler_option(i: i64) clo.CommandLineOption {
+    return OPTIONS_DECLARATIONS[i]
+}
+
+// CommandLineOptionNameMap.GetSpellingSuggestion over list's options: the
+// suggested option's name, or "".
+fn get_spelling_suggestion(a: Allocator, list: OptionList, name: str) str {
+    var names: Buf(str) = .empty
+    defer a.free(names)
+    var i: i64 = 0
+    while (i < options_len(list)) {
+        a.push(&names, option_at(list, i).name)
+        i = i + 1
+    }
+    return spelling.get_spelling_suggestion_for_strings(a, name, names[0..])
+}

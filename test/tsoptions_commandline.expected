@@ -1,0 +1,124 @@
+=== a.ts b.ts
+file /home/proj/a.ts
+file /home/proj/b.ts
+target=0 module=0 moduleResolution=0 jsx=0 newLine=0 moduleDetection=0 strict=unknown noEmit=unknown declaration=unknown outDir="" project="" locale="" maxNodeModuleJsDepth=nil
+lib=nil types=nil rootDirs=[] typeRoots=[] customConditions=nil moduleSuffixes=nil incremental=unknown
+=== --target es2020 --module NodeNext --strict --outDir dist src/index.ts
+raw target = 7
+raw module = 199
+raw strict = true
+raw outDir = "dist"
+file /home/proj/src/index.ts
+target=7 module=199 moduleResolution=0 jsx=0 newLine=0 moduleDetection=0 strict=true noEmit=unknown declaration=unknown outDir="/home/proj/dist" project="" locale="" maxNodeModuleJsDepth=nil
+lib=nil types=nil rootDirs=[] typeRoots=[] customConditions=nil moduleSuffixes=nil incremental=unknown
+=== -p tsconfig.json --noEmit false --declaration true x.ts
+raw project = "tsconfig.json"
+raw noEmit = false
+raw declaration = true
+file /home/proj/x.ts
+target=0 module=0 moduleResolution=0 jsx=0 newLine=0 moduleDetection=0 strict=unknown noEmit=false declaration=true outDir="" project="/home/proj/tsconfig.json" locale="" maxNodeModuleJsDepth=nil
+lib=nil types=nil rootDirs=[] typeRoots=[] customConditions=nil moduleSuffixes=nil incremental=unknown
+=== --lib es2020,dom,esnext.array --types node,jest main.ts
+raw lib = ["lib.es2020.d.ts", "lib.dom.d.ts", "lib.es2026.array.d.ts"]
+raw types = ["node", "jest"]
+file /home/proj/main.ts
+target=0 module=0 moduleResolution=0 jsx=0 newLine=0 moduleDetection=0 strict=unknown noEmit=unknown declaration=unknown outDir="" project="" locale="" maxNodeModuleJsDepth=nil
+lib=["lib.es2020.d.ts", "lib.dom.d.ts", "lib.es2026.array.d.ts"] types=["node", "jest"] rootDirs=[] typeRoots=[] customConditions=nil moduleSuffixes=nil incremental=unknown
+=== --target es3
+raw target = null
+TS6046: Argument for '--target' option must be: 'es6', 'es2015', 'es2016', 'es2017', 'es2018', 'es2019', 'es2020', 'es2021', 'es2022', 'es2023', 'es2024', 'es2025', 'es2026', 'esnext'.
+target=0 module=0 moduleResolution=0 jsx=0 newLine=0 moduleDetection=0 strict=unknown noEmit=unknown declaration=unknown outDir="" project="" locale="" maxNodeModuleJsDepth=nil
+lib=nil types=nil rootDirs=[] typeRoots=[] customConditions=nil moduleSuffixes=nil incremental=unknown
+=== --lib es2020,nope
+raw lib = ["lib.es2020.d.ts"]
+TS6046: Argument for '--lib' option must be: 'es5', 'es6', 'es2015', 'es7', 'es2016', 'es2017', 'es2018', 'es2019', 'es2020', 'es2021', 'es2022', 'es2023', 'es2024', 'es2025', 'es2026', 'esnext', 'dom', 'dom.iterable', 'dom.asynciterable', 'webworker', 'webworker.importscripts', 'webworker.iterable', 'webworker.asynciterable', 'scripthost', 'es2015.core', 'es2015.collection', 'es2015.generator', 'es2015.iterable', 'es2015.promise', 'es2015.proxy', 'es2015.reflect', 'es2015.symbol', 'es2015.symbol.wellknown', 'es2016.array.include', 'es2016.intl', 'es2017.arraybuffer', 'es2017.date', 'es2017.object', 'es2017.sharedmemory', 'es2017.string', 'es2017.intl', 'es2017.typedarrays', 'es2018.asyncgenerator', 'es2018.asynciterable', 'es2018.intl', 'es2018.promise', 'es2018.regexp', 'es2019.array', 'es2019.object', 'es2019.string', 'es2019.symbol', 'es2019.intl', 'es2020.bigint', 'es2020.date', 'es2020.promise', 'es2020.sharedmemory', 'es2020.string', 'es2020.symbol.wellknown', 'es2020.intl', 'es2020.number', 'es2021.promise', 'es2021.string', 'es2021.weakref', 'es2021.intl', 'es2022.array', 'es2022.error', 'es2022.intl', 'es2022.object', 'es2022.string', 'es2022.regexp', 'es2023.array', 'es2023.collection', 'es2023.intl', 'es2024.arraybuffer', 'es2024.collection', 'es2024.object', 'es2024.promise', 'es2024.regexp', 'es2024.sharedmemory', 'es2024.string', 'es2025.collection', 'es2025.float16', 'es2025.intl', 'es2025.iterator', 'es2025.promise', 'es2025.regexp', 'es2026.array', 'es2026.collection', 'es2026.error', 'es2026.iterator', 'es2026.json', 'es2026.math', 'es2026.typedarrays', 'esnext.asynciterable', 'esnext.symbol', 'esnext.bigint', 'esnext.weakref', 'esnext.object', 'esnext.regexp', 'esnext.string', 'esnext.float16', 'esnext.array', 'esnext.collection', 'esnext.error', 'esnext.typedarrays', 'esnext.iterator', 'esnext.promise', 'esnext.date', 'esnext.decorators', 'esnext.disposable', 'esnext.intl', 'esnext.modulesource', 'esnext.sharedmemory', 'esnext.temporal', 'decorators', 'decorators.legacy'.
+target=0 module=0 moduleResolution=0 jsx=0 newLine=0 moduleDetection=0 strict=unknown noEmit=unknown declaration=unknown outDir="" project="" locale="" maxNodeModuleJsDepth=nil
+lib=["lib.es2020.d.ts"] types=nil rootDirs=[] typeRoots=[] customConditions=nil moduleSuffixes=nil incremental=unknown
+=== --strcit --outdir o
+raw outDir = "o"
+TS5025: Unknown compiler option '--strcit'. Did you mean 'strict'?
+target=0 module=0 moduleResolution=0 jsx=0 newLine=0 moduleDetection=0 strict=unknown noEmit=unknown declaration=unknown outDir="/home/proj/o" project="" locale="" maxNodeModuleJsDepth=nil
+lib=nil types=nil rootDirs=[] typeRoots=[] customConditions=nil moduleSuffixes=nil incremental=unknown
+=== --incremental --verbose
+raw incremental = true
+TS5093: Compiler option '--verbose' may only be used with '--build'.
+target=0 module=0 moduleResolution=0 jsx=0 newLine=0 moduleDetection=0 strict=unknown noEmit=unknown declaration=unknown outDir="" project="" locale="" maxNodeModuleJsDepth=nil
+lib=nil types=nil rootDirs=[] typeRoots=[] customConditions=nil moduleSuffixes=nil incremental=true
+=== --build
+TS6369: Option '--build' must be the first command line argument.
+target=0 module=0 moduleResolution=0 jsx=0 newLine=0 moduleDetection=0 strict=unknown noEmit=unknown declaration=unknown outDir="" project="" locale="" maxNodeModuleJsDepth=nil
+lib=nil types=nil rootDirs=[] typeRoots=[] customConditions=nil moduleSuffixes=nil incremental=unknown
+=== --maxNodeModuleJsDepth 2 --maxNodeModuleJsDepth x
+raw maxNodeModuleJsDepth = 2
+TS6044: Compiler option 'maxNodeModuleJsDepth' expects an argument.
+target=0 module=0 moduleResolution=0 jsx=0 newLine=0 moduleDetection=0 strict=unknown noEmit=unknown declaration=unknown outDir="" project="" locale="" maxNodeModuleJsDepth=2
+lib=nil types=nil rootDirs=[] typeRoots=[] customConditions=nil moduleSuffixes=nil incremental=unknown
+=== --outDir
+TS6044: Compiler option 'outDir' expects an argument.
+target=0 module=0 moduleResolution=0 jsx=0 newLine=0 moduleDetection=0 strict=unknown noEmit=unknown declaration=unknown outDir="" project="" locale="" maxNodeModuleJsDepth=nil
+lib=nil types=nil rootDirs=[] typeRoots=[] customConditions=nil moduleSuffixes=nil incremental=unknown
+=== --paths x
+TS6064: Option 'paths' can only be specified in 'tsconfig.json' file or set to 'null' on command line.
+target=0 module=0 moduleResolution=0 jsx=0 newLine=0 moduleDetection=0 strict=unknown noEmit=unknown declaration=unknown outDir="" project="" locale="" maxNodeModuleJsDepth=nil
+lib=nil types=nil rootDirs=[] typeRoots=[] customConditions=nil moduleSuffixes=nil incremental=unknown
+=== --rootDirs a,b/c --typeRoots ./types
+raw typeRoots = ["./types"]
+TS6064: Option 'rootDirs' can only be specified in 'tsconfig.json' file or set to 'null' on command line.
+target=0 module=0 moduleResolution=0 jsx=0 newLine=0 moduleDetection=0 strict=unknown noEmit=unknown declaration=unknown outDir="" project="" locale="" maxNodeModuleJsDepth=nil
+lib=nil types=nil rootDirs=[] typeRoots=["/home/proj/types"] customConditions=nil moduleSuffixes=nil incremental=unknown
+=== --locale ja-jp --locale not a locale
+raw locale = "ja-jp"
+TS6048: Locale must be an IETF BCP 47 language tag. Examples: 'en', 'ja-jp'.
+target=0 module=0 moduleResolution=0 jsx=0 newLine=0 moduleDetection=0 strict=unknown noEmit=unknown declaration=unknown outDir="" project="" locale="ja-jp" maxNodeModuleJsDepth=nil
+lib=nil types=nil rootDirs=[] typeRoots=[] customConditions=nil moduleSuffixes=nil incremental=unknown
+=== @args.rsp main.ts
+raw strict = true
+raw outDir = "out"
+file /home/proj/src/a b.ts
+file /home/proj/main.ts
+target=0 module=0 moduleResolution=0 jsx=0 newLine=0 moduleDetection=0 strict=true noEmit=unknown declaration=unknown outDir="/home/proj/out" project="" locale="" maxNodeModuleJsDepth=nil
+lib=nil types=nil rootDirs=[] typeRoots=[] customConditions=nil moduleSuffixes=nil incremental=unknown
+=== @bad.rsp @missing.rsp
+raw noEmit = true
+TS6045: Unterminated quoted string in response file 'bad.rsp'.
+TS5083: Cannot read file '/home/proj/missing.rsp'.
+target=0 module=0 moduleResolution=0 jsx=0 newLine=0 moduleDetection=0 strict=unknown noEmit=true declaration=unknown outDir="" project="" locale="" maxNodeModuleJsDepth=nil
+lib=nil types=nil rootDirs=[] typeRoots=[] customConditions=nil moduleSuffixes=nil incremental=unknown
+=== --outDir //server/share
+TS5116: Network path '//server/share' is not supported.
+target=0 module=0 moduleResolution=0 jsx=0 newLine=0 moduleDetection=0 strict=unknown noEmit=unknown declaration=unknown outDir="" project="" locale="" maxNodeModuleJsDepth=nil
+lib=nil types=nil rootDirs=[] typeRoots=[] customConditions=nil moduleSuffixes=nil incremental=unknown
+=== --target null --jsx react-jsx --newLine LF --moduleDetection force
+raw target = null
+raw jsx = 4
+raw newLine = 2
+raw moduleDetection = 3
+target=0 module=0 moduleResolution=0 jsx=4 newLine=2 moduleDetection=3 strict=unknown noEmit=unknown declaration=unknown outDir="" project="" locale="" maxNodeModuleJsDepth=nil
+lib=nil types=nil rootDirs=[] typeRoots=[] customConditions=nil moduleSuffixes=nil incremental=unknown
+=== --customConditions browser,worker --moduleSuffixes .ios,,.native,
+raw customConditions = ["browser", "worker"]
+raw moduleSuffixes = [".ios", ".native"]
+target=0 module=0 moduleResolution=0 jsx=0 newLine=0 moduleDetection=0 strict=unknown noEmit=unknown declaration=unknown outDir="" project="" locale="" maxNodeModuleJsDepth=nil
+lib=nil types=nil rootDirs=[] typeRoots=[] customConditions=["browser", "worker"] moduleSuffixes=[".ios", ".native"] incremental=unknown
+=== --lib
+raw lib = []
+TS6044: Compiler option 'lib' expects an argument.
+target=0 module=0 moduleResolution=0 jsx=0 newLine=0 moduleDetection=0 strict=unknown noEmit=unknown declaration=unknown outDir="" project="" locale="" maxNodeModuleJsDepth=nil
+lib=[] types=nil rootDirs=[] typeRoots=[] customConditions=nil moduleSuffixes=nil incremental=unknown
+=== --customConditions --moduleSuffixes 
+raw customConditions = []
+raw moduleSuffixes = []
+target=0 module=0 moduleResolution=0 jsx=0 newLine=0 moduleDetection=0 strict=unknown noEmit=unknown declaration=unknown outDir="" project="" locale="" maxNodeModuleJsDepth=nil
+lib=nil types=nil rootDirs=[] typeRoots=[] customConditions=[] moduleSuffixes=[] incremental=unknown
+=== --maxNodeModuleJsDepth 9007199254740993
+raw maxNodeModuleJsDepth = 9007199254740993
+target=0 module=0 moduleResolution=0 jsx=0 newLine=0 moduleDetection=0 strict=unknown noEmit=unknown declaration=unknown outDir="" project="" locale="" maxNodeModuleJsDepth=9007199254740993
+lib=nil types=nil rootDirs=[] typeRoots=[] customConditions=nil moduleSuffixes=nil incremental=unknown
+=== --maxNodeModuleJsDepth 99999999999999999999
+TS6044: Compiler option 'maxNodeModuleJsDepth' expects an argument.
+target=0 module=0 moduleResolution=0 jsx=0 newLine=0 moduleDetection=0 strict=unknown noEmit=unknown declaration=unknown outDir="" project="" locale="" maxNodeModuleJsDepth=nil
+lib=nil types=nil rootDirs=[] typeRoots=[] customConditions=nil moduleSuffixes=nil incremental=unknown
+=== --maxNodeModuleJsDepth -1
+TS5002: Option 'maxNodeModuleJsDepth' requires value to be greater than '0'.
+target=0 module=0 moduleResolution=0 jsx=0 newLine=0 moduleDetection=0 strict=unknown noEmit=unknown declaration=unknown outDir="" project="" locale="" maxNodeModuleJsDepth=nil
+lib=nil types=nil rootDirs=[] typeRoots=[] customConditions=nil moduleSuffixes=nil incremental=unknown

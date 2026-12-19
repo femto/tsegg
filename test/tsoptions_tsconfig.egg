@@ -1,0 +1,217 @@
+// tsoptions.GetParsedCommandLineOfConfigFile: test/tsoptions_tsconfig.expected
+// is what the Go code prints for the same configs (tools/goref.sh tsoptions_tsconfig).
+uses alloc
+uses io
+
+const tristate = @import("tsegg/core/tristate")
+const jsnum = @import("tsegg/jsnum/jsnum")
+const jsnum_str = @import("tsegg/jsnum/string")
+const tspath = @import("tsegg/tspath/path")
+const vfs = @import("tsegg/vfs/vfs")
+const values = @import("tsegg/tsoptions/values")
+const tsconfig = @import("tsegg/tsoptions/tsconfigparsing")
+
+fn append_quoted(a: Allocator, inout out: Buf(u8), s: []u8) void {
+    a.push(&out, '"')
+    for (s) |c| {
+        if (c == '"' or c == '\\') {
+            a.push(&out, '\\')
+        }
+        a.push(&out, c)
+    }
+    a.push(&out, '"')
+}
+
+fn append_list(a: Allocator, inout out: Buf(u8), is_set: bool, items: []Buf(u8)) void {
+    if (!is_set) {
+        a.append_str(&out, "nil")
+        return
+    }
+    a.push(&out, '[')
+    var i: i64 = 0
+    while (i < @len(items)) {
+        if (i > 0) {
+            a.append_str(&out, ", ")
+        }
+        append_quoted(a, &out, items[i][0..])
+        i = i + 1
+    }
+    a.push(&out, ']')
+}
+
+fn tri(t: tristate.Tristate) str {
+    if (t == tristate.TS_TRUE) {
+        return "true"
+    }
+    if (t == tristate.TS_FALSE) {
+        return "false"
+    }
+    return "unknown"
+}
+
+fn append_number(a: Allocator, inout out: Buf(u8), n: i64) void {
+    const s = jsnum_str.to_string(a, @as(jsnum.Number, @as(f64, n)))
+    defer a.free(s)
+    a.append_str(&out, s[0..])
+}
+
+fn run(a: Allocator, io: Io, fs: vfs.MemFS, config: str) void {
+    io.print("=== ", config)
+    const empty_store = values.new_value_store(a)
+    defer empty_store.free(a)
+    const empty_map = values.new_option_map()
+    defer empty_map.free(a)
+    const parsed = tsconfig.get_parsed_command_line_of_config_file(a, config, fs, empty_map, empty_store)
+    defer parsed.free(a)
+    for (parsed.errors) |e| {
+        const d = parsed.diags.get(e)
+        const msg = d.message.localize(a, parsed.diags.message_args(e))
+        defer a.free(msg)
+        var line: Buf(u8) = .empty
+        defer a.free(line)
+        a.append_str(&line, "TS")
+        append_number(a, &line, @as(i64, d.code))
+        const file = parsed.diags.file(e)
+        if (file != 0) {
+            a.push(&line, ' ')
+            a.append_str(&line, @as(str, parsed.factory.source_file(file).file_name))
+            a.push(&line, '(')
+            append_number(a, &line, parsed.diags.pos(e))
+            a.push(&line, ',')
+            append_number(a, &line, parsed.diags.end(e))
+            a.push(&line, ')')
+        }
+        a.append_str(&line, ": ")
+        a.append_str(&line, msg[0..])
+        io.print(line)
+    }
+    if (parsed.config_file == 0) {
+        return
+    }
+    for (parsed.file_names) |f| {
+        io.print("file ", f)
+    }
+    for (parsed.project_references) |r| {
+        io.print("reference ", r)
+    }
+    const o = parsed.options
+    var line: Buf(u8) = .empty
+    defer a.free(line)
+    a.append_str(&line, "target=")
+    append_number(a, &line, @as(i64, @as(i32, o.target)))
+    a.append_str(&line, " module=")
+    append_number(a, &line, @as(i64, @as(i32, o.module)))
+    a.append_str(&line, " strict=")
+    a.append_str(&line, tri(o.strict))
+    a.append_str(&line, " noEmit=")
+    a.append_str(&line, tri(o.no_emit))
+    a.append_str(&line, " declaration=")
+    a.append_str(&line, tri(o.declaration))
+    a.append_str(&line, " allowJs=")
+    a.append_str(&line, tri(o.allow_js))
+    a.append_str(&line, " skipLibCheck=")
+    a.append_str(&line, tri(o.skip_lib_check))
+    a.append_str(&line, " outDir=")
+    append_quoted(a, &line, o.out_dir)
+    a.append_str(&line, " rootDir=")
+    append_quoted(a, &line, o.root_dir)
+    a.append_str(&line, " maxNodeModuleJsDepth=")
+    if (o.max_node_module_js_depth < 0) {
+        a.append_str(&line, "nil")
+    } else {
+        append_number(a, &line, o.max_node_module_js_depth)
+    }
+    io.print(line)
+    var line2: Buf(u8) = .empty
+    defer a.free(line2)
+    a.append_str(&line2, "lib=")
+    append_list(a, &line2, parsed.path_options.has_lib, parsed.path_options.lib[0..])
+    a.append_str(&line2, " typeRoots=")
+    append_list(a, &line2, parsed.path_options.has_type_roots, parsed.path_options.type_roots[0..])
+    a.append_str(&line2, " paths={")
+    var i: i64 = 0
+    while (i < @len(parsed.path_options.paths)) {
+        if (i > 0) {
+            a.append_str(&line2, ", ")
+        }
+        append_quoted(a, &line2, parsed.path_options.paths[i].pattern[0..])
+        a.append_str(&line2, ": ")
+        append_list(a, &line2, true, parsed.path_options.paths[i].substitutions[0..])
+        i = i + 1
+    }
+    a.append_str(&line2, "} pathsBasePath=")
+    append_quoted(a, &line2, o.paths_base_path)
+    a.append_str(&line2, " configFilePath=")
+    append_quoted(a, &line2, o.config_file_path)
+    a.append_str(&line2, " compileOnSave=")
+    a.append_str(&line2, if (parsed.compile_on_save) "true" else "false")
+    io.print(line2)
+}
+
+fn main(a: Allocator, io: Io) void {
+    var fs = vfs.new_mem_fs(tspath.CASE_SENSITIVE)
+    defer fs.free(a)
+    fs.add_file(a, "/p1/tsconfig.json", "{\n  // comment\n  \"compilerOptions\": {\n    \"target\": \"es2020\",\n    \"module\": \"NodeNext\",\n    \"strict\": true,\n    \"outDir\": \"./dist\",\n    \"lib\": [\"es2020\", \"dom\"],\n  },\n  \"include\": [\"src\"]\n}\n")
+    fs.add_file(a, "/p1/src/a.ts", "x")
+    fs.add_file(a, "/p1/src/b.tsx", "x")
+    fs.add_file(a, "/p1/src/c.d.ts", "x")
+    fs.add_file(a, "/p1/src/d.js", "x")
+    fs.add_file(a, "/p1/dist/out.ts", "x")
+    fs.add_file(a, "/p1/other.ts", "x")
+    fs.add_file(a, "/p2/tsconfig.json", "{\n  \"compilerOptions\": {\n    \"strcit\": true,\n    \"target\": 5,\n    \"module\": \"bogus\",\n    \"outDir\": null,\n    \"noEmit\": \"yes\",\n    \"lib\": [\"es2020\", \"nope\"],\n    \"help\": true,\n    \"Strict\": true\n  },\n  \"strict\": true,\n  \"excludes\": [\"x\"],\n  \"typeAcquisition\": { \"enabel\": true },\n  \"compileOnSave\": true\n}\n")
+    fs.add_file(a, "/p2/a.ts", "x")
+    fs.add_file(a, "/p3/tsconfig.json", "{\n  \"extends\": \"./configs/base\",\n  \"compilerOptions\": { \"strict\": false, \"declaration\": true }\n}\n")
+    fs.add_file(a, "/p3/configs/base.json", "{\n  \"extends\": \"./root.json\",\n  \"compilerOptions\": { \"strict\": true, \"outDir\": \"../out\", \"target\": \"es2022\" },\n  \"include\": [\"../src2\"],\n  \"compileOnSave\": true\n}\n")
+    fs.add_file(a, "/p3/configs/root.json", "{\n  \"compilerOptions\": { \"noEmit\": true, \"module\": \"commonjs\", \"declaration\": false }\n}\n")
+    fs.add_file(a, "/p3/src2/x.ts", "x")
+    fs.add_file(a, "/p3/src2/y.ts", "x")
+    fs.add_file(a, "/p3/z.ts", "x")
+    fs.add_file(a, "/p4/tsconfig.json", "{ \"extends\": \"./a.json\", \"compilerOptions\": { \"outDir\": null }, \"files\": [\"m.ts\"] }\n")
+    fs.add_file(a, "/p4/a.json", "{ \"extends\": \"./b.json\", \"compilerOptions\": { \"outDir\": \"out\" } }\n")
+    fs.add_file(a, "/p4/b.json", "{ \"extends\": \"./a.json\" }\n")
+    fs.add_file(a, "/p4/m.ts", "x")
+    fs.add_file(a, "/p5/tsconfig.json", "{\n  \"files\": [],\n  \"references\": [\n    { \"path\": \"../p1\" },\n    { \"path\": 3 },\n    { \"path\": \"\" },\n    { \"path\": \"../p3\", \"circular\": \"yes\" },\n    \"bad\"\n  ]\n}\n")
+    fs.add_file(a, "/p6/tsconfig.json", "{\n  \"files\": []\n}\n")
+    fs.add_file(a, "/p7/tsconfig.json", "{\n  \"include\": [\"src/**\", \"src/**/../x\", \"nothing/*.ts\"],\n  \"exclude\": [\"<b>\"]\n}\n")
+    fs.add_file(a, "/p8/tsconfig.json", "{\n  \"compilerOptions\": { \"allowJs\": true, \"resolveJsonModule\": true },\n  \"files\": [\"main.ts\", \"./main.ts\", \"extra/e.ts\"],\n  \"include\": [\"lib/**/*\", \"data/*.json\"]\n}\n")
+    fs.add_file(a, "/p8/main.ts", "x")
+    fs.add_file(a, "/p8/extra/e.ts", "x")
+    fs.add_file(a, "/p8/lib/a.ts", "x")
+    fs.add_file(a, "/p8/lib/a.js", "x")
+    fs.add_file(a, "/p8/lib/a.d.ts", "x")
+    fs.add_file(a, "/p8/lib/b.js", "x")
+    fs.add_file(a, "/p8/lib/b.d.ts", "x")
+    fs.add_file(a, "/p8/lib/c.jsx", "x")
+    fs.add_file(a, "/p8/lib/c.tsx", "x")
+    fs.add_file(a, "/p8/data/d.json", "{}")
+    fs.add_file(a, "/p8/lib/e.json", "{}")
+    fs.add_file(a, "/p9/tsconfig.json", "{\n  \"extends\": \"./base.json\",\n  \"compilerOptions\": { \"rootDir\": \"${configDir}/src\" }\n}\n")
+    fs.add_file(a, "/p9/base.json", "{\n  \"compilerOptions\": {\n    \"outDir\": \"${configDir}/dist\",\n    \"paths\": { \"@app/*\": [\"${configDir}/src/app/*\", \"./vendor/*\"] },\n    \"typeRoots\": [\"${configDir}/types\", \"./types\"]\n  },\n  \"include\": [\"${configDir}/src\"]\n}\n")
+    fs.add_file(a, "/p9/src/i.ts", "x")
+    fs.add_file(a, "/p10/tsconfig.json", "{ \"extends\": [\"./missing\", \"../p1/tsconfig.json\", \"\"], \"files\": [\"a.ts\"] }\n")
+    fs.add_file(a, "/p10/a.ts", "x")
+    fs.add_file(a, "/p11/tsconfig.json", "[ { \"compilerOptions\": { \"strict\": true } } ]\n")
+    fs.add_file(a, "/p11/a.ts", "x")
+    fs.add_file(a, "/p12/tsconfig.json", "{ \"compilerOptions\": { \"strict\": true, } \"include\": [] ")
+    fs.add_file(a, "/p13/jsconfig.json", "{ \"compilerOptions\": { \"noEmit\": false } }\n")
+    fs.add_file(a, "/p13/a.js", "x")
+    fs.add_file(a, "/p13/b.ts", "x")
+    fs.add_file(a, "/p14/tsconfig.json", "{ \"extends\": \"./empty.json\", \"compilerOptions\": { \"strict\": true } }\n")
+    fs.add_file(a, "/p14/empty.json", "")
+    fs.add_file(a, "/p14/a.ts", "x")
+    run(a, io, fs, "/p1/tsconfig.json")
+    run(a, io, fs, "/p2/tsconfig.json")
+    run(a, io, fs, "/p3/tsconfig.json")
+    run(a, io, fs, "/p4/tsconfig.json")
+    run(a, io, fs, "/p5/tsconfig.json")
+    run(a, io, fs, "/p6/tsconfig.json")
+    run(a, io, fs, "/p7/tsconfig.json")
+    run(a, io, fs, "/p8/tsconfig.json")
+    run(a, io, fs, "/p9/tsconfig.json")
+    run(a, io, fs, "/p10/tsconfig.json")
+    run(a, io, fs, "/p11/tsconfig.json")
+    run(a, io, fs, "/p12/tsconfig.json")
+    run(a, io, fs, "/p13/jsconfig.json")
+    run(a, io, fs, "/p14/tsconfig.json")
+    run(a, io, fs, "/nope/tsconfig.json")
+}

@@ -1,0 +1,498 @@
+// Port of tsc/internal/tsoptions/commandlineparser.go (compiler mode; tsc -b
+// comes with the build driver), with createUnknownOptionError and friends
+// of errors.go and diagnostics.go, and nativepath.IsNetworkPath.
+uses alloc
+
+const diag = @import("../ast/diagnostic.egg")
+const ast = @import("../ast/ast_generated.egg")
+const co = @import("../core/compileroptions.egg")
+const diagnostics = @import("../diagnostics/diagnostics.egg")
+const dg = @import("../diagnostics/diagnostics_generated.egg")
+const strings = @import("../go/strings.egg")
+const jsnum = @import("../jsnum/jsnum.egg")
+const jsnum_str = @import("../jsnum/string.egg")
+const tspath = @import("../tspath/path.egg")
+const rp = @import("../tspath/rooted_path.egg")
+const vfs = @import("../vfs/vfs.egg")
+const values = @import("values.egg")
+const clo = @import("commandlineoption.egg")
+const namemap = @import("namemap.egg")
+const ph = @import("parsinghelpers.egg")
+
+// What ParseCommandLine gives (Go: a *ParsedCommandLine; the tsconfig parts come
+// with tsconfig parsing).
+const ParsedCommandLine = struct {
+    options: co.CompilerOptions
+    path_options: co.CompilerPathOptions
+    file_names: Buf(Buf(u8)) // rooted at the current directory
+    root_file_names_for_diagnostics: Buf(str)
+    raw: values.OptionMap
+    store: values.ValueStore
+    diags: diag.DiagnosticStore
+    errors: Buf(diag.DiagnosticId)
+
+    fn free(sink self: ParsedCommandLine, a: Allocator) void {
+        self.path_options.free(a)
+        a.free(self.file_names)
+        a.free(self.root_file_names_for_diagnostics)
+        self.raw.free(a)
+        self.store.free(a)
+        self.diags.free(a)
+        a.free(self.errors)
+    }
+}
+
+const CommandLineParser = struct {
+    current_directory: str
+    options: values.OptionMap
+    store: values.ValueStore
+    file_names: Buf(str)
+    diags: diag.DiagnosticStore
+    errors: Buf(diag.DiagnosticId)
+    response_file_stack: Buf(Buf(u8))
+
+    fn error_(inout p: CommandLineParser, a: Allocator, message: diagnostics.Message, args: []str) void {
+        a.push(&p.errors, diag.new_compiler_diagnostic(&p.diags, a, message, args))
+    }
+
+    fn parse_strings(inout p: CommandLineParser, a: Allocator, fs: vfs.MemFS, args: []str) void {
+        var i: i64 = 0
+        while (i < @len(args)) {
+            const s = args[i]
+            i = i + 1
+            if (@len(s) == 0) {
+                continue
+            }
+            if (s[0] == '@') {
+                p.parse_response_file(a, fs, s[1..])
+            } else if (s[0] == '-') {
+                const input_option_name = get_input_option_name(s)
+                const opt = namemap.get_option_declaration_from_name(namemap.OPTION_LIST_COMPILER, input_option_name, true)
+                if (opt >= 0) {
+                    i = p.parse_option_value(a, args, i, namemap.option_at(namemap.OPTION_LIST_COMPILER, opt), dg.COMPILER_OPTION_0_EXPECTS_AN_ARGUMENT)
+                } else {
+                    p.create_unknown_option_error(a, input_option_name, s)
+                }
+            } else {
+                a.push(&p.file_names, s)
+            }
+        }
+    }
+
+    fn parse_response_file(inout p: CommandLineParser, a: Allocator, fs: vfs.MemFS, file_name: str) void {
+        const typed = if (@len(file_name) != 0) tspath.get_normalized_absolute_path(a, file_name, @as(rp.RootedDirectoryPath, p.current_directory)) else a.concat(p.current_directory, "")
+        defer a.free(typed)
+        const key = fs.canonical_key(a, typed[0..])
+        for (p.response_file_stack) |k| {
+            if (strings.compare(k[0..], key[0..]) == 0) {
+                a.free(key)
+                return
+            }
+        }
+        a.push(&p.response_file_stack, key)
+
+        const read = fs.read_file_path(a, typed[0..])
+        var file_contents = ""
+        if (!read.ok) {
+            // !!! Divergence: the returned error will not give a useful message
+            p.error_(a, dg.CANNOT_READ_FILE_0, [_]str{ a.leak(typed) }[0..])
+        } else {
+            file_contents = read.contents
+        }
+        if (@len(file_contents) != 0) {
+            var args: Buf(str) = .empty
+            defer a.free(args)
+            const text = file_contents
+            const text_length = @len(text)
+            var pos: i64 = 0
+            while (pos < text_length) {
+                while (pos < text_length and text[pos] <= ' ') {
+                    pos = pos + 1
+                }
+                if (pos >= text_length) {
+                    break
+                }
+                const start = pos
+                if (text[pos] == '"') {
+                    pos = pos + 1
+                    while (pos < text_length and text[pos] != '"') {
+                        pos = pos + 1
+                    }
+                    if (pos < text_length) {
+                        a.push(&args, text[start + 1..pos])
+                        pos = pos + 1
+                    } else {
+                        p.error_(a, dg.UNTERMINATED_QUOTED_STRING_IN_RESPONSE_FILE_0, [_]str{ file_name }[0..])
+                    }
+                } else {
+                    while (pos < text_length and text[pos] > ' ') {
+                        pos = pos + 1
+                    }
+                    a.push(&args, text[start..pos])
+                }
+            }
+            p.parse_strings(a, fs, args[0..])
+        }
+        if (a.pop(&p.response_file_stack)) |popped| {
+            a.free(popped)
+        }
+    }
+
+    // Go's nil value is VALUE_ID_NONE here, and a null in the map.
+    fn set(inout p: CommandLineParser, a: Allocator, name: str, value: values.ValueId) void {
+        const v = if (value == values.VALUE_ID_NONE) p.store.new_null(a) else value
+        p.options.set(a, name, v)
+    }
+
+    fn parse_option_value(inout p: CommandLineParser, a: Allocator, args: []str, i_in: i64, opt: clo.CommandLineOption, diag_message: diagnostics.Message) i64 {
+        var i = i_in
+        if (opt.is_tsconfig_only and i <= @len(args)) {
+            const opt_value = if (i < @len(args)) args[i] else ""
+            if (opt_value == "null") {
+                p.set(a, opt.name, p.store.new_null(a))
+                i = i + 1
+            } else if (opt.kind == clo.COMMAND_LINE_OPTION_TYPE_BOOLEAN) {
+                if (opt_value == "false") {
+                    p.set(a, opt.name, p.store.new_boolean(a, false))
+                    i = i + 1
+                } else {
+                    if (opt_value == "true") {
+                        i = i + 1
+                    }
+                    p.error_(a, dg.OPTION_0_CAN_ONLY_BE_SPECIFIED_IN_TSCONFIG_JSON_FILE_OR_SET_TO_FALSE_OR_NULL_ON_COMMAND_LINE, [_]str{ opt.name }[0..])
+                }
+            } else {
+                p.error_(a, dg.OPTION_0_CAN_ONLY_BE_SPECIFIED_IN_TSCONFIG_JSON_FILE_OR_SET_TO_NULL_ON_COMMAND_LINE, [_]str{ opt.name }[0..])
+                if (@len(opt_value) != 0 and !strings.has_prefix(opt_value, "-")) {
+                    i = i + 1
+                }
+            }
+            return i
+        }
+        // Check to see if no argument was provided (e.g. "--locale" is the last command-line argument).
+        if (i >= @len(args)) {
+            if (opt.kind != clo.COMMAND_LINE_OPTION_TYPE_BOOLEAN) {
+                const type_buf = get_compiler_option_value_type_string(a, opt)
+                p.error_(a, diag_message, [_]str{ opt.name, a.leak(type_buf) }[0..])
+                a.free(type_buf)
+                if (opt.kind == clo.COMMAND_LINE_OPTION_TYPE_LIST) {
+                    p.set(a, opt.name, p.store.new_list(a, [_]values.ValueId{ values.VALUE_ID_NONE }[0..0]))
+                } else if (opt.kind == clo.COMMAND_LINE_OPTION_TYPE_ENUM) {
+                    p.create_diagnostic_for_invalid_enum_type(a, opt)
+                }
+            } else {
+                p.set(a, opt.name, p.store.new_boolean(a, true))
+            }
+            return i
+        }
+        if (args[i] == "null") {
+            p.set(a, opt.name, p.store.new_null(a))
+            return i + 1
+        }
+        switch (opt.kind) {
+            clo.COMMAND_LINE_OPTION_TYPE_NUMBER => {
+                // !!! Make sure this parseInt matches JS parseInt
+                if (is_go_atoi(args[i])) {
+                    const num = @as(f64, jsnum_str.from_string(a, args[i]))
+                    if (num >= @as(f64, opt.min_value)) {
+                        p.set(a, opt.name, p.store.new_number(a, num))
+                    } else {
+                        p.error_(a, dg.OPTION_0_REQUIRES_VALUE_TO_BE_GREATER_THAN_1, [_]str{ opt.name, int_str(a, opt.min_value) }[0..])
+                    }
+                } else {
+                    p.error_(a, diag_message, [_]str{ opt.name, "number" }[0..])
+                }
+                i = i + 1
+            }
+            clo.COMMAND_LINE_OPTION_TYPE_BOOLEAN => {
+                // boolean flag has optional value true, false, others
+                const opt_value = args[i]
+                // check next argument as boolean flag value
+                p.set(a, opt.name, p.store.new_boolean(a, opt_value != "false"))
+                // try to consume next argument as value for boolean flag; do not consume argument if it is not "true" or "false"
+                if (opt_value == "false" or opt_value == "true") {
+                    i = i + 1
+                }
+            }
+            clo.COMMAND_LINE_OPTION_TYPE_STRING => {
+                if (p.validate_json_option_value(a, opt, args[i])) {
+                    if (clo.path_kind_is_rooted(opt.path_kind) and is_network_path_value(a, args[i], p.current_directory)) {
+                        p.error_(a, dg.NETWORK_PATH_0_IS_NOT_SUPPORTED, [_]str{ args[i] }[0..])
+                    } else {
+                        p.set(a, opt.name, p.store.new_string(a, args[i]))
+                    }
+                }
+                i = i + 1
+            }
+            clo.COMMAND_LINE_OPTION_TYPE_LIST => {
+                const errors_before = @len(p.errors)
+                const result = p.parse_list_type_option(a, opt, args[i])
+                p.set(a, opt.name, result)
+                if (@len(p.store.items_of(result)) > 0 or @len(p.errors) > errors_before) {
+                    i = i + 1
+                }
+            }
+            clo.COMMAND_LINE_OPTION_TYPE_LIST_OR_ELEMENT => {
+                // If not a primitive, the possible types are specified in what is effectively a map of options.
+                @panic("listOrElement not supported here")
+            }
+            else => {
+                const val = p.convert_json_option_of_enum_type(a, opt, trim_ascii_space(args[i]))
+                p.set(a, opt.name, val)
+                i = i + 1
+            }
+        }
+        return i
+    }
+
+    // ParseListTypeOption, for lists of strings and of enums.
+    fn parse_list_type_option(inout p: CommandLineParser, a: Allocator, opt: clo.CommandLineOption, value_in: str) values.ValueId {
+        const value = trim_ascii_space(value_in)
+        var items: Buf(values.ValueId) = .empty
+        defer a.free(items)
+        if (strings.has_prefix(value, "-") or @len(value) == 0) {
+            return p.store.new_list(a, items[0..])
+        }
+        const elements = opt.elements()
+        var start: i64 = 0
+        var k: i64 = 0
+        while (k <= @len(value)) {
+            if (k == @len(value) or value[k] == ',') {
+                const v = value[start..k]
+                start = k + 1
+                if (elements.kind == clo.COMMAND_LINE_OPTION_TYPE_STRING) {
+                    if (p.validate_json_option_value(a, elements, v) and @len(v) != 0) {
+                        a.push(&items, p.store.new_string(a, v))
+                    }
+                } else if (elements.kind == clo.COMMAND_LINE_OPTION_TYPE_ENUM) {
+                    const errors_before = @len(p.errors)
+                    const val = p.convert_json_option_of_enum_type(a, elements, trim_ascii_space(v))
+                    if (@len(p.errors) == errors_before and val != values.VALUE_ID_NONE and p.store.kind(val) == values.VALUE_KIND_STRING and @len(p.store.get(val).string) != 0) {
+                        a.push(&items, val)
+                    }
+                } else {
+                    // only string and enum/object types currently allowed as list entries
+                    @panic("List of this kind is not yet supported.")
+                }
+            }
+            k = k + 1
+        }
+        return p.store.new_list(a, items[0..])
+    }
+
+    // convertJsonOptionOfEnumType: the enum value of key, or VALUE_ID_NONE (Go's nil).
+    fn convert_json_option_of_enum_type(inout p: CommandLineParser, a: Allocator, opt: clo.CommandLineOption, value: str) values.ValueId {
+        if (@len(value) == 0) {
+            return values.VALUE_ID_NONE
+        }
+        const key = strings.to_lower(a, value)
+        defer a.free(key)
+        if (!clo.has_enum_map(opt.name)) {
+            return values.VALUE_ID_NONE
+        }
+        const ei = clo.find_enum_entry(opt.name, key[0..])
+        if (ei >= 0) {
+            const e = clo.enum_entry(ei)
+            // lib's values are file names; the other enums' are numbers.
+            if (@len(e.file) != 0) {
+                return p.store.new_string(a, e.file)
+            }
+            return p.store.new_number(a, @as(f64, e.value))
+        }
+        p.create_diagnostic_for_invalid_enum_type(a, opt)
+        return values.VALUE_ID_NONE
+    }
+
+    fn validate_json_option_value(inout p: CommandLineParser, a: Allocator, opt: clo.CommandLineOption, val: str) bool {
+        if (opt.extra_validation == clo.EXTRA_VALIDATION_LOCALE and !is_locale(val)) {
+            p.error_(a, dg.LOCALE_MUST_BE_AN_IETF_BCP_47_LANGUAGE_TAG_EXAMPLES_COLON_0_1, [_]str{ "en", "ja-jp" }[0..])
+            return false
+        }
+        return true
+    }
+
+    fn create_diagnostic_for_invalid_enum_type(inout p: CommandLineParser, a: Allocator, opt: clo.CommandLineOption) void {
+        const names = clo.enum_keys_string(a, opt.name)
+        defer a.free(names)
+        const opt_name = a.concat("--", opt.name)
+        defer a.free(opt_name)
+        p.error_(a, dg.ARGUMENT_FOR_0_OPTION_MUST_BE_COLON_1, [_]str{ a.leak(opt_name), a.leak(names) }[0..])
+    }
+
+    fn create_unknown_option_error(inout p: CommandLineParser, a: Allocator, unknown_option: str, unknown_option_error_text: str) void {
+        const lower = strings.to_lower(a, unknown_option)
+        defer a.free(lower)
+        const other = namemap.name_map_get(namemap.OPTION_LIST_BUILD, lower[0..])
+        if (other >= 0) {
+            // tscbuildoption
+            const other_option = namemap.option_at(namemap.OPTION_LIST_BUILD, other)
+            const message = if (other_option.name == "build") dg.OPTION_BUILD_MUST_BE_THE_FIRST_COMMAND_LINE_ARGUMENT else dg.COMPILER_OPTION_0_MAY_ONLY_BE_USED_WITH_BUILD
+            p.error_(a, message, [_]str{ unknown_option }[0..])
+            return
+        }
+        const text = if (@len(unknown_option_error_text) != 0) unknown_option_error_text else unknown_option
+        const possible = namemap.get_spelling_suggestion(a, namemap.OPTION_LIST_COMPILER, unknown_option)
+        if (@len(possible) != 0) {
+            p.error_(a, dg.UNKNOWN_COMPILER_OPTION_0_DID_YOU_MEAN_1, [_]str{ text, possible }[0..])
+            return
+        }
+        p.error_(a, dg.UNKNOWN_COMPILER_OPTION_0, [_]str{ text }[0..])
+    }
+}
+
+// strings.TrimSpace and strings.TrimFunc(_, stringutil.IsWhiteSpaceLike) for
+// the ASCII white space option values carry.
+fn trim_ascii_space(s: str) str {
+    var start: i64 = 0
+    var end = @len(s)
+    while (start < end and is_ascii_space(s[start])) {
+        start = start + 1
+    }
+    while (end > start and is_ascii_space(s[end - 1])) {
+        end = end - 1
+    }
+    return s[start..end]
+}
+
+fn is_ascii_space(c: u8) bool {
+    return c == ' ' or c == '\t' or c == '\n' or c == '\r' or c == 11 or c == 12
+}
+
+fn get_input_option_name(input: str) str {
+    // removes at most two leading '-' from the input string
+    var start: i64 = 0
+    while (start < 2 and start < @len(input) and input[start] == '-') {
+        start = start + 1
+    }
+    return input[start..]
+}
+
+fn get_compiler_option_value_type_string(a: Allocator, option: clo.CommandLineOption) Buf(u8) {
+    if (option.kind == clo.COMMAND_LINE_OPTION_TYPE_LIST_OR_ELEMENT) {
+        const inner = get_compiler_option_value_type_string(a, option.elements())
+        defer a.free(inner)
+        return a.concat(inner[0..], " or Array")
+    }
+    if (option.kind == clo.COMMAND_LINE_OPTION_TYPE_LIST) {
+        return a.concat("Array", "")
+    }
+    return a.concat(clo.kind_string(option.kind), "")
+}
+
+fn int_str(a: Allocator, n: i64) str {
+    const buf = jsnum_str.to_string(a, @as(jsnum.Number, @as(f64, n)))
+    defer a.free(buf)
+    return a.leak(buf)
+}
+
+// Whether Go's strconv.Atoi accepts s: an optional sign and decimal digits.
+fn is_go_atoi(s: str) bool {
+    var i: i64 = 0
+    if (@len(s) > 0 and (s[0] == '+' or s[0] == '-')) {
+        i = 1
+    }
+    if (i >= @len(s)) {
+        return false
+    }
+    while (i < @len(s)) {
+        if (s[i] < '0' or s[i] > '9') {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// Go uses golang.org/x/text/language.Parse; this accepts the same
+// shape of tag: subtags of 1 to 8 letters or digits between '-' or '_',
+// the first of them 2 to 8 letters.
+fn is_locale(s: str) bool {
+    var start: i64 = 0
+    var first = true
+    var i: i64 = 0
+    while (i <= @len(s)) {
+        if (i == @len(s) or s[i] == '-' or s[i] == '_') {
+            const n = i - start
+            if (n < 1 or n > 8 or (first and n < 2)) {
+                return false
+            }
+            var j = start
+            while (j < i) {
+                const c = s[j]
+                const is_alpha = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z')
+                const is_digit = c >= '0' and c <= '9'
+                if (!is_alpha and !(is_digit and !first)) {
+                    return false
+                }
+                j = j + 1
+            }
+            first = false
+            start = i + 1
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// nativepath.IsNetworkPath of the path resolved against base_path.
+fn is_network_path_value(a: Allocator, value: str, base_path: str) bool {
+    const path = tspath.get_normalized_absolute_path(a, value, @as(rp.RootedDirectoryPath, base_path))
+    defer a.free(path)
+    return is_network_path(path[0..])
+}
+
+fn is_any_directory_separator(c: u8) bool {
+    return c == '/' or c == '\\'
+}
+
+fn is_network_path(path: []u8) bool {
+    if (@len(path) < 2 or !is_any_directory_separator(path[0])) {
+        return false
+    }
+    if (is_any_directory_separator(path[1])) {
+        return true
+    }
+    return @len(path) >= 3 and path[1] == '?' and path[2] == '?' and (@len(path) == 3 or is_any_directory_separator(path[3]))
+}
+
+fn parse_command_line(a: Allocator, command_line: []str, fs: vfs.MemFS, current_directory: str) ParsedCommandLine {
+    var p = CommandLineParser{
+        .current_directory = current_directory,
+        .options = values.new_option_map(),
+        .store = values.new_value_store(a),
+        .file_names = .empty,
+        .diags = diag.new_diagnostic_store(a),
+        .errors = .empty,
+        .response_file_stack = .empty,
+    }
+    p.parse_strings(a, fs, command_line)
+    a.free(p.response_file_stack)
+
+    // Go converts a clone of the raw options; Raw keeps them as written.
+    var converted = values.new_option_map()
+    var i: i64 = 0
+    while (i < @len(p.options.keys)) {
+        converted.set(a, p.options.keys[i], p.options.values[i])
+        i = i + 1
+    }
+    ph.convert_to_options_with_absolute_paths(a, &converted, &p.store, current_directory)
+    var options = co.empty_compiler_options()
+    var path_options = co.empty_compiler_path_options()
+    ph.convert_map_to_compiler_options(a, converted, p.store, &options, &path_options)
+    converted.free(a)
+
+    var file_names: Buf(Buf(u8)) = .empty
+    for (p.file_names) |fname| {
+        a.push(&file_names, tspath.get_normalized_absolute_path(a, fname, @as(rp.RootedDirectoryPath, current_directory)))
+    }
+    return ParsedCommandLine{
+        .options = options,
+        .path_options = path_options,
+        .file_names = file_names,
+        .root_file_names_for_diagnostics = p.file_names,
+        .raw = p.options,
+        .store = p.store,
+        .diags = p.diags,
+        .errors = p.errors,
+    }
+}

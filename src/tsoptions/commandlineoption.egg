@@ -1,0 +1,204 @@
+// Port of tsc/internal/tsoptions/commandlineoption.go. Go keeps the element
+// options, enum maps and deprecated keys of an option in maps keyed by its
+// name; here they are the tables of declarations_generated.egg.
+uses alloc
+
+const diagnostics = @import("../diagnostics/diagnostics.egg")
+const decls = @import("declarations_generated.egg")
+
+const CommandLineOptionKind = distinct u8
+
+const COMMAND_LINE_OPTION_TYPE_STRING: CommandLineOptionKind = 0
+const COMMAND_LINE_OPTION_TYPE_NUMBER: CommandLineOptionKind = 1
+const COMMAND_LINE_OPTION_TYPE_BOOLEAN: CommandLineOptionKind = 2
+const COMMAND_LINE_OPTION_TYPE_OBJECT: CommandLineOptionKind = 3
+const COMMAND_LINE_OPTION_TYPE_LIST: CommandLineOptionKind = 4
+const COMMAND_LINE_OPTION_TYPE_LIST_OR_ELEMENT: CommandLineOptionKind = 5
+const COMMAND_LINE_OPTION_TYPE_ENUM: CommandLineOptionKind = 6 // map
+
+// Go's CommandLineOptionKind is the string itself.
+fn kind_string(k: CommandLineOptionKind) str {
+    switch (k) {
+        COMMAND_LINE_OPTION_TYPE_STRING => { return "string" }
+        COMMAND_LINE_OPTION_TYPE_NUMBER => { return "number" }
+        COMMAND_LINE_OPTION_TYPE_BOOLEAN => { return "boolean" }
+        COMMAND_LINE_OPTION_TYPE_OBJECT => { return "object" }
+        COMMAND_LINE_OPTION_TYPE_LIST => { return "list" }
+        COMMAND_LINE_OPTION_TYPE_LIST_OR_ELEMENT => { return "listOrElement" }
+        else => { return "enum" }
+    }
+}
+
+const CommandLineOptionPathKind = distinct u8
+
+const COMMAND_LINE_OPTION_PATH_KIND_NONE: CommandLineOptionPathKind = 0
+const COMMAND_LINE_OPTION_PATH_KIND_FILE: CommandLineOptionPathKind = 1
+const COMMAND_LINE_OPTION_PATH_KIND_DIRECTORY: CommandLineOptionPathKind = 2
+const COMMAND_LINE_OPTION_PATH_KIND_FILE_OR_DIRECTORY: CommandLineOptionPathKind = 3
+const COMMAND_LINE_OPTION_PATH_KIND_SOURCE_MAP_LOCATION: CommandLineOptionPathKind = 4
+const COMMAND_LINE_OPTION_PATH_KIND_FILE_SPEC: CommandLineOptionPathKind = 5
+const COMMAND_LINE_OPTION_PATH_KIND_PATH_PATTERN: CommandLineOptionPathKind = 6
+const COMMAND_LINE_OPTION_PATH_KIND_RESOLVED_PATH_PATTERN: CommandLineOptionPathKind = 7
+const COMMAND_LINE_OPTION_PATH_KIND_CONFIG_LOCATOR: CommandLineOptionPathKind = 8
+
+fn path_kind_is_rooted(k: CommandLineOptionPathKind) bool {
+    return k == COMMAND_LINE_OPTION_PATH_KIND_FILE or
+        k == COMMAND_LINE_OPTION_PATH_KIND_DIRECTORY or
+        k == COMMAND_LINE_OPTION_PATH_KIND_FILE_OR_DIRECTORY or
+        k == COMMAND_LINE_OPTION_PATH_KIND_RESOLVED_PATH_PATTERN
+}
+
+fn path_kind_is_file_system_path(k: CommandLineOptionPathKind) bool {
+    return k == COMMAND_LINE_OPTION_PATH_KIND_FILE or
+        k == COMMAND_LINE_OPTION_PATH_KIND_DIRECTORY or
+        k == COMMAND_LINE_OPTION_PATH_KIND_FILE_OR_DIRECTORY
+}
+
+// Go's DefaultValueDescription is an any: a bool, message, number, string,
+// core.TSUnknown or core.ScriptTargetLatestStandard.
+const DefaultValueKind = distinct u8
+
+const DEFAULT_VALUE_NONE: DefaultValueKind = 0
+const DEFAULT_VALUE_BOOLEAN: DefaultValueKind = 1
+const DEFAULT_VALUE_MESSAGE: DefaultValueKind = 2
+const DEFAULT_VALUE_NUMBER: DefaultValueKind = 3
+const DEFAULT_VALUE_STRING: DefaultValueKind = 4
+const DEFAULT_VALUE_UNKNOWN: DefaultValueKind = 5
+const DEFAULT_VALUE_SCRIPT_TARGET_LATEST_STANDARD: DefaultValueKind = 6
+
+const ExtraValidation = distinct u8
+
+const EXTRA_VALIDATION_NONE: ExtraValidation = 0
+const EXTRA_VALIDATION_LOCALE: ExtraValidation = 1
+
+const CommandLineOption = struct {
+    name: str
+    short_name: str
+    kind: CommandLineOptionKind
+
+    // used in parsing
+    path_kind: CommandLineOptionPathKind
+    is_file_path: bool
+    is_tsconfig_only: bool
+    is_command_line_only: bool
+
+    // used in output
+    description: diagnostics.Message // 0 if none
+    default_value_kind: DefaultValueKind
+    default_value_boolean: bool
+    default_value_message: diagnostics.Message
+    default_value_number: i64
+    default_value_string: str
+    show_in_simplified_help_view: bool
+
+    // used in output in serializing and generate tsconfig
+    category: diagnostics.Message // 0 if none
+
+    // What kind of extra validation `validateJsonOptionValue` should do
+    extra_validation: ExtraValidation
+
+    // checks that option with number type has value >= minValue
+    min_value: i64
+
+    // used for CommandLineOptionTypeList
+    list_preserve_falsy_values: bool
+
+    fn is_enum(self: CommandLineOption) bool {
+        return self.kind == COMMAND_LINE_OPTION_TYPE_ENUM
+    }
+
+    // The element option of a list option (Go: Elements); has_elements says whether there is one.
+    fn has_elements(self: CommandLineOption) bool {
+        if (self.kind != COMMAND_LINE_OPTION_TYPE_LIST and self.kind != COMMAND_LINE_OPTION_TYPE_LIST_OR_ELEMENT) {
+            return false
+        }
+        return find_element_option(self.name) >= 0
+    }
+
+    fn elements(self: CommandLineOption) CommandLineOption {
+        const i = find_element_option(self.name)
+        if (i < 0) {
+            @panic("option has no element option")
+        }
+        return decls.COMMAND_LINE_OPTION_ELEMENTS[i]
+    }
+
+    fn disallow_null_or_undefined(self: CommandLineOption) bool {
+        return self.name == "extends"
+    }
+}
+
+fn find_element_option(name: str) i64 {
+    var i: i64 = 0
+    while (i < @len(decls.COMMAND_LINE_OPTION_ELEMENTS)) {
+        if (decls.COMMAND_LINE_OPTION_ELEMENTS[i].name == name) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+// One entry of an option's enum map (Go: commandLineOptionEnumMap), of the
+// deprecated keys, or of the target-to-lib map: value is the enum value,
+// file the lib file name for lib (whose values are strings).
+const EnumEntry = struct {
+    option: str
+    key: str
+    value: i32
+    file: str
+}
+
+// The index in ENUM_ENTRIES of key in option's enum map, or -1.
+fn find_enum_entry(option: str, key: []u8) i64 {
+    var i: i64 = 0
+    while (i < @len(decls.ENUM_ENTRIES)) {
+        const e = decls.ENUM_ENTRIES[i]
+        if (e.option == option and e.key == key) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn has_enum_map(option: str) bool {
+    for (decls.ENUM_ENTRIES) |e| {
+        if (e.option == option) {
+            return true
+        }
+    }
+    return false
+}
+
+fn is_deprecated_enum_key(option: str, key: str) bool {
+    for (decls.DEPRECATED_ENUM_KEYS) |e| {
+        if (e.option == option and e.key == key) {
+            return true
+        }
+    }
+    return false
+}
+
+// The keys of option's enum map in order, quoted and comma separated, as
+// createDiagnosticForInvalidEnumType lists them (deprecated keys left out).
+fn enum_keys_string(a: Allocator, option: str) Buf(u8) {
+    var out: Buf(u8) = .empty
+    var first = true
+    for (decls.ENUM_ENTRIES) |e| {
+        if (e.option == option and !is_deprecated_enum_key(option, e.key)) {
+            if (!first) {
+                a.append_str(&out, ", ")
+            }
+            first = false
+            a.push(&out, '\'')
+            a.append_str(&out, e.key)
+            a.push(&out, '\'')
+        }
+    }
+    return out
+}
+
+fn enum_entry(i: i64) EnumEntry {
+    return decls.ENUM_ENTRIES[i]
+}

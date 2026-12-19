@@ -1,0 +1,199 @@
+// tsoptions.ParseCommandLine: test/tsoptions_commandline.expected is what the
+// Go code prints for the same command lines (tools/goref.sh tsoptions_commandline).
+uses alloc
+uses io
+
+const co = @import("tsegg/core/compileroptions")
+const tristate = @import("tsegg/core/tristate")
+const jsnum = @import("tsegg/jsnum/jsnum")
+const jsnum_str = @import("tsegg/jsnum/string")
+const tspath = @import("tsegg/tspath/path")
+const vfs = @import("tsegg/vfs/vfs")
+const values = @import("tsegg/tsoptions/values")
+const clp = @import("tsegg/tsoptions/commandlineparser")
+
+fn append_quoted(a: Allocator, inout out: Buf(u8), s: []u8) void {
+    a.push(&out, '"')
+    for (s) |c| {
+        if (c == '"' or c == '\\') {
+            a.push(&out, '\\')
+        }
+        a.push(&out, c)
+    }
+    a.push(&out, '"')
+}
+
+fn append_number(a: Allocator, inout out: Buf(u8), n: f64) void {
+    const s = jsnum_str.to_string(a, @as(jsnum.Number, n))
+    defer a.free(s)
+    a.append_str(&out, s[0..])
+}
+
+fn append_value(a: Allocator, inout out: Buf(u8), store: values.ValueStore, id: values.ValueId) void {
+    const v = store.get(id)
+    switch (v.kind) {
+        values.VALUE_KIND_NULL => { a.append_str(&out, "null") }
+        values.VALUE_KIND_BOOLEAN => { a.append_str(&out, if (v.boolean) "true" else "false") }
+        values.VALUE_KIND_NUMBER => { append_number(a, &out, v.number) }
+        values.VALUE_KIND_STRING => { append_quoted(a, &out, v.string) }
+        values.VALUE_KIND_LIST => {
+            a.push(&out, '[')
+            var i: i64 = 0
+            for (store.items_of(id)) |item| {
+                if (i > 0) {
+                    a.append_str(&out, ", ")
+                }
+                append_value(a, &out, store, item)
+                i = i + 1
+            }
+            a.push(&out, ']')
+        }
+        else => {
+            a.push(&out, '{')
+            const keys = store.keys_of(id)
+            const items = store.items_of(id)
+            var i: i64 = 0
+            while (i < @len(keys)) {
+                if (i > 0) {
+                    a.append_str(&out, ", ")
+                }
+                append_quoted(a, &out, keys[i])
+                a.append_str(&out, ": ")
+                append_value(a, &out, store, items[i])
+                i = i + 1
+            }
+            a.push(&out, '}')
+        }
+    }
+}
+
+fn append_list(a: Allocator, inout out: Buf(u8), items: []Buf(u8)) void {
+    a.push(&out, '[')
+    var i: i64 = 0
+    while (i < @len(items)) {
+        if (i > 0) {
+            a.append_str(&out, ", ")
+        }
+        append_quoted(a, &out, items[i][0..])
+        i = i + 1
+    }
+    a.push(&out, ']')
+}
+
+fn tri(t: tristate.Tristate) str {
+    if (t == tristate.TS_TRUE) {
+        return "true"
+    }
+    if (t == tristate.TS_FALSE) {
+        return "false"
+    }
+    return "unknown"
+}
+
+fn run(a: Allocator, io: Io, fs: vfs.MemFS, args: []str) void {
+    var title: Buf(u8) = .empty
+    defer a.free(title)
+    a.append_str(&title, "=== ")
+    var i: i64 = 0
+    while (i < @len(args)) {
+        if (i > 0) {
+            a.push(&title, ' ')
+        }
+        a.append_str(&title, args[i])
+        i = i + 1
+    }
+    io.print(title)
+
+    const parsed = clp.parse_command_line(a, args, fs, "/home/proj")
+    defer parsed.free(a)
+    i = 0
+    while (i < @len(parsed.raw.keys)) {
+        var line: Buf(u8) = .empty
+        defer a.free(line)
+        a.append_str(&line, "raw ")
+        a.append_str(&line, parsed.raw.keys[i])
+        a.append_str(&line, " = ")
+        append_value(a, &line, parsed.store, parsed.raw.values[i])
+        io.print(line)
+        i = i + 1
+    }
+    for (parsed.file_names) |f| {
+        io.print("file ", f)
+    }
+    for (parsed.errors) |e| {
+        const d = parsed.diags.get(e)
+        const msg = d.message.localize(a, parsed.diags.message_args(e))
+        defer a.free(msg)
+        io.print("TS", d.code, ": ", msg)
+    }
+    const o = parsed.options
+    var line: Buf(u8) = .empty
+    defer a.free(line)
+    a.append_str(&line, "target=")
+    append_number(a, &line, @as(f64, @as(i32, o.target)))
+    a.append_str(&line, " module=")
+    append_number(a, &line, @as(f64, @as(i32, o.module)))
+    a.append_str(&line, " moduleResolution=")
+    append_number(a, &line, @as(f64, @as(i32, o.module_resolution)))
+    a.append_str(&line, " jsx=")
+    append_number(a, &line, @as(f64, @as(i32, o.jsx)))
+    a.append_str(&line, " newLine=")
+    append_number(a, &line, @as(f64, @as(i32, o.new_line)))
+    a.append_str(&line, " moduleDetection=")
+    append_number(a, &line, @as(f64, @as(i32, o.module_detection)))
+    a.append_str(&line, " strict=")
+    a.append_str(&line, tri(o.strict))
+    a.append_str(&line, " noEmit=")
+    a.append_str(&line, tri(o.no_emit))
+    a.append_str(&line, " declaration=")
+    a.append_str(&line, tri(o.declaration))
+    a.append_str(&line, " outDir=")
+    append_quoted(a, &line, o.out_dir)
+    a.append_str(&line, " project=")
+    append_quoted(a, &line, o.project)
+    a.append_str(&line, " locale=")
+    append_quoted(a, &line, o.locale)
+    a.append_str(&line, " maxNodeModuleJsDepth=")
+    if (o.max_node_module_js_depth < 0) {
+        a.append_str(&line, "nil")
+    } else {
+        append_number(a, &line, @as(f64, o.max_node_module_js_depth))
+    }
+    io.print(line)
+    var line2: Buf(u8) = .empty
+    defer a.free(line2)
+    a.append_str(&line2, "lib=")
+    append_list(a, &line2, parsed.path_options.lib[0..])
+    a.append_str(&line2, " types=")
+    append_list(a, &line2, parsed.path_options.types[0..])
+    a.append_str(&line2, " rootDirs=")
+    append_list(a, &line2, parsed.path_options.root_dirs[0..])
+    a.append_str(&line2, " typeRoots=")
+    append_list(a, &line2, parsed.path_options.type_roots[0..])
+    io.print(line2)
+}
+
+fn main(a: Allocator, io: Io) void {
+    var fs = vfs.new_mem_fs(tspath.CASE_SENSITIVE)
+    defer fs.free(a)
+    fs.add_file(a, "/home/proj/args.rsp", "--strict \"src/a b.ts\"\n  --outDir out\n")
+    fs.add_file(a, "/home/proj/bad.rsp", "--noEmit \"unterminated")
+    run(a, io, fs, [_]str{ "a.ts", "b.ts" }[0..])
+    run(a, io, fs, [_]str{ "--target", "es2020", "--module", "NodeNext", "--strict", "--outDir", "dist", "src/index.ts" }[0..])
+    run(a, io, fs, [_]str{ "-p", "tsconfig.json", "--noEmit", "false", "--declaration", "true", "x.ts" }[0..])
+    run(a, io, fs, [_]str{ "--lib", "es2020,dom,esnext.array", "--types", "node,jest", "main.ts" }[0..])
+    run(a, io, fs, [_]str{ "--target", "es3" }[0..])
+    run(a, io, fs, [_]str{ "--lib", "es2020,nope" }[0..])
+    run(a, io, fs, [_]str{ "--strcit", "--outdir", "o" }[0..])
+    run(a, io, fs, [_]str{ "--incremental", "--verbose" }[0..])
+    run(a, io, fs, [_]str{ "--build" }[0..])
+    run(a, io, fs, [_]str{ "--maxNodeModuleJsDepth", "2", "--maxNodeModuleJsDepth", "x" }[0..])
+    run(a, io, fs, [_]str{ "--outDir" }[0..])
+    run(a, io, fs, [_]str{ "--paths", "x" }[0..])
+    run(a, io, fs, [_]str{ "--rootDirs", "a,b/c", "--typeRoots", "./types" }[0..])
+    run(a, io, fs, [_]str{ "--locale", "ja-jp", "--locale", "not a locale" }[0..])
+    run(a, io, fs, [_]str{ "@args.rsp", "main.ts" }[0..])
+    run(a, io, fs, [_]str{ "@bad.rsp", "@missing.rsp" }[0..])
+    run(a, io, fs, [_]str{ "--outDir", "//server/share" }[0..])
+    run(a, io, fs, [_]str{ "--target", "null", "--jsx", "react-jsx", "--newLine", "LF", "--moduleDetection", "force" }[0..])
+}

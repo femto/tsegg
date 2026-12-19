@@ -2,11 +2,18 @@
 // Ported from tsc/internal/checker/checker.go.
 uses alloc
 
+const map = @import("std/map")
 const ast = @import("../ast/ast_generated.egg")
 const diag = @import("../ast/diagnostic.egg")
 const kind_gen = @import("../ast/kind_generated.egg")
 const mf = @import("../ast/modifierflags.egg")
 const nf = @import("../ast/nodeflags.egg")
+const flw = @import("../ast/flow.egg")
+const symf = @import("../ast/symbolflags.egg")
+const sym = @import("../ast/symbol.egg")
+const nr = @import("../binder/nameresolver.egg")
+const co = @import("../core/compileroptions.egg")
+const ast_util = @import("../ast/utilities.egg")
 const core_text = @import("../core/text.egg")
 const diagnostics = @import("../diagnostics/diagnostics.egg")
 const dg = @import("../diagnostics/diagnostics_generated.egg")
@@ -17,6 +24,8 @@ const te = @import("../transformers/typeeraser.egg")
 const tf = @import("typeflags.egg")
 const types = @import("types.egg")
 const rel = @import("relater.egg")
+const flow = @import("flow.egg")
+const inference = @import("inference.egg")
 
 const CheckerOptions = struct {
     strict_null_checks: bool
@@ -30,11 +39,19 @@ fn default_checker_options() CheckerOptions {
     }
 }
 
+const ValueBindingKind = distinct u8
+
+const VALUE_BINDING_OTHER: ValueBindingKind = 0 // functions, classes, enums: never narrowed
+const VALUE_BINDING_VARIABLE: ValueBindingKind = 1
+const VALUE_BINDING_PARAMETER: ValueBindingKind = 2 // parameters and catch variables: always initialized
+
 const ValueBinding = struct {
     name: str
     type_id: types.TypeId
     is_const: bool
     scope_depth: i64
+    decl_node: ast.NodeId
+    kind: ValueBindingKind
 }
 
 const TypeBinding = struct {
@@ -43,15 +60,22 @@ const TypeBinding = struct {
     scope_depth: i64
     decl_node: ast.NodeId // non-NONE when lazily resolved for forward type references
     resolving: bool
+    alias_name: str // the name of a type alias ("" for other declarations)
+    alias_tps_start: i64 // a generic type alias's type parameters: tp_pool[start..start+len]
+    alias_tps_len: i64
 }
 
 const CheckResult = struct {
     diags: diag.DiagnosticStore
     diag_ids: Buf(diag.DiagnosticId)
+    symbols: sym.SymbolStore
+    flows: flw.FlowStore
 
     fn free(sink self: CheckResult, a: Allocator) void {
         self.diags.free(a)
         a.free(self.diag_ids)
+        self.symbols.free(a)
+        self.flows.free(a)
     }
 }
 
@@ -74,6 +98,30 @@ const Checker = struct {
     current_return_type: types.TypeId
     current_this_type: types.TypeId
 
+    // The binder's symbols and control flow graph, and name resolution over them.
+    symbols: sym.SymbolStore
+    flows: flw.FlowStore
+    resolver: nr.NameResolver
+    resolved_symbols: map.HashMap(ast.NodeId, ast.SymbolId)
+    // The type check_expression computed for each expression, for flow analysis.
+    node_types: map.HashMap(ast.NodeId, types.TypeId)
+    suppress_diags: i64
+    // Control flow analysis state (flow.egg).
+    flow_depth: i64
+    flow_analysis_disabled: bool
+    reduce_labels: Buf(flw.FlowReduceLabelData)
+    flow_loop_stack: Buf(flow.FlowLoopInfo)
+    flow_loop_types: Buf(types.TypeId)
+    // Type parameters of generic type aliases (TypeBinding.alias_tps_*).
+    tp_pool: Buf(types.TypeId)
+    last_alias_tps_start: i64
+    last_alias_tps_len: i64
+    // `infer X` type parameters declared in the extends type being resolved.
+    infer_type_params: Buf(types.TypeId)
+    // Return expression types of the function bodies being checked without a return type annotation.
+    inferred_returns: Buf(types.TypeId)
+    instantiation_depth: i64
+
     fn free(sink self: Checker, a: Allocator) void {
         self.ts.free(a)
         self.relater.free(a)
@@ -81,6 +129,16 @@ const Checker = struct {
         a.free(self.diag_ids)
         a.free(self.values)
         a.free(self.type_bindings)
+        self.symbols.free(a)
+        self.flows.free(a)
+        a.free(self.resolved_symbols)
+        a.free(self.node_types)
+        a.free(self.reduce_labels)
+        a.free(self.flow_loop_stack)
+        a.free(self.flow_loop_types)
+        a.free(self.tp_pool)
+        a.free(self.infer_type_params)
+        a.free(self.inferred_returns)
     }
 
     fn push_scope(inout self: Checker) void {
@@ -98,10 +156,14 @@ const Checker = struct {
     }
 
     fn define_value(inout self: Checker, a: Allocator, name: str, type_id: types.TypeId, is_const: bool) void {
-        self.define_value_at_scope(a, name, type_id, is_const, self.scope_depth)
+        self.define_binding(a, name, type_id, is_const, self.scope_depth, ast.NODE_ID_NONE, VALUE_BINDING_OTHER)
     }
 
     fn define_value_at_scope(inout self: Checker, a: Allocator, name: str, type_id: types.TypeId, is_const: bool, depth: i64) void {
+        self.define_binding(a, name, type_id, is_const, depth, ast.NODE_ID_NONE, VALUE_BINDING_OTHER)
+    }
+
+    fn define_binding(inout self: Checker, a: Allocator, name: str, type_id: types.TypeId, is_const: bool, depth: i64, decl_node: ast.NodeId, kind: ValueBindingKind) void {
         // Insert before any deeper-scoped bindings so pop_scope preserves outer bindings
         var insert_idx = @len(self.values)
         while (insert_idx > 0 and self.values[insert_idx - 1].scope_depth > depth) {
@@ -112,6 +174,8 @@ const Checker = struct {
             .type_id = type_id,
             .is_const = is_const,
             .scope_depth = depth,
+            .decl_node = decl_node,
+            .kind = kind,
         })
         var i = @len(self.values) - 1
         while (i > insert_idx) {
@@ -131,17 +195,19 @@ const Checker = struct {
         return -1
     }
 
-    fn update_or_define_value(inout self: Checker, a: Allocator, name: str, type_id: types.TypeId, is_const: bool) void {
+    fn update_or_define_value(inout self: Checker, a: Allocator, name: str, type_id: types.TypeId, is_const: bool, decl_node: ast.NodeId) void {
         var i: i64 = @len(self.values) - 1
         while (i >= 0 and self.values[i].scope_depth == self.scope_depth) {
             if (self.values[i].name == name) {
                 self.values[i].type_id = type_id
                 self.values[i].is_const = is_const
+                self.values[i].decl_node = decl_node
+                self.values[i].kind = VALUE_BINDING_VARIABLE
                 return
             }
             i = i - 1
         }
-        self.define_value(a, name, type_id, is_const)
+        self.define_binding(a, name, type_id, is_const, self.scope_depth, decl_node, VALUE_BINDING_VARIABLE)
     }
 
     fn define_type(inout self: Checker, a: Allocator, name: str, type_id: types.TypeId) void {
@@ -151,6 +217,9 @@ const Checker = struct {
             .scope_depth = self.scope_depth,
             .decl_node = ast.NODE_ID_NONE,
             .resolving = false,
+            .alias_name = "",
+            .alias_tps_start = 0,
+            .alias_tps_len = 0,
         })
     }
 
@@ -161,6 +230,9 @@ const Checker = struct {
             .scope_depth = self.scope_depth,
             .decl_node = decl_node,
             .resolving = false,
+            .alias_name = "",
+            .alias_tps_start = 0,
+            .alias_tps_len = 0,
         })
     }
 
@@ -201,10 +273,17 @@ const Checker = struct {
                 if (dnode != ast.NODE_ID_NONE) {
                     if (!self.type_bindings[i].resolving) {
                         self.type_bindings[i].resolving = true
+                        self.last_alias_tps_start = 0
+                        self.last_alias_tps_len = 0
                         const resolved = self.resolve_type_decl(a, f, dnode, decl_depth)
                         self.type_bindings[i].type_id = resolved
                         self.type_bindings[i].decl_node = ast.NODE_ID_NONE
                         self.type_bindings[i].resolving = false
+                        if (f.kind(dnode) == kind_gen.KIND_TYPE_ALIAS_DECLARATION) {
+                            self.type_bindings[i].alias_name = name
+                            self.type_bindings[i].alias_tps_start = self.last_alias_tps_start
+                            self.type_bindings[i].alias_tps_len = self.last_alias_tps_len
+                        }
                         return resolved
                     }
                     if (f.kind(dnode) == kind_gen.KIND_TYPE_ALIAS_DECLARATION) {
@@ -228,8 +307,17 @@ const Checker = struct {
                 var tps: Buf(types.TypeId) = .empty
                 defer a.free(tps)
                 self.bind_type_parameters(a, f, ta.type_parameters, &tps)
-                const resolved = self.get_type_from_type_node(a, f, ta.type_)
+                var resolved = self.get_type_from_type_node(a, f, ta.type_)
                 self.pop_scope(a)
+                const start = @len(self.tp_pool)
+                for (tps) |tp| {
+                    a.push(&self.tp_pool, tp)
+                }
+                self.last_alias_tps_start = start
+                self.last_alias_tps_len = @len(tps)
+                if (@len(tps) == 0 and is_aliasable_type_node(f, ta.type_) and self.is_aliasable_type(resolved)) {
+                    resolved = self.ts.with_alias(a, resolved, f.identifier(ta.name).text, [_]types.TypeId{ types.TYPE_ID_NONE }[0..0])
+                }
                 return resolved
             }
             kind_gen.KIND_CLASS_DECLARATION => { return self.bind_class_declaration(a, f, s, decl_depth) }
@@ -253,10 +341,198 @@ const Checker = struct {
         }
     }
 
+    // The instantiation of a generic declared type (interface or class) for a
+    // type reference: a copy written as Name<targs>.
+    fn instantiate_declared_type(inout self: Checker, a: Allocator, id: types.TypeId, tps: []types.TypeId, targs: []types.TypeId) types.TypeId {
+        const obj = self.ts.objects[self.ts.data_idx(id)]
+        return self.instantiate_object_type(a, id, tps, targs, obj.name, targs, true)
+    }
+
+    fn instantiate_object_type(inout self: Checker, a: Allocator, id: types.TypeId, tps: []types.TypeId, targs: []types.TypeId, name: str, type_args: []types.TypeId, as_reference: bool) types.TypeId {
+        const obj = self.ts.objects[self.ts.data_idx(id)]
+        const obj_flags = self.ts.object_flags(id)
+        var snap_props: Buf(types.PropertyInfo) = .empty
+        defer a.free(snap_props)
+        for (self.ts.props_of(obj.props)) |p| {
+            a.push(&snap_props, p)
+        }
+        var new_props: Buf(types.PropertyInfo) = .empty
+        defer a.free(new_props)
+        for (snap_props) |p| {
+            a.push(&new_props, types.PropertyInfo{
+                .name = p.name,
+                .type_id = self.instantiate_type(a, p.type_id, tps, targs),
+                .is_optional = p.is_optional,
+                .is_readonly = p.is_readonly,
+            })
+        }
+        var snap_ii: Buf(types.IndexInfo) = .empty
+        defer a.free(snap_ii)
+        for (self.ts.index_infos_of(obj.index_infos)) |ii| {
+            a.push(&snap_ii, ii)
+        }
+        var new_ii: Buf(types.IndexInfo) = .empty
+        defer a.free(new_ii)
+        for (snap_ii) |ii| {
+            a.push(&new_ii, types.IndexInfo{
+                .param_name = ii.param_name,
+                .key_type = ii.key_type,
+                .value_type = self.instantiate_type(a, ii.value_type, tps, targs),
+                .is_readonly = ii.is_readonly,
+            })
+        }
+        var snap_cs: Buf(types.SignatureId) = .empty
+        defer a.free(snap_cs)
+        for (self.ts.sig_ids_of(obj.call_sigs)) |sg| {
+            a.push(&snap_cs, sg)
+        }
+        var new_cs: Buf(types.SignatureId) = .empty
+        defer a.free(new_cs)
+        for (snap_cs) |sg| {
+            a.push(&new_cs, self.instantiate_signature(a, sg, tps, targs))
+        }
+        var snap_ks: Buf(types.SignatureId) = .empty
+        defer a.free(snap_ks)
+        for (self.ts.sig_ids_of(obj.construct_sigs)) |sg| {
+            a.push(&snap_ks, sg)
+        }
+        var new_ks: Buf(types.SignatureId) = .empty
+        defer a.free(new_ks)
+        for (snap_ks) |sg| {
+            a.push(&new_ks, self.instantiate_signature(a, sg, tps, targs))
+        }
+        return self.ts.new_object_type(
+            a,
+            if (as_reference) obj_flags | tf.OBJECT_FLAGS_REFERENCE else obj_flags,
+            name,
+            [_]types.TypeId{ types.TYPE_ID_NONE }[0..0],
+            type_args,
+            new_props[0..],
+            new_cs[0..],
+            new_ks[0..],
+            new_ii[0..],
+        )
+    }
+
+    fn instantiate_signature(inout self: Checker, a: Allocator, sig_id: types.SignatureId, tps: []types.TypeId, targs: []types.TypeId) types.SignatureId {
+        const sig = self.ts.signature(sig_id)
+        var own_tps: Buf(types.TypeId) = .empty
+        defer a.free(own_tps)
+        for (self.ts.type_ids_of(sig.type_params)) |tp| {
+            a.push(&own_tps, tp)
+        }
+        var params: Buf(types.SignatureParam) = .empty
+        defer a.free(params)
+        for (self.ts.params_of(sig.params)) |p| {
+            a.push(&params, p)
+        }
+        var i: i64 = 0
+        while (i < @len(params)) {
+            params[i].type_id = self.instantiate_type(a, params[i].type_id, tps, targs)
+            i = i + 1
+        }
+        const ret = self.instantiate_type(a, sig.return_type, tps, targs)
+        return self.ts.new_signature(a, sig.kind, own_tps[0..], params[0..], ret)
+    }
+
+    // Whether instantiating id with a mapper from tps can change it.
+    fn could_contain_type_parameters(self: Checker, id: types.TypeId, tps: []types.TypeId, depth: i64) bool {
+        if (id == types.TYPE_ID_NONE or depth > 8) {
+            return false
+        }
+        switch (self.ts.kind(id)) {
+            types.TYPE_KIND_TYPE_PARAMETER => {
+                for (tps) |tp| {
+                    if (tp == id) {
+                        return true
+                    }
+                }
+                return false
+            }
+            types.TYPE_KIND_ARRAY => {
+                return self.could_contain_type_parameters(self.ts.arrays[self.ts.data_idx(id)].element_type, tps, depth + 1)
+            }
+            types.TYPE_KIND_TUPLE => {
+                for (self.ts.type_ids_of(self.ts.tuples[self.ts.data_idx(id)].element_types)) |e| {
+                    if (self.could_contain_type_parameters(e, tps, depth + 1)) {
+                        return true
+                    }
+                }
+                return false
+            }
+            types.TYPE_KIND_UNION, types.TYPE_KIND_INTERSECTION => {
+                for (self.ts.union_or_intersection_types(id)) |m| {
+                    if (self.could_contain_type_parameters(m, tps, depth + 1)) {
+                        return true
+                    }
+                }
+                return false
+            }
+            types.TYPE_KIND_OBJECT => {
+                const obj = self.ts.objects[self.ts.data_idx(id)]
+                for (self.ts.type_ids_of(obj.type_args)) |t| {
+                    if (self.could_contain_type_parameters(t, tps, depth + 1)) {
+                        return true
+                    }
+                }
+                for (self.ts.props_of(obj.props)) |p| {
+                    if (self.could_contain_type_parameters(p.type_id, tps, depth + 1)) {
+                        return true
+                    }
+                }
+                for (self.ts.index_infos_of(obj.index_infos)) |ii| {
+                    if (self.could_contain_type_parameters(ii.value_type, tps, depth + 1)) {
+                        return true
+                    }
+                }
+                for (self.ts.sig_ids_of(obj.call_sigs)) |sg| {
+                    if (self.signature_could_contain_type_parameters(sg, tps, depth + 1)) {
+                        return true
+                    }
+                }
+                for (self.ts.sig_ids_of(obj.construct_sigs)) |sg| {
+                    if (self.signature_could_contain_type_parameters(sg, tps, depth + 1)) {
+                        return true
+                    }
+                }
+                return false
+            }
+            types.TYPE_KIND_INDEX, types.TYPE_KIND_INDEXED_ACCESS, types.TYPE_KIND_CONDITIONAL, types.TYPE_KIND_MAPPED => {
+                return true
+            }
+            else => {
+                return false
+            }
+        }
+    }
+
+    fn signature_could_contain_type_parameters(self: Checker, sig_id: types.SignatureId, tps: []types.TypeId, depth: i64) bool {
+        const sig = self.ts.signature(sig_id)
+        for (self.ts.params_of(sig.params)) |p| {
+            if (self.could_contain_type_parameters(p.type_id, tps, depth)) {
+                return true
+            }
+        }
+        return self.could_contain_type_parameters(sig.return_type, tps, depth)
+    }
+
     fn instantiate_type(inout self: Checker, a: Allocator, id: types.TypeId, tps: []types.TypeId, targs: []types.TypeId) types.TypeId {
         if (id == types.TYPE_ID_NONE or @len(tps) == 0) {
             return id
         }
+        if (!self.could_contain_type_parameters(id, tps, 0)) {
+            return id
+        }
+        if (self.instantiation_depth >= 100) {
+            return id
+        }
+        self.instantiation_depth = self.instantiation_depth + 1
+        const result = self.instantiate_type_worker(a, id, tps, targs)
+        self.instantiation_depth = self.instantiation_depth - 1
+        return result
+    }
+
+    fn instantiate_type_worker(inout self: Checker, a: Allocator, id: types.TypeId, tps: []types.TypeId, targs: []types.TypeId) types.TypeId {
         switch (self.ts.kind(id)) {
             types.TYPE_KIND_TYPE_PARAMETER => {
                 var i: i64 = 0
@@ -278,104 +554,489 @@ const Checker = struct {
                 if (new_el == arr.element_type) { return id }
                 return self.ts.new_array_type(a, new_el, arr.is_readonly)
             }
-            types.TYPE_KIND_UNION => {
-                const orig = self.ts.union_or_intersection_types(id)
-                var snap: Buf(types.TypeId) = .empty
-                defer a.free(snap)
+            types.TYPE_KIND_TUPLE => {
+                const tup = self.ts.tuples[self.ts.data_idx(id)]
+                var ets: Buf(types.TypeId) = .empty
+                defer a.free(ets)
+                for (self.ts.type_ids_of(tup.element_types)) |e| {
+                    a.push(&ets, e)
+                }
+                var efs: Buf(tf.ElementFlags) = .empty
+                defer a.free(efs)
+                for (self.ts.elem_flags_of(tup.element_flags)) |e| {
+                    a.push(&efs, e)
+                }
                 var i: i64 = 0
-                while (i < @len(orig)) {
-                    a.push(&snap, orig[i])
+                while (i < @len(ets)) {
+                    ets[i] = self.instantiate_type(a, ets[i], tps, targs)
                     i = i + 1
                 }
-                var out: Buf(types.TypeId) = .empty
-                defer a.free(out)
-                i = 0
-                while (i < @len(snap)) {
-                    a.push(&out, self.instantiate_type(a, snap[i], tps, targs))
-                    i = i + 1
-                }
-                return self.ts.get_union_type(a, out[0..])
+                return self.ts.new_tuple_type(a, ets[0..], efs[0..], tup.is_readonly)
             }
-            types.TYPE_KIND_INTERSECTION => {
-                const orig = self.ts.union_or_intersection_types(id)
-                var snap: Buf(types.TypeId) = .empty
+            types.TYPE_KIND_UNION, types.TYPE_KIND_INTERSECTION => {
+                const snap = self.type_members_copy(a, id)
                 defer a.free(snap)
-                var i: i64 = 0
-                while (i < @len(orig)) {
-                    a.push(&snap, orig[i])
-                    i = i + 1
-                }
                 var out: Buf(types.TypeId) = .empty
                 defer a.free(out)
-                i = 0
-                while (i < @len(snap)) {
-                    a.push(&out, self.instantiate_type(a, snap[i], tps, targs))
-                    i = i + 1
+                for (snap) |m| {
+                    a.push(&out, self.instantiate_type(a, m, tps, targs))
                 }
-                return self.ts.get_intersection_type(a, out[0..])
+                const is_union = self.ts.kind(id) == types.TYPE_KIND_UNION
+                const result = if (is_union) self.ts.get_union_type(a, out[0..]) else self.ts.get_intersection_type(a, out[0..])
+                return self.instantiate_alias(a, id, result, tps, targs)
             }
             types.TYPE_KIND_OBJECT => {
                 const obj = self.ts.objects[self.ts.data_idx(id)]
-                const obj_flags = self.ts.object_flags(id)
-                const orig_props = self.ts.props_of(obj.props)
-                var snap_props: Buf(types.PropertyInfo) = .empty
-                defer a.free(snap_props)
+                var new_targs: Buf(types.TypeId) = .empty
+                defer a.free(new_targs)
+                for (self.ts.type_ids_of(obj.type_args)) |t| {
+                    a.push(&new_targs, t)
+                }
                 var i: i64 = 0
-                while (i < @len(orig_props)) {
-                    a.push(&snap_props, orig_props[i])
+                while (i < @len(new_targs)) {
+                    new_targs[i] = self.instantiate_type(a, new_targs[i], tps, targs)
                     i = i + 1
                 }
-                var new_props: Buf(types.PropertyInfo) = .empty
-                defer a.free(new_props)
-                i = 0
-                while (i < @len(snap_props)) {
-                    const p = snap_props[i]
-                    a.push(&new_props, types.PropertyInfo{
-                        .name = p.name,
-                        .type_id = self.instantiate_type(a, p.type_id, tps, targs),
-                        .is_optional = p.is_optional,
-                        .is_readonly = p.is_readonly,
-                    })
-                    i = i + 1
-                }
-                const orig_ii = self.ts.index_infos_of(obj.index_infos)
-                var snap_ii: Buf(types.IndexInfo) = .empty
-                defer a.free(snap_ii)
-                i = 0
-                while (i < @len(orig_ii)) {
-                    a.push(&snap_ii, orig_ii[i])
-                    i = i + 1
-                }
-                var new_ii: Buf(types.IndexInfo) = .empty
-                defer a.free(new_ii)
-                i = 0
-                while (i < @len(snap_ii)) {
-                    const ii = snap_ii[i]
-                    a.push(&new_ii, types.IndexInfo{
-                        .param_name = ii.param_name,
-                        .key_type = ii.key_type,
-                        .value_type = self.instantiate_type(a, ii.value_type, tps, targs),
-                        .is_readonly = ii.is_readonly,
-                    })
-                    i = i + 1
-                }
-                return self.ts.new_object_type(
-                    a,
-                    obj_flags | tf.OBJECT_FLAGS_REFERENCE,
-                    obj.name,
-                    [_]types.TypeId{ types.TYPE_ID_NONE }[0..0],
-                    targs,
-                    new_props[0..],
-                    [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0],
-                    [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0],
-                    new_ii[0..],
-                )
+                const result = self.instantiate_object_type(a, id, tps, targs, obj.name, new_targs[0..], false)
+                return self.instantiate_alias(a, id, result, tps, targs)
+            }
+            types.TYPE_KIND_INDEX => {
+                const target = self.ts.index_types[self.ts.data_idx(id)].target
+                return self.get_index_type(a, self.instantiate_type(a, target, tps, targs))
+            }
+            types.TYPE_KIND_INDEXED_ACCESS => {
+                const d = self.ts.indexed_accesses[self.ts.data_idx(id)]
+                const obj_t = self.instantiate_type(a, d.object_type, tps, targs)
+                const idx_t = self.instantiate_type(a, d.index_type, tps, targs)
+                return self.get_indexed_access_type(a, obj_t, idx_t)
+            }
+            types.TYPE_KIND_CONDITIONAL => {
+                return self.instantiate_conditional_type(a, id, tps, targs)
+            }
+            types.TYPE_KIND_MAPPED => {
+                var d = self.ts.mappeds[self.ts.data_idx(id)]
+                d.constraint_type = self.instantiate_type(a, d.constraint_type, tps, targs)
+                d.template_type = self.instantiate_type(a, d.template_type, tps, targs)
+                d.modifiers_type = self.instantiate_type(a, d.modifiers_type, tps, targs)
+                return self.instantiate_alias(a, id, self.get_mapped_type(a, d), tps, targs)
             }
             else => { return id }
         }
     }
 
+    // Instantiates the alias type arguments id is written with onto result.
+    fn instantiate_alias(inout self: Checker, a: Allocator, id: types.TypeId, result: types.TypeId, tps: []types.TypeId, targs: []types.TypeId) types.TypeId {
+        const al = self.ts.alias(id)
+        if (al == 0 or !self.is_aliasable_type(result)) {
+            return result
+        }
+        const ad = self.ts.aliases[@as(i64, al)]
+        var new_args: Buf(types.TypeId) = .empty
+        defer a.free(new_args)
+        for (self.ts.type_ids_of(ad.type_args)) |t| {
+            a.push(&new_args, t)
+        }
+        var i: i64 = 0
+        while (i < @len(new_args)) {
+            new_args[i] = self.instantiate_type(a, new_args[i], tps, targs)
+            i = i + 1
+        }
+        return self.ts.with_alias(a, result, ad.name, new_args[0..])
+    }
+
+    // Whether a type alias names id: only types a declaration creates, not
+    // primitives, literals, or other declarations' types.
+    fn is_aliasable_type(self: Checker, id: types.TypeId) bool {
+        if (self.ts.alias(id) != 0) {
+            return false
+        }
+        switch (self.ts.kind(id)) {
+            types.TYPE_KIND_UNION => {
+                return !tf.type_flags_has(self.ts.flags(id), tf.TYPE_FLAGS_BOOLEAN)
+            }
+            types.TYPE_KIND_INTERSECTION, types.TYPE_KIND_MAPPED => {
+                return true
+            }
+            types.TYPE_KIND_OBJECT => {
+                return @len(self.ts.objects[self.ts.data_idx(id)].name) == 0
+            }
+            else => {
+                return false
+            }
+        }
+    }
+
+    fn type_members_copy(inout self: Checker, a: Allocator, id: types.TypeId) Buf(types.TypeId) {
+        var out: Buf(types.TypeId) = .empty
+        const k = self.ts.kind(id)
+        if (k == types.TYPE_KIND_UNION or k == types.TYPE_KIND_INTERSECTION) {
+            for (self.ts.union_or_intersection_types(id)) |m| {
+                a.push(&out, m)
+            }
+        } else {
+            a.push(&out, id)
+        }
+        return out
+    }
+
+    // Go: isGenericObjectType || isGenericIndexType, the types whose
+    // property, index and conditional operations are deferred.
+    fn is_generic_type(inout self: Checker, a: Allocator, id: types.TypeId) bool {
+        if (id == types.TYPE_ID_NONE) {
+            return false
+        }
+        const k = self.ts.kind(id)
+        if (k == types.TYPE_KIND_TYPE_PARAMETER or k == types.TYPE_KIND_INDEX or k == types.TYPE_KIND_INDEXED_ACCESS or
+            k == types.TYPE_KIND_CONDITIONAL or k == types.TYPE_KIND_MAPPED) {
+            return true
+        }
+        if (k == types.TYPE_KIND_UNION or k == types.TYPE_KIND_INTERSECTION) {
+            const ms = self.type_members_copy(a, id)
+            defer a.free(ms)
+            var it_696: i64 = 0
+            while (it_696 < @len(ms)) {
+                const m = ms[it_696]
+                it_696 = it_696 + 1
+                if (self.is_generic_type(a, m)) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    fn get_base_constraint_of_type(inout self: Checker, a: Allocator, id: types.TypeId) types.TypeId {
+        switch (self.ts.kind(id)) {
+            types.TYPE_KIND_TYPE_PARAMETER => {
+                const constraint = self.ts.type_params[self.ts.data_idx(id)].constraint
+                if (constraint == types.TYPE_ID_NONE) {
+                    return types.TYPE_ID_NONE
+                }
+                if (self.is_generic_type(a, constraint)) {
+                    return self.get_base_constraint_of_type(a, constraint)
+                }
+                return constraint
+            }
+            types.TYPE_KIND_INDEX => {
+                return self.ts.get_union_type(a, [_]types.TypeId{ self.ts.string_type, self.ts.number_type, self.ts.es_symbol_type }[0..])
+            }
+            types.TYPE_KIND_INDEXED_ACCESS => {
+                const d = self.ts.indexed_accesses[self.ts.data_idx(id)]
+                var obj_t = d.object_type
+                if (self.is_generic_type(a, obj_t)) {
+                    obj_t = self.get_base_constraint_of_type(a, obj_t)
+                }
+                var idx_t = d.index_type
+                if (self.is_generic_type(a, idx_t)) {
+                    idx_t = self.get_base_constraint_of_type(a, idx_t)
+                }
+                if (obj_t == types.TYPE_ID_NONE or idx_t == types.TYPE_ID_NONE or self.is_generic_type(a, obj_t) or self.is_generic_type(a, idx_t)) {
+                    return types.TYPE_ID_NONE
+                }
+                return self.get_indexed_access_type(a, obj_t, idx_t)
+            }
+            types.TYPE_KIND_CONDITIONAL => {
+                const d = self.ts.conditionals[self.ts.data_idx(id)]
+                return self.ts.get_union_type(a, [_]types.TypeId{ d.true_type, d.false_type }[0..])
+            }
+            else => {
+                return id
+            }
+        }
+    }
+
+    // keyof t (Go: getIndexType).
+    fn get_index_type(inout self: Checker, a: Allocator, t: types.TypeId) types.TypeId {
+        if (self.is_generic_type(a, t)) {
+            return self.ts.get_index_type_deferred(a, t)
+        }
+        const fl = self.ts.flags(t)
+        if (tf.type_flags_has(fl, tf.TYPE_FLAGS_ANY)) {
+            return self.ts.get_union_type(a, [_]types.TypeId{ self.ts.string_type, self.ts.number_type, self.ts.es_symbol_type }[0..])
+        }
+        const k = self.ts.kind(t)
+        if (k == types.TYPE_KIND_UNION and !tf.type_flags_has(fl, tf.TYPE_FLAGS_BOOLEAN)) {
+            const ms = self.type_members_copy(a, t)
+            defer a.free(ms)
+            var keys: Buf(types.TypeId) = .empty
+            defer a.free(keys)
+            for (ms) |m| {
+                a.push(&keys, self.get_index_type(a, m))
+            }
+            return self.ts.get_intersection_type(a, keys[0..])
+        }
+        if (k == types.TYPE_KIND_INTERSECTION) {
+            const ms = self.type_members_copy(a, t)
+            defer a.free(ms)
+            var keys: Buf(types.TypeId) = .empty
+            defer a.free(keys)
+            for (ms) |m| {
+                a.push(&keys, self.get_index_type(a, m))
+            }
+            return self.ts.get_union_type(a, keys[0..])
+        }
+        if (k != types.TYPE_KIND_OBJECT) {
+            return self.ts.never_type
+        }
+        const obj = self.ts.objects[self.ts.data_idx(t)]
+        var names: Buf(str) = .empty
+        defer a.free(names)
+        for (self.ts.props_of(obj.props)) |p| {
+            a.push(&names, p.name)
+        }
+        var keys: Buf(types.TypeId) = .empty
+        defer a.free(keys)
+        for (names) |nm| {
+            a.push(&keys, self.ts.get_string_literal_type(a, nm))
+        }
+        var has_string_index = false
+        var has_number_index = false
+        for (self.ts.index_infos_of(obj.index_infos)) |ii| {
+            if (tf.type_flags_has(self.ts.flags(ii.key_type), tf.TYPE_FLAGS_STRING)) {
+                has_string_index = true
+            }
+            if (tf.type_flags_has(self.ts.flags(ii.key_type), tf.TYPE_FLAGS_NUMBER)) {
+                has_number_index = true
+            }
+        }
+        if (has_string_index) {
+            a.push(&keys, self.ts.string_type)
+            a.push(&keys, self.ts.number_type)
+        } else if (has_number_index) {
+            a.push(&keys, self.ts.number_type)
+        }
+        const result = self.ts.get_union_type(a, keys[0..])
+        if (self.ts.kind(result) == types.TYPE_KIND_UNION and !tf.type_flags_has(self.ts.flags(result), tf.TYPE_FLAGS_BOOLEAN)) {
+            // The union remembers its origin, `keyof T`, for display.
+            const shown = types.type_to_string(a, self.ts, t)
+            defer a.free(shown)
+            const origin = a.concat("keyof ", shown[0..])
+            defer a.free(origin)
+            return self.ts.with_alias(a, result, a.leak(origin), [_]types.TypeId{ types.TYPE_ID_NONE }[0..0])
+        }
+        return result
+    }
+
+    // object_type[index_type] (Go: getIndexedAccessType).
+    fn get_indexed_access_type(inout self: Checker, a: Allocator, object_type: types.TypeId, index_type: types.TypeId) types.TypeId {
+        if (self.is_generic_type(a, object_type) or self.is_generic_type(a, index_type)) {
+            return self.ts.get_indexed_access_type_deferred(a, object_type, index_type)
+        }
+        const ik = self.ts.kind(index_type)
+        if (ik == types.TYPE_KIND_UNION and !tf.type_flags_has(self.ts.flags(index_type), tf.TYPE_FLAGS_BOOLEAN)) {
+            const ms = self.type_members_copy(a, index_type)
+            defer a.free(ms)
+            var out: Buf(types.TypeId) = .empty
+            defer a.free(out)
+            for (ms) |m| {
+                a.push(&out, self.get_indexed_access_type(a, object_type, m))
+            }
+            return self.ts.get_union_type(a, out[0..])
+        }
+        if (ik == types.TYPE_KIND_STRING_LITERAL) {
+            const pt = self.get_property_type(a, object_type, self.ts.string_literals[self.ts.data_idx(index_type)].text)
+            return if (pt != types.TYPE_ID_NONE) pt else self.ts.error_type
+        }
+        const ok = self.ts.kind(object_type)
+        if (ok == types.TYPE_KIND_TUPLE and ik == types.TYPE_KIND_NUMBER_LITERAL) {
+            const elems = self.ts.type_ids_of(self.ts.tuples[self.ts.data_idx(object_type)].element_types)
+            const i = @as(i64, @as(f64, self.ts.number_literals[self.ts.data_idx(index_type)].value))
+            if (i >= 0 and i < @len(elems)) {
+                return elems[i]
+            }
+            return self.ts.error_type
+        }
+        if (ok == types.TYPE_KIND_ARRAY and tf.type_flags_has(self.ts.flags(index_type), tf.TYPE_FLAGS_NUMBER_LIKE)) {
+            return self.ts.arrays[self.ts.data_idx(object_type)].element_type
+        }
+        if (ok == types.TYPE_KIND_OBJECT) {
+            const obj = self.ts.objects[self.ts.data_idx(object_type)]
+            const iis = self.ts.index_infos_of(obj.index_infos)
+            const key = if (tf.type_flags_has(self.ts.flags(index_type), tf.TYPE_FLAGS_NUMBER_LIKE)) tf.TYPE_FLAGS_NUMBER else tf.TYPE_FLAGS_STRING
+            var ii_idx = rel.find_index_info(self.ts, iis, key)
+            if (ii_idx < 0) {
+                ii_idx = rel.find_index_info(self.ts, iis, tf.TYPE_FLAGS_STRING)
+            }
+            if (ii_idx >= 0) {
+                return iis[ii_idx].value_type
+            }
+        }
+        if (tf.type_flags_has(self.ts.flags(object_type), tf.TYPE_FLAGS_ANY)) {
+            return object_type
+        }
+        return self.ts.error_type
+    }
+
+    // T extends U ? X : Y (Go: getConditionalType): deferred while the check
+    // or extends type is generic.
+    fn get_conditional_type(inout self: Checker, a: Allocator, check_type: types.TypeId, extends_type: types.TypeId, true_type: types.TypeId, false_type: types.TypeId, infer_tps: []types.TypeId, is_distributive: bool) types.TypeId {
+        if (self.is_generic_type(a, check_type) or self.is_generic_type(a, extends_type)) {
+            return self.ts.new_conditional_type(a, check_type, extends_type, true_type, false_type, infer_tps, is_distributive)
+        }
+        if (tf.type_flags_has(self.ts.flags(check_type), tf.TYPE_FLAGS_ANY)) {
+            return self.ts.get_union_type(a, [_]types.TypeId{ true_type, false_type }[0..])
+        }
+        var ext = extends_type
+        var true_t = true_type
+        if (@len(infer_tps) > 0) {
+            var ctx = inference.new_inference_context(a, infer_tps)
+            defer ctx.free(a)
+            inference.infer_types(&self, a, &ctx, check_type, extends_type)
+            inference.get_inferred_types(&self, a, &ctx, types.TYPE_ID_NONE)
+            var inferred: Buf(types.TypeId) = .empty
+            defer a.free(inferred)
+            for (ctx.inferred) |t| {
+                a.push(&inferred, t)
+            }
+            ext = self.instantiate_type(a, extends_type, infer_tps, inferred[0..])
+            true_t = self.instantiate_type(a, true_type, infer_tps, inferred[0..])
+        }
+        if (self.relater.is_type_assignable_to(a, self.ts, check_type, ext)) {
+            return true_t
+        }
+        return false_type
+    }
+
+    fn instantiate_conditional_type(inout self: Checker, a: Allocator, id: types.TypeId, tps: []types.TypeId, targs: []types.TypeId) types.TypeId {
+        const d = self.ts.conditionals[self.ts.data_idx(id)]
+        var infer_tps: Buf(types.TypeId) = .empty
+        defer a.free(infer_tps)
+        for (self.ts.type_ids_of(d.infer_type_params)) |tp| {
+            a.push(&infer_tps, tp)
+        }
+        if (d.is_distributive) {
+            // Distributive conditional types are distributed over union types. For example, when the
+            // distributive conditional type T extends U ? X : Y is instantiated with A | B for T, the
+            // result is (A extends U ? X : Y) | (B extends U ? X : Y).
+            const mapped = self.instantiate_type(a, d.check_type, tps, targs)
+            if (self.ts.kind(mapped) == types.TYPE_KIND_UNION) {
+                const ms = flow.type_constituents(&self, a, mapped)
+                defer a.free(ms)
+                var out: Buf(types.TypeId) = .empty
+                defer a.free(out)
+                for (ms) |m| {
+                    var src: Buf(types.TypeId) = .empty
+                    defer a.free(src)
+                    var dst: Buf(types.TypeId) = .empty
+                    defer a.free(dst)
+                    a.push(&src, d.check_type)
+                    a.push(&dst, m)
+                    var i: i64 = 0
+                    while (i < @len(tps)) {
+                        a.push(&src, tps[i])
+                        a.push(&dst, if (i < @len(targs)) targs[i] else types.TYPE_ID_NONE)
+                        i = i + 1
+                    }
+                    a.push(&out, self.instantiate_conditional_parts(a, d, infer_tps[0..], src[0..], dst[0..]))
+                }
+                return self.ts.get_union_type(a, out[0..])
+            }
+        }
+        return self.instantiate_conditional_parts(a, d, infer_tps[0..], tps, targs)
+    }
+
+    fn instantiate_conditional_parts(inout self: Checker, a: Allocator, d: types.ConditionalTypeData, infer_tps: []types.TypeId, tps: []types.TypeId, targs: []types.TypeId) types.TypeId {
+        const check_t = self.instantiate_type(a, d.check_type, tps, targs)
+        const ext_t = self.instantiate_type(a, d.extends_type, tps, targs)
+        const true_t = self.instantiate_type(a, d.true_type, tps, targs)
+        const false_t = self.instantiate_type(a, d.false_type, tps, targs)
+        if (self.is_generic_type(a, check_t) or self.is_generic_type(a, ext_t)) {
+            return self.ts.new_conditional_type(a, check_t, ext_t, true_t, false_t, infer_tps, d.is_distributive and self.ts.kind(check_t) == types.TYPE_KIND_TYPE_PARAMETER)
+        }
+        return self.get_conditional_type(a, check_t, ext_t, true_t, false_t, infer_tps, false)
+    }
+
+    // { [P in K]: X } (Go: resolveMappedTypeMembers): deferred while K is generic.
+    fn get_mapped_type(inout self: Checker, a: Allocator, d: types.MappedTypeData) types.TypeId {
+        if (self.is_generic_type(a, d.constraint_type)) {
+            return self.ts.new_mapped_type(a, d)
+        }
+        const keys = flow.type_constituents(&self, a, d.constraint_type)
+        defer a.free(keys)
+        var props: Buf(types.PropertyInfo) = .empty
+        defer a.free(props)
+        var index_infos: Buf(types.IndexInfo) = .empty
+        defer a.free(index_infos)
+        const tp_list = [_]types.TypeId{ d.type_parameter }
+        for (keys) |key| {
+            const kk = self.ts.kind(key)
+            if (kk == types.TYPE_KIND_STRING_LITERAL or kk == types.TYPE_KIND_NUMBER_LITERAL) {
+                var name = ""
+                if (kk == types.TYPE_KIND_STRING_LITERAL) {
+                    name = self.ts.string_literals[self.ts.data_idx(key)].text
+                } else {
+                    const buf = types.type_to_string(a, self.ts, key)
+                    defer a.free(buf)
+                    name = a.leak(buf)
+                }
+                var orig_optional = false
+                var orig_readonly = false
+                if (d.modifiers_type != types.TYPE_ID_NONE and self.ts.kind(d.modifiers_type) == types.TYPE_KIND_OBJECT) {
+                    const mo = self.ts.objects[self.ts.data_idx(d.modifiers_type)]
+                    const mps = self.ts.props_of(mo.props)
+                    const pidx = rel.find_prop_by_name(mps, name)
+                    if (pidx >= 0) {
+                        orig_optional = mps[pidx].is_optional
+                        orig_readonly = mps[pidx].is_readonly
+                    }
+                }
+                const is_optional = d.optional_modifier > 0 or (d.optional_modifier == 0 and orig_optional)
+                const is_readonly = d.readonly_modifier > 0 or (d.readonly_modifier == 0 and orig_readonly)
+                var prop_type = self.instantiate_type(a, d.template_type, tp_list[0..], [_]types.TypeId{ key }[0..])
+                if (is_optional) {
+                    prop_type = self.add_undefined_if_strict(a, prop_type)
+                } else if (d.optional_modifier < 0 and orig_optional) {
+                    prop_type = self.remove_undefined(a, prop_type)
+                }
+                a.push(&props, types.PropertyInfo{
+                    .name = name,
+                    .type_id = prop_type,
+                    .is_optional = is_optional,
+                    .is_readonly = is_readonly,
+                })
+            } else if (tf.type_flags_has(self.ts.flags(key), tf.TYPE_FLAGS_STRING | tf.TYPE_FLAGS_NUMBER | tf.TYPE_FLAGS_ES_SYMBOL)) {
+                const value_type = self.instantiate_type(a, d.template_type, tp_list[0..], [_]types.TypeId{ key }[0..])
+                a.push(&index_infos, types.IndexInfo{
+                    .param_name = "x",
+                    .key_type = key,
+                    .value_type = value_type,
+                    .is_readonly = d.readonly_modifier > 0,
+                })
+            }
+        }
+        return self.ts.new_object_type(
+            a,
+            tf.OBJECT_FLAGS_ANONYMOUS | tf.OBJECT_FLAGS_MAPPED,
+            "",
+            [_]types.TypeId{ types.TYPE_ID_NONE }[0..0],
+            [_]types.TypeId{ types.TYPE_ID_NONE }[0..0],
+            props[0..],
+            [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0],
+            [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0],
+            index_infos[0..],
+        )
+    }
+
+    fn remove_undefined(inout self: Checker, a: Allocator, id: types.TypeId) types.TypeId {
+        if (self.ts.kind(id) != types.TYPE_KIND_UNION) {
+            return id
+        }
+        const ms = self.type_members_copy(a, id)
+        defer a.free(ms)
+        var kept: Buf(types.TypeId) = .empty
+        defer a.free(kept)
+        for (ms) |m| {
+            if (!tf.type_flags_has(self.ts.flags(m), tf.TYPE_FLAGS_UNDEFINED)) {
+                a.push(&kept, m)
+            }
+        }
+        return self.ts.get_union_type(a, kept[0..])
+    }
+
     fn error_at_node(inout self: Checker, a: Allocator, f: ast.AstStore, node: ast.NodeId, msg: diagnostics.Message, args: []str) void {
+        if (self.suppress_diags > 0) {
+            return
+        }
         const loc = if (node != ast.NODE_ID_NONE) f.loc(node) else core_text.new_text_range(0, 0)
         const did = diag.new_diagnostic(&self.diags, a, self.sf_id, loc, msg, args)
         a.push(&self.diag_ids, did)
@@ -437,8 +1098,86 @@ const Checker = struct {
         return id
     }
 
+    // The type of an expression already checked, or else computed without
+    // reporting errors (Go: getTypeOfExpression), for control flow analysis.
+    fn get_type_of_expression(inout self: Checker, a: Allocator, f: ast.AstStore, n: ast.NodeId) types.TypeId {
+        if (self.node_types.get(n)) |t| {
+            return t
+        }
+        self.suppress_diags = self.suppress_diags + 1
+        const t = self.check_expression_worker(a, f, n)
+        self.suppress_diags = self.suppress_diags - 1
+        return t
+    }
+
+    fn get_resolved_symbol(inout self: Checker, a: Allocator, f: ast.AstStore, id: ast.NodeId) ast.SymbolId {
+        if (self.resolved_symbols.get(id)) |s| {
+            return s
+        }
+        const s = self.resolver.resolve_with_error(a, f, &self.symbols, id, f.identifier(id).text, symf.SYMBOL_FLAGS_VALUE | symf.SYMBOL_FLAGS_EXPORT_VALUE, null, false, false, fn(loc: ast.NodeId, msg: diagnostics.Message, args: []str) void {})
+        self.resolved_symbols.put(a, id, s)
+        return s
+    }
+
+    fn get_symbol_of_declaration(self: Checker, f: ast.AstStore, node: ast.NodeId) ast.SymbolId {
+        return f.symbol(node)
+    }
+
+    fn get_export_symbol_of_value_symbol_if_exported(self: Checker, s: ast.SymbolId) ast.SymbolId {
+        if (s != sym.SYMBOL_ID_NONE and self.symbols.flags(s) & symf.SYMBOL_FLAGS_EXPORT_VALUE != 0) {
+            const es = self.symbols.export_symbol(s)
+            if (es != sym.SYMBOL_ID_NONE) {
+                return es
+            }
+        }
+        return s
+    }
+
+    fn is_constant_variable(self: Checker, f: ast.AstStore, s: ast.SymbolId) bool {
+        if (self.symbols.flags(s) & symf.SYMBOL_FLAGS_BLOCK_SCOPED_VARIABLE == 0) {
+            return false
+        }
+        const decl = self.symbols.value_declaration(s)
+        if (decl == ast.NODE_ID_NONE or f.kind(decl) != kind_gen.KIND_VARIABLE_DECLARATION) {
+            return false
+        }
+        return @as(u32, f.flags(f.parent(decl))) & @as(u32, nf.NODE_FLAGS_CONST) != 0
+    }
+
+    // Classes have no base type links yet (Go: hasBaseType).
+    fn is_base_type_of(self: Checker, source: types.TypeId, target: types.TypeId) bool {
+        return false
+    }
+
+    fn get_for_of_element_type(inout self: Checker, a: Allocator, f: ast.AstStore, for_stmt: ast.NodeId) types.TypeId {
+        const t = self.get_type_of_expression(a, f, f.for_in_or_of_statement(for_stmt).expression)
+        return self.get_iterated_type(a, t)
+    }
+
+    fn get_iterated_type(inout self: Checker, a: Allocator, t: types.TypeId) types.TypeId {
+        switch (self.ts.kind(t)) {
+            types.TYPE_KIND_ARRAY => { return self.ts.arrays[self.ts.data_idx(t)].element_type }
+            types.TYPE_KIND_TUPLE => {
+                var ets: Buf(types.TypeId) = .empty
+                defer a.free(ets)
+                for (self.ts.type_ids_of(self.ts.tuples[self.ts.data_idx(t)].element_types)) |e| {
+                    a.push(&ets, e)
+                }
+                return self.ts.get_union_type(a, ets[0..])
+            }
+            else => {}
+        }
+        if (tf.type_flags_has(self.ts.flags(t), tf.TYPE_FLAGS_STRING_LIKE)) {
+            return self.ts.string_type
+        }
+        return self.ts.any_type
+    }
+
     fn check_source_file(inout self: Checker, a: Allocator, f: ast.AstStore, sf_id: ast.NodeId) void {
         self.sf_id = sf_id
+        if (!ast_util.is_external_or_common_js_module(f, sf_id)) {
+            self.resolver.globals = f.locals(sf_id)
+        }
         const sf = f.source_file(sf_id)
         const stmts = f.node_list_nodes(sf.statements)
         self.hoist_declarations(a, f, stmts)
@@ -520,7 +1259,7 @@ const Checker = struct {
                             const vd = f.variable_declaration(decls[j])
                             if (vd.name != ast.NODE_ID_NONE and f.kind(vd.name) == kind_gen.KIND_IDENTIFIER) {
                                 const vt = if (vd.type_ != ast.NODE_ID_NONE) self.get_type_from_type_node(a, f, vd.type_) else self.ts.any_type
-                                self.define_value(a, f.identifier(vd.name).text, vt, false)
+                                self.define_binding(a, f.identifier(vd.name).text, vt, false, self.scope_depth, decls[j], VALUE_BINDING_VARIABLE)
                             }
                             j = j + 1
                         }
@@ -876,6 +1615,11 @@ const Checker = struct {
     }
 
     fn build_signature(inout self: Checker, a: Allocator, f: ast.AstStore, tp_list: ast.NodeListId, param_list: ast.NodeListId, ret_node: ast.NodeId, kind: tf.SignatureKind) types.SignatureId {
+        return self.build_signature_ex(a, f, tp_list, param_list, ret_node, types.TYPE_ID_NONE, kind)
+    }
+
+    // inferred_ret is the return type inferred from the body when there is no annotation.
+    fn build_signature_ex(inout self: Checker, a: Allocator, f: ast.AstStore, tp_list: ast.NodeListId, param_list: ast.NodeListId, ret_node: ast.NodeId, inferred_ret: types.TypeId, kind: tf.SignatureKind) types.SignatureId {
         self.push_scope()
         var tps: Buf(types.TypeId) = .empty
         defer a.free(tps)
@@ -901,7 +1645,10 @@ const Checker = struct {
             }
             i = i + 1
         }
-        const ret_t = if (ret_node != ast.NODE_ID_NONE) self.get_type_from_type_node(a, f, ret_node) else self.ts.void_type
+        var ret_t = if (ret_node != ast.NODE_ID_NONE) self.get_type_from_type_node(a, f, ret_node) else self.ts.void_type
+        if (ret_node == ast.NODE_ID_NONE and inferred_ret != types.TYPE_ID_NONE) {
+            ret_t = inferred_ret
+        }
         self.pop_scope(a)
         return self.ts.new_signature(a, kind, tps[0..], params[0..], ret_t)
     }
@@ -961,6 +1708,9 @@ const Checker = struct {
             kind_gen.KIND_TYPE_OPERATOR => {
                 const to = f.type_operator_node(n)
                 const inner = self.get_type_from_type_node(a, f, to.type_)
+                if (to.operator == kind_gen.KIND_KEY_OF_KEYWORD) {
+                    return self.get_index_type(a, inner)
+                }
                 if (to.operator == kind_gen.KIND_READONLY_KEYWORD) {
                     if (self.ts.kind(inner) == types.TYPE_KIND_ARRAY) {
                         const arr = self.ts.arrays[self.ts.data_idx(inner)]
@@ -1062,6 +1812,84 @@ const Checker = struct {
                     index_infos[0..],
                 )
             }
+            kind_gen.KIND_INDEXED_ACCESS_TYPE => {
+                const ia = f.indexed_access_type_node(n)
+                const obj_t = self.get_type_from_type_node(a, f, ia.object_type)
+                const idx_t = self.get_type_from_type_node(a, f, ia.index_type)
+                return self.get_indexed_access_type(a, obj_t, idx_t)
+            }
+            kind_gen.KIND_CONDITIONAL_TYPE => {
+                const ct = f.conditional_type_node(n)
+                const check_t = self.get_type_from_type_node(a, f, ct.check_type)
+                self.push_scope()
+                const infer_start = @len(self.infer_type_params)
+                const ext_t = self.get_type_from_type_node(a, f, ct.extends_type)
+                var infer_tps: Buf(types.TypeId) = .empty
+                defer a.free(infer_tps)
+                var ii = infer_start
+                while (ii < @len(self.infer_type_params)) {
+                    a.push(&infer_tps, self.infer_type_params[ii])
+                    ii = ii + 1
+                }
+                while (@len(self.infer_type_params) > infer_start) {
+                    _ = a.pop(&self.infer_type_params)
+                }
+                // `infer X` declarations are in scope in the true branch.
+                for (infer_tps) |itp| {
+                    self.define_type(a, self.ts.type_params[self.ts.data_idx(itp)].name, itp)
+                }
+                const true_t = self.get_type_from_type_node(a, f, ct.true_type)
+                self.pop_scope(a)
+                const false_t = self.get_type_from_type_node(a, f, ct.false_type)
+                const is_distributive = self.ts.kind(check_t) == types.TYPE_KIND_TYPE_PARAMETER
+                return self.get_conditional_type(a, check_t, ext_t, true_t, false_t, infer_tps[0..], is_distributive)
+            }
+            kind_gen.KIND_INFER_TYPE => {
+                const tp = f.type_parameter_declaration(f.infer_type_node(n).type_parameter)
+                const nm = f.identifier(tp.name).text
+                const constr = if (tp.constraint != ast.NODE_ID_NONE) self.get_type_from_type_node(a, f, tp.constraint) else types.TYPE_ID_NONE
+                const tid = self.ts.new_type_parameter(a, nm, constr, types.TYPE_ID_NONE)
+                self.define_type(a, nm, tid)
+                a.push(&self.infer_type_params, tid)
+                return tid
+            }
+            kind_gen.KIND_MAPPED_TYPE => {
+                const mt = f.mapped_type_node(n)
+                const tpd = f.type_parameter_declaration(mt.type_parameter)
+                const nm = f.identifier(tpd.name).text
+                const constraint_t = self.get_type_from_type_node(a, f, tpd.constraint)
+                var modifiers_t = types.TYPE_ID_NONE
+                if (tpd.constraint != ast.NODE_ID_NONE and f.kind(tpd.constraint) == kind_gen.KIND_TYPE_OPERATOR and
+                    f.type_operator_node(tpd.constraint).operator == kind_gen.KIND_KEY_OF_KEYWORD) {
+                    modifiers_t = self.get_type_from_type_node(a, f, f.type_operator_node(tpd.constraint).type_)
+                } else if (self.ts.kind(constraint_t) == types.TYPE_KIND_TYPE_PARAMETER) {
+                    const cc = self.ts.type_params[self.ts.data_idx(constraint_t)].constraint
+                    if (cc != types.TYPE_ID_NONE and self.ts.kind(cc) == types.TYPE_KIND_INDEX) {
+                        modifiers_t = self.ts.index_types[self.ts.data_idx(cc)].target
+                    }
+                }
+                self.push_scope()
+                const p = self.ts.new_type_parameter(a, nm, constraint_t, types.TYPE_ID_NONE)
+                self.define_type(a, nm, p)
+                const template_t = if (mt.type_ != ast.NODE_ID_NONE) self.get_type_from_type_node(a, f, mt.type_) else self.ts.any_type
+                self.pop_scope(a)
+                var readonly_mod: i8 = 0
+                if (mt.readonly_token != ast.NODE_ID_NONE) {
+                    readonly_mod = if (f.kind(mt.readonly_token) == kind_gen.KIND_MINUS_TOKEN) -1 else 1
+                }
+                var optional_mod: i8 = 0
+                if (mt.question_token != ast.NODE_ID_NONE) {
+                    optional_mod = if (f.kind(mt.question_token) == kind_gen.KIND_MINUS_TOKEN) -1 else 1
+                }
+                return self.get_mapped_type(a, types.MappedTypeData{
+                    .type_parameter = p,
+                    .constraint_type = constraint_t,
+                    .template_type = template_t,
+                    .modifiers_type = modifiers_t,
+                    .readonly_modifier = readonly_mod,
+                    .optional_modifier = optional_mod,
+                })
+            }
             kind_gen.KIND_FUNCTION_TYPE => {
                 const ft = f.function_type_node(n)
                 return self.get_function_like_type(a, f, ft.type_parameters, ft.parameters, ft.type_, tf.SIGNATURE_KIND_CALL)
@@ -1083,26 +1911,8 @@ const Checker = struct {
                     }
                     const found = self.lookup_type(a, f, nm)
                     if (found != types.TYPE_ID_NONE) {
-                        if (@len(targs) > 0 and self.ts.kind(found) == types.TYPE_KIND_OBJECT) {
-                            const obj = self.ts.objects[self.ts.data_idx(found)]
-                            const orig_tps = self.ts.type_ids_of(obj.type_params)
-                            if (@len(orig_tps) > 0) {
-                                var tp_snap: Buf(types.TypeId) = .empty
-                                defer a.free(tp_snap)
-                                var ti: i64 = 0
-                                while (ti < @len(orig_tps)) {
-                                    a.push(&tp_snap, orig_tps[ti])
-                                    ti = ti + 1
-                                }
-                                var ta_resolved: Buf(types.TypeId) = .empty
-                                defer a.free(ta_resolved)
-                                ti = 0
-                                while (ti < @len(targs)) {
-                                    a.push(&ta_resolved, self.get_type_from_type_node(a, f, targs[ti]))
-                                    ti = ti + 1
-                                }
-                                return self.instantiate_type(a, found, tp_snap[0..], ta_resolved[0..])
-                            }
+                        if (@len(targs) > 0) {
+                            return self.get_type_from_generic_reference(a, f, nm, found, targs)
                         }
                         return found
                     }
@@ -1114,6 +1924,67 @@ const Checker = struct {
             else => {
                 return self.ts.any_type
             }
+        }
+    }
+
+    // Name<targs> for a generic type alias, interface or class: checks each type
+    // argument against its constraint, then instantiates the declared type.
+    fn get_type_from_generic_reference(inout self: Checker, a: Allocator, f: ast.AstStore, nm: str, found: types.TypeId, targ_nodes: []ast.NodeId) types.TypeId {
+        var tps: Buf(types.TypeId) = .empty
+        defer a.free(tps)
+        var alias_name = ""
+        var bi: i64 = @len(self.type_bindings) - 1
+        while (bi >= 0) {
+            if (self.type_bindings[bi].name == nm) {
+                alias_name = self.type_bindings[bi].alias_name
+                var k: i64 = 0
+                while (k < self.type_bindings[bi].alias_tps_len) {
+                    a.push(&tps, self.tp_pool[self.type_bindings[bi].alias_tps_start + k])
+                    k = k + 1
+                }
+                break
+            }
+            bi = bi - 1
+        }
+        const is_alias = @len(alias_name) != 0
+        if (!is_alias and self.ts.kind(found) == types.TYPE_KIND_OBJECT) {
+            const obj = self.ts.objects[self.ts.data_idx(found)]
+            for (self.ts.type_ids_of(obj.type_params)) |tp| {
+                a.push(&tps, tp)
+            }
+        }
+        if (@len(tps) == 0) {
+            return found
+        }
+        var targs: Buf(types.TypeId) = .empty
+        defer a.free(targs)
+        for (targ_nodes) |tn| {
+            a.push(&targs, self.get_type_from_type_node(a, f, tn))
+        }
+        self.check_type_argument_constraints(a, f, tps[0..], targs[0..], targ_nodes)
+        if (!is_alias) {
+            return self.instantiate_declared_type(a, found, tps[0..], targs[0..])
+        }
+        const result = self.instantiate_type(a, found, tps[0..], targs[0..])
+        if (result != found and self.is_aliasable_type(found) and self.is_aliasable_type(result)) {
+            return self.ts.with_alias(a, result, alias_name, targs[0..])
+        }
+        return result
+    }
+
+    fn check_type_argument_constraints(inout self: Checker, a: Allocator, f: ast.AstStore, tps: []types.TypeId, targs: []types.TypeId, targ_nodes: []ast.NodeId) void {
+        var i: i64 = 0
+        while (i < @len(tps) and i < @len(targs)) {
+            const constraint = self.ts.type_params[self.ts.data_idx(tps[i])].constraint
+            if (constraint != types.TYPE_ID_NONE) {
+                const inst_constraint = self.instantiate_type(a, constraint, tps, targs)
+                if (!self.relater.is_type_assignable_to(a, self.ts, targs[i], inst_constraint)) {
+                    const t_str = self.type_str_leaked(a, targs[i])
+                    const c_str = self.type_str_leaked(a, inst_constraint)
+                    self.error_at_node(a, f, if (i < @len(targ_nodes)) targ_nodes[i] else ast.NODE_ID_NONE, dg.TYPE_0_DOES_NOT_SATISFY_THE_CONSTRAINT_1, [_]str{ t_str, c_str }[0..])
+                }
+            }
+            i = i + 1
         }
     }
 
@@ -1143,7 +2014,7 @@ const Checker = struct {
             kind_gen.KIND_FUNCTION_DECLARATION => {
                 const fd = f.function_declaration(n)
                 if (fd.body != ast.NODE_ID_NONE) {
-                    self.check_function_body(a, f, fd.type_parameters, fd.parameters, fd.type_, fd.body)
+                    _ = self.check_function_body(a, f, fd.type_parameters, fd.parameters, fd.type_, fd.body)
                 }
             }
             kind_gen.KIND_CLASS_DECLARATION => {
@@ -1170,13 +2041,13 @@ const Checker = struct {
                         kind_gen.KIND_CONSTRUCTOR => {
                             const c = f.constructor_declaration(m)
                             if (c.body != ast.NODE_ID_NONE) {
-                                self.check_function_body(a, f, ast.NODE_LIST_ID_NONE, c.parameters, ast.NODE_ID_NONE, c.body)
+                                _ = self.check_function_body(a, f, ast.NODE_LIST_ID_NONE, c.parameters, ast.NODE_ID_NONE, c.body)
                             }
                         }
                         kind_gen.KIND_METHOD_DECLARATION => {
                             const md = f.method_declaration(m)
                             if (md.body != ast.NODE_ID_NONE) {
-                                self.check_function_body(a, f, md.type_parameters, md.parameters, md.type_, md.body)
+                                _ = self.check_function_body(a, f, md.type_parameters, md.parameters, md.type_, md.body)
                             }
                         }
                         else => {}
@@ -1188,7 +2059,10 @@ const Checker = struct {
             kind_gen.KIND_RETURN_STATEMENT => {
                 const rs = f.return_statement(n)
                 if (rs.expression != ast.NODE_ID_NONE) {
-                    const expr_t = self.check_expression(a, f, rs.expression)
+                    const expr_t = self.check_expression_with_contextual_type(a, f, rs.expression, self.current_return_type)
+                    if (self.current_return_type == types.TYPE_ID_NONE) {
+                        a.push(&self.inferred_returns, expr_t)
+                    }
                     if (self.current_return_type != types.TYPE_ID_NONE and !tf.type_flags_has(self.ts.flags(self.current_return_type), tf.TYPE_FLAGS_VOID)) {
                         self.check_assignable(a, f, expr_t, self.current_return_type, rs.expression)
                     }
@@ -1230,6 +2104,50 @@ const Checker = struct {
                 self.check_statement(a, f, fs.statement)
                 self.pop_scope(a)
             }
+            kind_gen.KIND_FOR_IN_STATEMENT, kind_gen.KIND_FOR_OF_STATEMENT => {
+                self.push_scope()
+                const fs = f.for_in_or_of_statement(n)
+                const expr_t = self.check_expression(a, f, fs.expression)
+                if (fs.initializer != ast.NODE_ID_NONE) {
+                    if (f.kind(fs.initializer) == kind_gen.KIND_VARIABLE_DECLARATION_LIST) {
+                        const is_const = (@as(u32, f.flags(fs.initializer)) & @as(u32, nf.NODE_FLAGS_CONST)) != 0
+                        const elem_t = if (f.kind(n) == kind_gen.KIND_FOR_IN_STATEMENT) self.ts.string_type else self.get_iterated_type(a, expr_t)
+                        for (f.node_list_nodes(f.variable_declaration_list(fs.initializer).declarations)) |d| {
+                            const vd = f.variable_declaration(d)
+                            if (vd.name != ast.NODE_ID_NONE and f.kind(vd.name) == kind_gen.KIND_IDENTIFIER) {
+                                const vt = if (vd.type_ != ast.NODE_ID_NONE) self.get_type_from_type_node(a, f, vd.type_) else elem_t
+                                self.update_or_define_value(a, f.identifier(vd.name).text, vt, is_const, d)
+                            }
+                        }
+                    } else {
+                        _ = self.check_expression(a, f, fs.initializer)
+                    }
+                }
+                self.check_statement(a, f, fs.statement)
+                self.pop_scope(a)
+            }
+            kind_gen.KIND_SWITCH_STATEMENT => {
+                const ss = f.switch_statement(n)
+                _ = self.check_expression(a, f, ss.expression)
+                self.push_scope()
+                const clauses = f.node_list_nodes(f.case_block(ss.case_block).clauses)
+                for (clauses) |clause| {
+                    self.hoist_declarations(a, f, f.node_list_nodes(f.case_or_default_clause(clause).statements))
+                }
+                for (clauses) |clause| {
+                    const cc = f.case_or_default_clause(clause)
+                    if (f.kind(clause) == kind_gen.KIND_CASE_CLAUSE) {
+                        _ = self.check_expression(a, f, cc.expression)
+                    }
+                    for (f.node_list_nodes(cc.statements)) |st| {
+                        self.check_statement(a, f, st)
+                    }
+                }
+                self.pop_scope(a)
+            }
+            kind_gen.KIND_LABELED_STATEMENT => {
+                self.check_statement(a, f, f.labeled_statement(n).statement)
+            }
             kind_gen.KIND_THROW_STATEMENT => {
                 _ = self.check_expression(a, f, f.throw_statement(n).expression)
             }
@@ -1243,7 +2161,7 @@ const Checker = struct {
                         const vd = f.variable_declaration(cc.variable_declaration)
                         if (vd.name != ast.NODE_ID_NONE and f.kind(vd.name) == kind_gen.KIND_IDENTIFIER) {
                             const ct = if (vd.type_ != ast.NODE_ID_NONE) self.get_type_from_type_node(a, f, vd.type_) else self.ts.unknown_type
-                            self.define_value(a, f.identifier(vd.name).text, ct, false)
+                            self.define_binding(a, f.identifier(vd.name).text, ct, false, self.scope_depth, cc.variable_declaration, VALUE_BINDING_PARAMETER)
                         }
                     }
                     self.check_statement(a, f, cc.block)
@@ -1274,7 +2192,7 @@ const Checker = struct {
                 }
                 var_type = if (hoisted_idx >= 0) self.values[hoisted_idx].type_id else self.get_type_from_type_node(a, f, vd.type_)
                 if (vd.initializer != ast.NODE_ID_NONE) {
-                    const init_t = self.check_expression(a, f, vd.initializer)
+                    const init_t = self.check_expression_with_contextual_type(a, f, vd.initializer, var_type)
                     self.check_assignable(a, f, init_t, var_type, vd.name)
                 }
             } else if (vd.initializer != ast.NODE_ID_NONE) {
@@ -1282,13 +2200,15 @@ const Checker = struct {
                 var_type = if (is_const) init_t else self.widen_literal_type(init_t)
             }
             if (vd.name != ast.NODE_ID_NONE and f.kind(vd.name) == kind_gen.KIND_IDENTIFIER) {
-                self.update_or_define_value(a, f.identifier(vd.name).text, var_type, is_const)
+                self.update_or_define_value(a, f.identifier(vd.name).text, var_type, is_const, decls[i])
             }
             i = i + 1
         }
     }
 
-    fn check_function_body(inout self: Checker, a: Allocator, f: ast.AstStore, tp_list: ast.NodeListId, param_list: ast.NodeListId, ret_node: ast.NodeId, body: ast.NodeId) void {
+    // Checks a function body, returning the return type inferred from it when
+    // there is no return type annotation (TYPE_ID_NONE otherwise).
+    fn check_function_body(inout self: Checker, a: Allocator, f: ast.AstStore, tp_list: ast.NodeListId, param_list: ast.NodeListId, ret_node: ast.NodeId, body: ast.NodeId) types.TypeId {
         self.push_scope()
         const tp_nodes = f.node_list_nodes(tp_list)
         var i: i64 = 0
@@ -1306,12 +2226,14 @@ const Checker = struct {
         while (i < @len(params)) {
             if (!te.is_this_parameter(f, params[i])) {
                 const pinfo = self.resolve_param(a, f, params[i], true, true)
-                self.define_value(a, pinfo.name, pinfo.type_id, false)
+                self.define_binding(a, pinfo.name, pinfo.type_id, false, self.scope_depth, params[i], VALUE_BINDING_PARAMETER)
             }
             i = i + 1
         }
         const saved_ret = self.current_return_type
+        const saved_returns = @len(self.inferred_returns)
         self.current_return_type = if (ret_node != ast.NODE_ID_NONE) self.get_type_from_type_node(a, f, ret_node) else types.TYPE_ID_NONE
+        var inferred = types.TYPE_ID_NONE
         if (f.kind(body) == kind_gen.KIND_BLOCK) {
             const stmts = f.node_list_nodes(f.block(body).statements)
             self.hoist_declarations(a, f, stmts)
@@ -1320,14 +2242,31 @@ const Checker = struct {
                 self.check_statement(a, f, stmts[j])
                 j = j + 1
             }
+            if (ret_node == ast.NODE_ID_NONE) {
+                var rets: Buf(types.TypeId) = .empty
+                defer a.free(rets)
+                var k = saved_returns
+                while (k < @len(self.inferred_returns)) {
+                    a.push(&rets, self.widen_literal_type(self.inferred_returns[k]))
+                    k = k + 1
+                }
+                inferred = if (@len(rets) == 0) self.ts.void_type else self.ts.get_union_type(a, rets[0..])
+            }
         } else {
             const expr_t = self.check_expression(a, f, body)
             if (self.current_return_type != types.TYPE_ID_NONE and !tf.type_flags_has(self.ts.flags(self.current_return_type), tf.TYPE_FLAGS_VOID)) {
                 self.check_assignable(a, f, expr_t, self.current_return_type, body)
             }
+            if (ret_node == ast.NODE_ID_NONE) {
+                inferred = self.widen_literal_type(expr_t)
+            }
+        }
+        while (@len(self.inferred_returns) > saved_returns) {
+            _ = a.pop(&self.inferred_returns)
         }
         self.current_return_type = saved_ret
         self.pop_scope(a)
+        return inferred
     }
 
     fn check_assignable(inout self: Checker, a: Allocator, f: ast.AstStore, source: types.TypeId, target: types.TypeId, error_node: ast.NodeId) void {
@@ -1339,7 +2278,49 @@ const Checker = struct {
         }
     }
 
+    // An array literal checked against a tuple type is a tuple (Go: checkArrayLiteral
+    // with a contextual tuple type); other expressions are checked as usual.
+    fn check_expression_with_contextual_type(inout self: Checker, a: Allocator, f: ast.AstStore, n: ast.NodeId, contextual_type: types.TypeId) types.TypeId {
+        var expr = n
+        while (expr != ast.NODE_ID_NONE and f.kind(expr) == kind_gen.KIND_PARENTHESIZED_EXPRESSION) {
+            expr = f.parenthesized_expression(expr).expression
+        }
+        if (contextual_type == types.TYPE_ID_NONE or expr == ast.NODE_ID_NONE or f.kind(expr) != kind_gen.KIND_ARRAY_LITERAL_EXPRESSION or
+            self.ts.kind(contextual_type) != types.TYPE_KIND_TUPLE) {
+            return self.check_expression(a, f, n)
+        }
+        var ctx_elems: Buf(types.TypeId) = .empty
+        defer a.free(ctx_elems)
+        for (self.ts.type_ids_of(self.ts.tuples[self.ts.data_idx(contextual_type)].element_types)) |e| {
+            a.push(&ctx_elems, e)
+        }
+        const elems = f.node_list_nodes(f.array_literal_expression(expr).elements)
+        var ets: Buf(types.TypeId) = .empty
+        defer a.free(ets)
+        var efs: Buf(tf.ElementFlags) = .empty
+        defer a.free(efs)
+        var i: i64 = 0
+        while (i < @len(elems)) {
+            const ctx_e = if (i < @len(ctx_elems)) ctx_elems[i] else types.TYPE_ID_NONE
+            const et = self.check_expression_with_contextual_type(a, f, elems[i], ctx_e)
+            a.push(&ets, if (ctx_e != types.TYPE_ID_NONE and flow.some_type_has_flags(&self, a, ctx_e, tf.TYPE_FLAGS_LITERAL)) et else self.widen_literal_type(et))
+            a.push(&efs, tf.ELEMENT_FLAGS_REQUIRED)
+            i = i + 1
+        }
+        const t = self.ts.new_tuple_type(a, ets[0..], efs[0..], false)
+        self.node_types.put(a, n, t)
+        return t
+    }
+
     fn check_expression(inout self: Checker, a: Allocator, f: ast.AstStore, n: ast.NodeId) types.TypeId {
+        const t = self.check_expression_worker(a, f, n)
+        if (n != ast.NODE_ID_NONE and self.suppress_diags == 0) {
+            self.node_types.put(a, n, t)
+        }
+        return t
+    }
+
+    fn check_expression_worker(inout self: Checker, a: Allocator, f: ast.AstStore, n: ast.NodeId) types.TypeId {
         if (n == ast.NODE_ID_NONE) {
             return self.ts.any_type
         }
@@ -1382,7 +2363,7 @@ const Checker = struct {
                 }
                 const idx = self.lookup_value(nm)
                 if (idx >= 0) {
-                    return self.values[idx].type_id
+                    return self.check_identifier(a, f, n, idx)
                 }
                 self.error_at_node(a, f, n, dg.CANNOT_FIND_NAME_0, [_]str{ nm }[0..])
                 return self.ts.error_type
@@ -1521,13 +2502,15 @@ const Checker = struct {
             }
             kind_gen.KIND_ARROW_FUNCTION => {
                 const af = f.arrow_function(n)
-                self.check_function_body(a, f, af.type_parameters, af.parameters, af.type_, af.body)
-                return self.get_function_like_type(a, f, af.type_parameters, af.parameters, af.type_, tf.SIGNATURE_KIND_CALL)
+                const ret = self.check_function_body(a, f, af.type_parameters, af.parameters, af.type_, af.body)
+                const sig = self.build_signature_ex(a, f, af.type_parameters, af.parameters, af.type_, ret, tf.SIGNATURE_KIND_CALL)
+                return self.ts.new_function_type(a, sig)
             }
             kind_gen.KIND_FUNCTION_EXPRESSION => {
                 const fe = f.function_expression(n)
-                self.check_function_body(a, f, fe.type_parameters, fe.parameters, fe.type_, fe.body)
-                return self.get_function_like_type(a, f, fe.type_parameters, fe.parameters, fe.type_, tf.SIGNATURE_KIND_CALL)
+                const ret = self.check_function_body(a, f, fe.type_parameters, fe.parameters, fe.type_, fe.body)
+                const sig = self.build_signature_ex(a, f, fe.type_parameters, fe.parameters, fe.type_, ret, tf.SIGNATURE_KIND_CALL)
+                return self.ts.new_function_type(a, sig)
             }
             else => {
                 return self.ts.any_type
@@ -1632,14 +2615,124 @@ const Checker = struct {
             op == kind_gen.KIND_IN_KEYWORD or op == kind_gen.KIND_INSTANCE_OF_KEYWORD) {
             return self.ts.boolean_type
         }
-        if (op == kind_gen.KIND_BAR_BAR_TOKEN or op == kind_gen.KIND_AMPERSAND_AMPERSAND_TOKEN) {
-            return self.ts.get_union_type(a, [_]types.TypeId{ left_t, right_t }[0..])
+        if (op == kind_gen.KIND_AMPERSAND_AMPERSAND_TOKEN) {
+            if (flow.has_type_facts(&self, a, left_t, flow.TYPE_FACTS_TRUTHY)) {
+                const falsy_left = self.extract_definitely_falsy_types(a, if (self.opts.strict_null_checks) left_t else self.widen_literal_type(right_t))
+                return self.ts.get_union_type(a, [_]types.TypeId{ falsy_left, right_t }[0..])
+            }
+            return left_t
+        }
+        if (op == kind_gen.KIND_BAR_BAR_TOKEN) {
+            if (flow.has_type_facts(&self, a, left_t, flow.TYPE_FACTS_FALSY)) {
+                const truthy_left = flow.get_type_with_facts(&self, a, f, left_t, flow.TYPE_FACTS_TRUTHY)
+                return self.ts.get_union_type(a, [_]types.TypeId{ truthy_left, right_t }[0..])
+            }
+            return left_t
         }
         if (op == kind_gen.KIND_QUESTION_QUESTION_TOKEN) {
             const non_null = self.remove_nullish(a, left_t)
             return self.ts.get_union_type(a, [_]types.TypeId{ non_null, right_t }[0..])
         }
         return right_t
+    }
+
+    fn extract_definitely_falsy_types(inout self: Checker, a: Allocator, t: types.TypeId) types.TypeId {
+        const ms = flow.type_constituents(&self, a, t)
+        defer a.free(ms)
+        var out: Buf(types.TypeId) = .empty
+        defer a.free(out)
+        for (ms) |m| {
+            a.push(&out, self.get_definitely_falsy_part_of_type(a, m))
+        }
+        return self.ts.get_union_type(a, out[0..])
+    }
+
+    fn get_definitely_falsy_part_of_type(inout self: Checker, a: Allocator, t: types.TypeId) types.TypeId {
+        const fl_ = self.ts.flags(t)
+        if (tf.type_flags_has(fl_, tf.TYPE_FLAGS_STRING)) {
+            return self.ts.get_string_literal_type(a, "")
+        }
+        if (tf.type_flags_has(fl_, tf.TYPE_FLAGS_NUMBER)) {
+            return self.ts.get_number_literal_type(a, @as(jsnum.Number, 0.0))
+        }
+        if (tf.type_flags_has(fl_, tf.TYPE_FLAGS_BIG_INT)) {
+            return self.ts.get_bigint_literal_type(a, false, "0")
+        }
+        if (t == self.ts.false_type or tf.type_flags_has(fl_, tf.TYPE_FLAGS_VOID | tf.TYPE_FLAGS_UNDEFINED | tf.TYPE_FLAGS_NULL | tf.TYPE_FLAGS_ANY_OR_UNKNOWN)) {
+            return t
+        }
+        if (tf.type_flags_has(fl_, tf.TYPE_FLAGS_STRING_LITERAL) and @len(self.ts.string_literals[self.ts.data_idx(t)].text) == 0) {
+            return t
+        }
+        if (tf.type_flags_has(fl_, tf.TYPE_FLAGS_NUMBER_LITERAL) and @as(f64, self.ts.number_literals[self.ts.data_idx(t)].value) == 0.0) {
+            return t
+        }
+        return self.ts.never_type
+    }
+
+    // The type of an identifier referencing a variable or parameter, narrowed by
+    // control flow (Go: checkIdentifier).
+    fn check_identifier(inout self: Checker, a: Allocator, f: ast.AstStore, n: ast.NodeId, idx: i64) types.TypeId {
+        const b = self.values[idx]
+        const t = b.type_id
+        if (b.kind == VALUE_BINDING_OTHER or b.decl_node == ast.NODE_ID_NONE) {
+            return t
+        }
+        // We only look at the control flow of references in non-assignment positions.
+        if (flow.get_assignment_target_kind(f, n) == flow.ASSIGNMENT_KIND_DEFINITE) {
+            return t
+        }
+        const is_parameter = b.kind == VALUE_BINDING_PARAMETER
+        // The declaration container is the innermost function that encloses the declaration of the variable
+        // or parameter. The flow container is the innermost function starting with which we analyze the control
+        // flow graph to determine the control flow based type.
+        const declaration_container = flow.get_control_flow_container(a, f, b.decl_node)
+        var flow_container = flow.get_control_flow_container(a, f, n)
+        const is_outer_variable = flow_container != declaration_container
+        // When the control flow originates in a function expression or arrow function and we are referencing
+        // a const variable from an outer function, we extend the origin of the control flow analysis to
+        // include the immediately enclosing function.
+        while (flow_container != declaration_container and flow_container != ast.NODE_ID_NONE and
+            flow.is_function_expression_or_arrow_function(f, flow_container) and b.is_const) {
+            flow_container = flow.get_control_flow_container(a, f, flow_container)
+        }
+        // We only look for uninitialized variables in strict null checking mode, and only when we can analyze
+        // the entire control flow graph from the variable's declaration (i.e. when the flow container and
+        // declaration container are the same).
+        const parent = f.parent(n)
+        var has_exclamation = false
+        if (f.kind(b.decl_node) == kind_gen.KIND_VARIABLE_DECLARATION) {
+            has_exclamation = f.variable_declaration(b.decl_node).exclamation_token != ast.NODE_ID_NONE
+        }
+        const assume_initialized = is_parameter or is_outer_variable or
+            !self.opts.strict_null_checks or tf.type_flags_has(self.ts.flags(t), tf.TYPE_FLAGS_ANY_OR_UNKNOWN | tf.TYPE_FLAGS_VOID) or
+            (parent != ast.NODE_ID_NONE and f.kind(parent) == kind_gen.KIND_NON_NULL_EXPRESSION) or
+            has_exclamation or (@as(u32, f.flags(b.decl_node)) & @as(u32, nf.NODE_FLAGS_AMBIENT)) != 0
+        const initial_type = if (assume_initialized) t else self.add_undefined_if_strict(a, t)
+        const flow_type = flow.get_flow_type_of_reference(&self, a, f, n, t, initial_type, flow_container)
+        // A variable is considered uninitialized when it is possible to analyze the entire control flow graph
+        // from declaration to use, and when the variable's declared type doesn't include undefined but the
+        // control flow based type does include undefined.
+        if (!assume_initialized and !self.contains_undefined_type(t) and self.contains_undefined_type(flow_type)) {
+            self.error_at_node(a, f, n, dg.VARIABLE_0_IS_USED_BEFORE_BEING_ASSIGNED, [_]str{ b.name }[0..])
+            // Return the declared type to reduce follow-on errors
+            return t
+        }
+        return flow_type
+    }
+
+    fn contains_undefined_type(self: Checker, t: types.TypeId) bool {
+        if (tf.type_flags_has(self.ts.flags(t), tf.TYPE_FLAGS_UNDEFINED)) {
+            return true
+        }
+        if (self.ts.kind(t) == types.TYPE_KIND_UNION) {
+            for (self.ts.union_or_intersection_types(t)) |m| {
+                if (tf.type_flags_has(self.ts.flags(m), tf.TYPE_FLAGS_UNDEFINED)) {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     fn check_nullish_object(inout self: Checker, a: Allocator, f: ast.AstStore, expr_node: ast.NodeId, obj_t: types.TypeId) types.TypeId {
@@ -1686,6 +2779,13 @@ const Checker = struct {
     }
 
     fn get_property_type(inout self: Checker, a: Allocator, obj_t: types.TypeId, prop_name: str) types.TypeId {
+        if (tf.type_flags_has(self.ts.flags(obj_t), tf.TYPE_FLAGS_INSTANTIABLE)) {
+            const constraint = self.get_base_constraint_of_type(a, obj_t)
+            if (constraint == types.TYPE_ID_NONE or constraint == obj_t) {
+                return types.TYPE_ID_NONE
+            }
+            return self.get_property_type(a, constraint, prop_name)
+        }
         const ofl = self.ts.flags(obj_t)
         if (tf.type_flags_has(ofl, tf.TYPE_FLAGS_ANY)) {
             return self.ts.any_type
@@ -1803,7 +2903,15 @@ const Checker = struct {
         const prop_name = f.identifier(pa.name).text
         const prop_t = self.get_property_type(a, obj_t, prop_name)
         if (prop_t != types.TYPE_ID_NONE) {
-            return if (is_opt_chain) self.add_undefined_if_strict(a, prop_t) else prop_t
+            if (is_opt_chain) {
+                return self.add_undefined_if_strict(a, prop_t)
+            }
+            // Only compute control flow type if this is a property access expression that isn't an
+            // assignment target.
+            if (flow.get_assignment_target_kind(f, n) == flow.ASSIGNMENT_KIND_DEFINITE) {
+                return prop_t
+            }
+            return flow.get_flow_type_of_reference(&self, a, f, n, prop_t, prop_t, ast.NODE_ID_NONE)
         }
         const obj_str = self.type_str_leaked(a, obj_t)
         self.error_at_node(a, f, pa.name, dg.PROPERTY_0_DOES_NOT_EXIST_ON_TYPE_1, [_]str{ prop_name, obj_str }[0..])
@@ -1814,6 +2922,15 @@ const Checker = struct {
         const ea = f.element_access_expression(n)
         const obj_t = self.check_expression(a, f, ea.expression)
         const arg_t = self.check_expression(a, f, ea.argument_expression)
+        if (self.is_generic_type(a, obj_t) or self.is_generic_type(a, arg_t)) {
+            return self.get_indexed_access_type(a, obj_t, arg_t)
+        }
+        if (self.ts.kind(obj_t) == types.TYPE_KIND_OBJECT and self.ts.kind(arg_t) == types.TYPE_KIND_STRING_LITERAL) {
+            const pt = self.get_property_type(a, obj_t, self.ts.string_literals[self.ts.data_idx(arg_t)].text)
+            if (pt != types.TYPE_ID_NONE) {
+                return pt
+            }
+        }
         if (self.ts.kind(obj_t) == types.TYPE_KIND_ARRAY) {
             return self.ts.arrays[self.ts.data_idx(obj_t)].element_type
         }
@@ -1846,26 +2963,95 @@ const Checker = struct {
         return self.ts.any_type
     }
 
-    fn check_signature_call(inout self: Checker, a: Allocator, f: ast.AstStore, call_node: ast.NodeId, sig_id: types.SignatureId, args: []ast.NodeId) types.TypeId {
+    fn check_signature_call(inout self: Checker, a: Allocator, f: ast.AstStore, call_node: ast.NodeId, sig_id: types.SignatureId, args: []ast.NodeId, type_arg_nodes: []ast.NodeId) types.TypeId {
         const sig = self.ts.signature(sig_id)
-        const orig_params = self.ts.params_of(sig.params)
         var params: Buf(types.SignatureParam) = .empty
         defer a.free(params)
-        var pi: i64 = 0
-        while (pi < @len(orig_params)) {
-            a.push(&params, orig_params[pi])
-            pi = pi + 1
+        for (self.ts.params_of(sig.params)) |p| {
+            a.push(&params, p)
         }
+        var sig_tps: Buf(types.TypeId) = .empty
+        defer a.free(sig_tps)
+        for (self.ts.type_ids_of(sig.type_params)) |tp| {
+            a.push(&sig_tps, tp)
+        }
+        var return_type = sig.return_type
+        const arg_count = @len(args)
+        var arg_types: Buf(types.TypeId) = .empty
+        defer a.free(arg_types)
+        var i: i64 = 0
+        while (i < arg_count) {
+            a.push(&arg_types, self.check_expression(a, f, args[i]))
+            i = i + 1
+        }
+
+        if (@len(sig_tps) > 0) {
+            var targs: Buf(types.TypeId) = .empty
+            defer a.free(targs)
+            if (@len(type_arg_nodes) > 0) {
+                var min_type_args: i64 = 0
+                i = 0
+                while (i < @len(sig_tps)) {
+                    if (self.ts.type_params[self.ts.data_idx(sig_tps[i])].default_type == types.TYPE_ID_NONE) {
+                        min_type_args = i + 1
+                    }
+                    i = i + 1
+                }
+                if (@len(type_arg_nodes) < min_type_args or @len(type_arg_nodes) > @len(sig_tps)) {
+                    var expected = int_str_leaked(a, @len(sig_tps))
+                    if (min_type_args != @len(sig_tps)) {
+                        const range_buf = a.concat(int_str_leaked(a, min_type_args), "-")
+                        defer a.free(range_buf)
+                        const range_full = a.concat(range_buf[0..], int_str_leaked(a, @len(sig_tps)))
+                        defer a.free(range_full)
+                        expected = a.leak(range_full)
+                    }
+                    self.error_at_node(a, f, type_arg_nodes[0], dg.EXPECTED_0_TYPE_ARGUMENTS_BUT_GOT_1, [_]str{ expected, int_str_leaked(a, @len(type_arg_nodes)) }[0..])
+                    return self.ts.error_type
+                }
+                for (type_arg_nodes) |tn| {
+                    a.push(&targs, self.get_type_from_type_node(a, f, tn))
+                }
+                self.check_type_argument_constraints(a, f, sig_tps[0..], targs[0..], type_arg_nodes)
+                i = @len(targs)
+                while (i < @len(sig_tps)) {
+                    const default_t = self.instantiate_type(a, self.ts.type_params[self.ts.data_idx(sig_tps[i])].default_type, sig_tps[0..i], targs[0..])
+                    a.push(&targs, default_t)
+                    i = i + 1
+                }
+            } else {
+                var ctx = inference.new_inference_context(a, sig_tps[0..])
+                defer ctx.free(a)
+                i = 0
+                while (i < arg_count) {
+                    const param_t = rel.get_param_type_at(self.ts, params[0..], i)
+                    if (param_t != types.TYPE_ID_NONE) {
+                        inference.infer_types(&self, a, &ctx, arg_types[i], param_t)
+                    }
+                    i = i + 1
+                }
+                inference.get_inferred_types(&self, a, &ctx, sig.return_type)
+                for (ctx.inferred) |t| {
+                    a.push(&targs, t)
+                }
+            }
+            i = 0
+            while (i < @len(params)) {
+                params[i].type_id = self.instantiate_type(a, params[i].type_id, sig_tps[0..], targs[0..])
+                i = i + 1
+            }
+            return_type = self.instantiate_type(a, sig.return_type, sig_tps[0..], targs[0..])
+        }
+
         const has_rest = @len(params) > 0 and params[@len(params) - 1].is_rest
         var min_args: i64 = 0
-        var i: i64 = 0
+        i = 0
         while (i < @len(params)) {
             if (!params[i].is_optional and !params[i].is_rest) {
                 min_args = i + 1
             }
             i = i + 1
         }
-        const arg_count = @len(args)
         if (has_rest) {
             if (arg_count < min_args) {
                 self.error_at_node(a, f, call_node, dg.EXPECTED_AT_LEAST_0_ARGUMENTS_BUT_GOT_1, [_]str{ int_str_leaked(a, min_args), int_str_leaked(a, arg_count) }[0..])
@@ -1884,7 +3070,7 @@ const Checker = struct {
 
         i = 0
         while (i < arg_count) {
-            const arg_t = self.check_expression(a, f, args[i])
+            const arg_t = arg_types[i]
             const param_t = rel.get_param_type_at(self.ts, params[0..], i)
             if (param_t != types.TYPE_ID_NONE) {
                 if (!self.relater.is_type_assignable_to(a, self.ts, arg_t, param_t)) {
@@ -1896,7 +3082,7 @@ const Checker = struct {
             }
             i = i + 1
         }
-        return sig.return_type
+        return return_type
     }
 
     fn check_call_expression(inout self: Checker, a: Allocator, f: ast.AstStore, n: ast.NodeId) types.TypeId {
@@ -1916,7 +3102,7 @@ const Checker = struct {
             const cs = self.ts.sig_ids_of(obj.call_sigs)
             if (@len(cs) > 0) {
                 const sig0 = cs[0]
-                return self.check_signature_call(a, f, n, sig0, args)
+                return self.check_signature_call(a, f, n, sig0, args, f.node_list_nodes(ce.type_arguments))
             }
         }
         var i: i64 = 0
@@ -1937,7 +3123,7 @@ const Checker = struct {
             const ks = self.ts.sig_ids_of(obj.construct_sigs)
             if (@len(ks) > 0) {
                 const sig0 = ks[0]
-                return self.check_signature_call(a, f, n, sig0, args)
+                return self.check_signature_call(a, f, n, sig0, args, f.node_list_nodes(ne.type_arguments))
             }
         }
         var i: i64 = 0
@@ -2005,7 +3191,21 @@ fn sort_diagnostics_by_loc(a: Allocator, diags: diag.DiagnosticStore, inout ids:
     }
 }
 
-fn check_source_file(a: Allocator, f: ast.AstStore, sf_id: ast.NodeId, opts: CheckerOptions) CheckResult {
+fn is_aliasable_type_node(f: ast.AstStore, n: ast.NodeId) bool {
+    switch (f.kind(n)) {
+        kind_gen.KIND_UNION_TYPE, kind_gen.KIND_INTERSECTION_TYPE, kind_gen.KIND_TYPE_LITERAL, kind_gen.KIND_MAPPED_TYPE,
+        kind_gen.KIND_FUNCTION_TYPE, kind_gen.KIND_CONSTRUCTOR_TYPE => {
+            return true
+        }
+        else => {
+            return false
+        }
+    }
+}
+
+// Checks a bound source file: binder.bind_source_file gives the symbols and
+// flow graph, which the result hands back.
+fn check_source_file(a: Allocator, f: ast.AstStore, sink symbols: sym.SymbolStore, sink flows: flw.FlowStore, sf_id: ast.NodeId, opts: CheckerOptions) CheckResult {
     var c = Checker{
         .opts = opts,
         .ts = types.new_type_store(a),
@@ -2021,17 +3221,46 @@ fn check_source_file(a: Allocator, f: ast.AstStore, sf_id: ast.NodeId, opts: Che
         .scope_depth = 0,
         .current_return_type = types.TYPE_ID_NONE,
         .current_this_type = types.TYPE_ID_NONE,
+        .symbols = symbols,
+        .flows = flows,
+        .resolver = nr.new_name_resolver(co.empty_compiler_options()),
+        .resolved_symbols = map.HashMap(ast.NodeId, ast.SymbolId).init(),
+        .node_types = map.HashMap(ast.NodeId, types.TypeId).init(),
+        .suppress_diags = 0,
+        .flow_depth = 0,
+        .flow_analysis_disabled = false,
+        .reduce_labels = .empty,
+        .flow_loop_stack = .empty,
+        .flow_loop_types = .empty,
+        .tp_pool = .empty,
+        .last_alias_tps_start = 0,
+        .last_alias_tps_len = 0,
+        .infer_type_params = .empty,
+        .inferred_returns = .empty,
+        .instantiation_depth = 0,
     }
     c.check_source_file(a, f, sf_id)
     sort_diagnostics_by_loc(a, c.diags, &c.diag_ids[0..])
     const out_diags = c.diags
     const out_ids = c.diag_ids
+    const out_symbols = c.symbols
+    const out_flows = c.flows
     c.ts.free(a)
     c.relater.free(a)
     a.free(c.values)
     a.free(c.type_bindings)
+    a.free(c.resolved_symbols)
+    a.free(c.node_types)
+    a.free(c.reduce_labels)
+    a.free(c.flow_loop_stack)
+    a.free(c.flow_loop_types)
+    a.free(c.tp_pool)
+    a.free(c.infer_type_params)
+    a.free(c.inferred_returns)
     return CheckResult{
         .diags = out_diags,
         .diag_ids = out_ids,
+        .symbols = out_symbols,
+        .flows = out_flows,
     }
 }

@@ -1,0 +1,67 @@
+// Control-flow narrowing, generic inference and type operators: test/checker_flow_generics.expected
+// is what the Go checker reports for the same cases (tools/goref.sh checker_flow_generics).
+uses alloc
+uses io
+
+const ast = @import("tsegg/ast/ast_generated")
+const diag = @import("tsegg/ast/diagnostic")
+const po = @import("tsegg/ast/parseoptions")
+const sk = @import("tsegg/core/scriptkind")
+const rp = @import("tsegg/tspath/rooted_path")
+const parser = @import("tsegg/parser/parser")
+const binder = @import("tsegg/binder/binder")
+const sym = @import("tsegg/ast/symbol")
+const fl = @import("tsegg/ast/flow")
+const checker = @import("tsegg/checker/checker")
+
+fn run_case(a: Allocator, io: Io, name: str, src: str) void {
+    io.print("=== ", name)
+    const parse_opts = po.SourceFileParseOptions{
+        .file_name = @as(rp.RootedFilePath, "/test.ts"),
+        .path_key = "",
+        .external_module_indicator_options = po.ExternalModuleIndicatorOptions{
+            .jsx = false,
+            .force = false,
+        },
+    }
+    const factory = ast.new_ast_store(a)
+    const pdiags = diag.new_diagnostic_store(a)
+    const parsed = parser.parse_source_file(a, factory, pdiags, parse_opts, src, sk.SCRIPT_KIND_TS)
+    const bound = binder.bind_source_file(a, parsed.factory, sym.new_symbol_store(a), fl.new_flow_store(a), parsed.diags, parsed.file)
+    defer bound.factory.free(a)
+    defer bound.diags.free(a)
+
+    const res = checker.check_source_file(a, bound.factory, bound.symbols, bound.flows, parsed.file, checker.default_checker_options())
+    defer res.free(a)
+
+    if (@len(res.diag_ids) == 0) {
+        io.print("0 diagnostics")
+        return
+    }
+    var i: i64 = 0
+    while (i < @len(res.diag_ids)) {
+        const did = res.diag_ids[i]
+        const d = res.diags.get(did)
+        const msg = d.message.localize(a, res.diags.message_args(did))
+        defer a.free(msg)
+        io.print("TS", d.code, ": ", msg)
+        i = i + 1
+    }
+}
+
+fn main(a: Allocator, io: Io) void {
+    run_case(a, io, "narrowing: typeof, truthiness, equality",
+        "function f1(x: string | number) {\n    if (typeof x === \"string\") {\n        const s: number = x;\n    } else {\n        const n: string = x;\n    }\n}\nfunction f2(x: string | undefined) {\n    if (x) {\n        const s: number = x;\n    }\n    if (x !== undefined) {\n        const s2: boolean = x;\n    }\n    if (x === undefined) {\n        return;\n    }\n    const after: number = x;\n}\nfunction f3(x: string | null | undefined) {\n    if (x == null) {\n        const n: number = x;\n        return;\n    }\n    const s: number = x;\n}\nfunction f4(x: string | number | boolean) {\n    if (typeof x === \"number\" || typeof x === \"boolean\") {\n        const y: string = x;\n    }\n    if (typeof x !== \"string\" && typeof x !== \"number\") {\n        const z: string = x;\n    }\n    if (!(typeof x === \"string\")) {\n        const w: string = x;\n    }\n}\nfunction f5(x: \"a\" | \"b\" | \"c\") {\n    if (x === \"a\") {\n        const y: \"b\" = x;\n    } else {\n        const z: \"a\" = x;\n    }\n    const t = x === \"b\" ? x : \"c\";\n    const u: \"a\" = t;\n}\nfunction f6(o: { v: number } | null) {\n    const n: number = o && o.v;\n    if (o) {\n        const m: string = o.v;\n    }\n}\n")
+
+    run_case(a, io, "narrowing: discriminants, in, instanceof, switch",
+        "interface Circle { kind: \"circle\"; radius: number; }\ninterface Square { kind: \"square\"; size: number; }\ntype Shape = Circle | Square;\nfunction area(s: Shape): number {\n    if (s.kind === \"circle\") {\n        return s.radius;\n    }\n    return s.size;\n}\nfunction bad(s: Shape): number {\n    if (s.kind === \"circle\") {\n        return s.size;\n    }\n    return s.radius;\n}\nfunction sw(s: Shape): number {\n    switch (s.kind) {\n        case \"circle\":\n            return s.radius;\n        case \"square\":\n            return s.size;\n        default:\n            const nv: never = s;\n            return nv;\n    }\n}\nfunction sw2(s: Shape): number {\n    switch (s.kind) {\n        case \"circle\":\n            return s.size;\n        default:\n            return s.size;\n    }\n}\nfunction sw3(x: string | number | boolean): number {\n    switch (typeof x) {\n        case \"string\":\n            const a: number = x;\n            return 0;\n        case \"number\":\n            return x;\n    }\n    const b: number = x;\n    return 1;\n}\ninterface Fish { swim: number; }\ninterface Bird { fly: number; }\nfunction move(p: Fish | Bird): number {\n    if (\"swim\" in p) {\n        return p.fly;\n    }\n    return p.fly;\n}\nclass Dog { bark: number = 1; }\nclass Cat { meow: number = 1; }\nfunction speak(p: Dog | Cat): number {\n    if (p instanceof Dog) {\n        return p.meow;\n    }\n    return p.meow;\n}\n")
+
+    run_case(a, io, "narrowing: assignments, loops, definite assignment, closures",
+        "function g1() {\n    let x: string | number = \"hi\";\n    const a: number = x;\n    x = 42;\n    const b: string = x;\n}\nfunction g2(c: boolean) {\n    let x: string | number | boolean;\n    x = 1;\n    if (c) {\n        x = \"s\";\n    }\n    const y: boolean = x;\n}\nfunction g3() {\n    let v: string;\n    const n: string = v;\n}\nfunction g4(c: boolean) {\n    let x: string | number = 0;\n    while (c) {\n        x = \"s\";\n    }\n    const y: boolean = x;\n}\nfunction g5(c: boolean) {\n    let x: string | number = 0;\n    for (let i = 0; i < 3; i++) {\n        const y: boolean = x;\n        x = \"s\";\n    }\n}\ndeclare const maybe: { v: number } | undefined;\nif (maybe) {\n    const f = () => maybe.v;\n    const g = function () { return maybe.v; };\n}\nfunction g6(o: { p: string | undefined }) {\n    if (o.p !== undefined) {\n        const s: number = o.p;\n    }\n    const t: number = o.p;\n}\n")
+
+    run_case(a, io, "generics: inference and constraints",
+        "function identity<T>(x: T): T { return x; }\nfunction apply<T, U>(x: T, f: (x: T) => U): U { return f(x); }\nfunction pair<A, B>(a: A, b: B): [A, B] { return [a, b]; }\nfunction len<T extends { length: number }>(x: T): number { return x.length; }\nconst n1: number = identity(\"hi\");\nconst n2: string = apply(1, (x: number) => x > 0);\nconst p1: [string, number] = pair(1, \"x\");\nlen(10);\nlen({ length: 3 });\nconst e1 = identity<string>(5);\nconst e2 = identity<number, string>(5);\nfunction keyed<T extends string>(k: T): T { return k; }\nkeyed(1);\nconst k2: \"b\" = keyed(\"a\");\ninterface Box<T> { value: T; }\nfunction unbox<T>(b: Box<T>): T { return b.value; }\nconst ub: string = unbox({ value: 1 });\ntype Constrained<T extends string> = { v: T };\ndeclare const c1: Constrained<number>;\nlet wid = identity(\"w\");\nwid = 3;\n")
+
+    run_case(a, io, "type operators: keyof, indexed access, conditional, mapped",
+        "interface Person { name: string; age: number; }\ntype K = keyof Person;\nconst k1: K = \"name\";\nconst k2: K = \"email\";\ntype AgeT = Person[\"age\"];\ndeclare const ag: AgeT;\nconst agv: string = ag;\nfunction getProp<T, K extends keyof T>(o: T, k: K): T[K] { return o[k]; }\ndeclare const person: Person;\nconst gp: string = getProp(person, \"age\");\ngetProp(person, \"email\");\ntype MyPartial<T> = { [P in keyof T]?: T[P] };\ntype MyPick<T, K extends keyof T> = { [P in K]: T[P] };\ntype MyRecord<K extends string, V> = { [P in K]: V };\ntype MyReadonly<T> = { readonly [P in keyof T]: T[P] };\ntype MyExclude<T, U> = T extends U ? never : T;\ntype IsString<T> = T extends string ? \"yes\" : \"no\";\ntype MyReturnType<T> = T extends (...args: any[]) => infer R ? R : never;\ndeclare const partialP: MyPartial<Person>;\nconst pn: number = partialP.name;\ndeclare const rec: MyRecord<\"a\" | \"b\", number>;\nconst ra: string = rec.a;\ndeclare const picked: MyPick<Person, \"name\">;\nconst pa: number = picked.name;\nconst pb = picked.age;\ndeclare const ro: MyReadonly<Person>;\nro.age = 3;\ndeclare const ex: MyExclude<\"a\" | \"b\" | \"c\", \"a\">;\nconst exv: \"a\" = ex;\ndeclare const is1: IsString<number>;\nconst isv: \"yes\" = is1;\ndeclare const rt: MyReturnType<() => boolean>;\nconst rtv: string = rt;\nconst okPartial: MyPartial<Person> = {};\n")
+}

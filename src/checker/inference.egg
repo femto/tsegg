@@ -1,0 +1,477 @@
+// Type argument inference for generic calls and `infer` type parameters.
+// Ported from tsc/internal/checker/inference.go.
+uses alloc
+
+const tf = @import("typeflags.egg")
+const types = @import("types.egg")
+const ck = @import("checker.egg")
+
+// A candidate inferred for type_parameters[index]; contravariant candidates come
+// from parameter positions of function types.
+const InferenceCandidate = struct {
+    index: i64
+    type_id: types.TypeId
+    contravariant: bool
+}
+
+const InferenceContext = struct {
+    type_parameters: Buf(types.TypeId)
+    candidates: Buf(InferenceCandidate)
+    top_level: Buf(bool)
+    inferred: Buf(types.TypeId) // TYPE_ID_NONE until get_inferred_types fixes it
+
+    fn free(sink self: InferenceContext, a: Allocator) void {
+        a.free(self.type_parameters)
+        a.free(self.candidates)
+        a.free(self.top_level)
+        a.free(self.inferred)
+    }
+
+    fn index_of(self: InferenceContext, t: types.TypeId) i64 {
+        var i: i64 = 0
+        while (i < @len(self.type_parameters)) {
+            if (self.type_parameters[i] == t) {
+                return i
+            }
+            i = i + 1
+        }
+        return -1
+    }
+}
+
+fn new_inference_context(a: Allocator, type_parameters: []types.TypeId) InferenceContext {
+    var ctx = InferenceContext{
+        .type_parameters = .empty,
+        .candidates = .empty,
+        .top_level = .empty,
+        .inferred = .empty,
+    }
+    for (type_parameters) |tp| {
+        a.push(&ctx.type_parameters, tp)
+        a.push(&ctx.top_level, true)
+        a.push(&ctx.inferred, types.TYPE_ID_NONE)
+    }
+    return ctx
+}
+
+fn infer_types(inout c: ck.Checker, a: Allocator, inout ctx: InferenceContext, original_source: types.TypeId, original_target: types.TypeId) void {
+    infer_from_types(&c, a, &ctx, original_source, original_target, original_target, false, 0)
+}
+
+fn infer_from_types(inout c: ck.Checker, a: Allocator, inout ctx: InferenceContext, source: types.TypeId, target: types.TypeId, original_target: types.TypeId, contravariant: bool, depth: i64) void {
+    if (source == types.TYPE_ID_NONE or target == types.TYPE_ID_NONE or depth > 20) {
+        return
+    }
+    const index = ctx.index_of(target)
+    if (index >= 0) {
+        // Error and silent-never types are not inferred from.
+        if (source == c.ts.error_type) {
+            return
+        }
+        var seen = false
+        for (ctx.candidates) |cand| {
+            if (cand.index == index and cand.type_id == source and cand.contravariant == contravariant) {
+                seen = true
+            }
+        }
+        if (!seen) {
+            a.push(&ctx.candidates, InferenceCandidate{ .index = index, .type_id = source, .contravariant = contravariant })
+        }
+        if (!contravariant and ctx.top_level[index] and !is_type_parameter_at_top_level(c, original_target, target)) {
+            ctx.top_level[index] = false
+        }
+        return
+    }
+    const sk = c.ts.kind(source)
+    const tk = c.ts.kind(target)
+    if (tk == types.TYPE_KIND_UNION) {
+        infer_to_multiple_types(&c, a, &ctx, source, target, original_target, contravariant, depth)
+        return
+    }
+    if (sk == types.TYPE_KIND_UNION) {
+        // Source is a union or intersection type, infer from each constituent type
+        const ms = c.type_members_copy(a, source)
+        defer a.free(ms)
+        for (ms) |m| {
+            infer_from_types(&c, a, &ctx, m, target, original_target, contravariant, depth + 1)
+        }
+        return
+    }
+    if (tk == types.TYPE_KIND_INTERSECTION) {
+        const ms = c.type_members_copy(a, target)
+        defer a.free(ms)
+        for (ms) |m| {
+            infer_from_types(&c, a, &ctx, source, m, original_target, contravariant, depth + 1)
+        }
+        return
+    }
+    if (sk == types.TYPE_KIND_ARRAY and tk == types.TYPE_KIND_ARRAY) {
+        const se = c.ts.arrays[c.ts.data_idx(source)].element_type
+        const te = c.ts.arrays[c.ts.data_idx(target)].element_type
+        infer_from_types(&c, a, &ctx, se, te, original_target, contravariant, depth + 1)
+        return
+    }
+    if (sk == types.TYPE_KIND_TUPLE and (tk == types.TYPE_KIND_TUPLE or tk == types.TYPE_KIND_ARRAY)) {
+        var ses: Buf(types.TypeId) = .empty
+        defer a.free(ses)
+        for (c.ts.type_ids_of(c.ts.tuples[c.ts.data_idx(source)].element_types)) |e| {
+            a.push(&ses, e)
+        }
+        if (tk == types.TYPE_KIND_ARRAY) {
+            const te = c.ts.arrays[c.ts.data_idx(target)].element_type
+            for (ses) |e| {
+                infer_from_types(&c, a, &ctx, e, te, original_target, contravariant, depth + 1)
+            }
+            return
+        }
+        var tes: Buf(types.TypeId) = .empty
+        defer a.free(tes)
+        for (c.ts.type_ids_of(c.ts.tuples[c.ts.data_idx(target)].element_types)) |e| {
+            a.push(&tes, e)
+        }
+        var i: i64 = 0
+        while (i < @len(ses) and i < @len(tes)) {
+            infer_from_types(&c, a, &ctx, ses[i], tes[i], original_target, contravariant, depth + 1)
+            i = i + 1
+        }
+        return
+    }
+    if (sk == types.TYPE_KIND_OBJECT and tk == types.TYPE_KIND_OBJECT) {
+        infer_from_object_types(&c, a, &ctx, source, target, original_target, contravariant, depth)
+    }
+}
+
+// Go's inferToMultipleTypes for a union target: infer to the naked type
+// variables from the source constituents no other target constituent matches.
+fn infer_to_multiple_types(inout c: ck.Checker, a: Allocator, inout ctx: InferenceContext, source: types.TypeId, target: types.TypeId, original_target: types.TypeId, contravariant: bool, depth: i64) void {
+    const targets = c.type_members_copy(a, target)
+    defer a.free(targets)
+    const sources = c.type_members_copy(a, source)
+    defer a.free(sources)
+    var naked: Buf(types.TypeId) = .empty
+    defer a.free(naked)
+    var others: Buf(types.TypeId) = .empty
+    defer a.free(others)
+    for (targets) |t| {
+        if (ctx.index_of(t) >= 0) {
+            a.push(&naked, t)
+        } else {
+            a.push(&others, t)
+        }
+    }
+    var unmatched: Buf(types.TypeId) = .empty
+    defer a.free(unmatched)
+    for (sources) |s| {
+        var matched = false
+        for (others) |t| {
+            if (s == t) {
+                matched = true
+            }
+        }
+        if (!matched) {
+            a.push(&unmatched, s)
+        }
+    }
+    for (others) |t| {
+        if (c.is_generic_type(a, t)) {
+            for (unmatched) |s| {
+                infer_from_types(&c, a, &ctx, s, t, original_target, contravariant, depth + 1)
+            }
+        }
+    }
+    if (@len(naked) == 1 and @len(unmatched) > 0) {
+        const u = c.ts.get_union_type(a, unmatched[0..])
+        infer_from_types(&c, a, &ctx, u, naked[0], original_target, contravariant, depth + 1)
+    }
+}
+
+fn infer_from_object_types(inout c: ck.Checker, a: Allocator, inout ctx: InferenceContext, source: types.TypeId, target: types.TypeId, original_target: types.TypeId, contravariant: bool, depth: i64) void {
+    const so = c.ts.objects[c.ts.data_idx(source)]
+    const to = c.ts.objects[c.ts.data_idx(target)]
+    // Properties
+    var pairs_s: Buf(types.TypeId) = .empty
+    defer a.free(pairs_s)
+    var pairs_t: Buf(types.TypeId) = .empty
+    defer a.free(pairs_t)
+    const sps = c.ts.props_of(so.props)
+    const tps = c.ts.props_of(to.props)
+    for (tps) |tp| {
+        for (sps) |sp| {
+            if (sp.name == tp.name) {
+                a.push(&pairs_s, sp.type_id)
+                a.push(&pairs_t, tp.type_id)
+            }
+        }
+    }
+    // Index signatures
+    const sis = c.ts.index_infos_of(so.index_infos)
+    const tis = c.ts.index_infos_of(to.index_infos)
+    for (tis) |ti| {
+        for (sis) |si| {
+            if (si.key_type == ti.key_type) {
+                a.push(&pairs_s, si.value_type)
+                a.push(&pairs_t, ti.value_type)
+            }
+        }
+    }
+    var i: i64 = 0
+    while (i < @len(pairs_s)) {
+        infer_from_types(&c, a, &ctx, pairs_s[i], pairs_t[i], original_target, contravariant, depth + 1)
+        i = i + 1
+    }
+    // Signatures: infer from the last source signature to each target signature.
+    var ssig = types.SIGNATURE_ID_NONE
+    var tsigs: Buf(types.SignatureId) = .empty
+    defer a.free(tsigs)
+    const scs = c.ts.sig_ids_of(so.call_sigs)
+    const tcs = c.ts.sig_ids_of(to.call_sigs)
+    if (@len(scs) > 0 and @len(tcs) > 0) {
+        ssig = scs[@len(scs) - 1]
+        for (tcs) |t| {
+            a.push(&tsigs, t)
+        }
+    } else {
+        const sks = c.ts.sig_ids_of(so.construct_sigs)
+        const tks = c.ts.sig_ids_of(to.construct_sigs)
+        if (@len(sks) > 0 and @len(tks) > 0) {
+            ssig = sks[@len(sks) - 1]
+            for (tks) |t| {
+                a.push(&tsigs, t)
+            }
+        }
+    }
+    for (tsigs) |tsig| {
+        infer_from_signature(&c, a, &ctx, ssig, tsig, original_target, contravariant, depth)
+    }
+}
+
+fn infer_from_signature(inout c: ck.Checker, a: Allocator, inout ctx: InferenceContext, source: types.SignatureId, target: types.SignatureId, original_target: types.TypeId, contravariant: bool, depth: i64) void {
+    var sps: Buf(types.SignatureParam) = .empty
+    defer a.free(sps)
+    for (c.ts.params_of(c.ts.signature(source).params)) |p| {
+        a.push(&sps, p)
+    }
+    var tps: Buf(types.SignatureParam) = .empty
+    defer a.free(tps)
+    for (c.ts.params_of(c.ts.signature(target).params)) |p| {
+        a.push(&tps, p)
+    }
+    var i: i64 = 0
+    while (i < @len(sps) and i < @len(tps)) {
+        var tpt = tps[i].type_id
+        if (tps[i].is_rest and c.ts.kind(tpt) == types.TYPE_KIND_ARRAY) {
+            tpt = c.ts.arrays[c.ts.data_idx(tpt)].element_type
+        }
+        var spt = sps[i].type_id
+        if (sps[i].is_rest and c.ts.kind(spt) == types.TYPE_KIND_ARRAY) {
+            spt = c.ts.arrays[c.ts.data_idx(spt)].element_type
+        }
+        infer_from_types(&c, a, &ctx, spt, tpt, original_target, !contravariant, depth + 1)
+        i = i + 1
+    }
+    const sr = c.ts.signature(source).return_type
+    const tr = c.ts.signature(target).return_type
+    infer_from_types(&c, a, &ctx, sr, tr, original_target, contravariant, depth + 1)
+}
+
+fn is_type_parameter_at_top_level(c: ck.Checker, t: types.TypeId, tp: types.TypeId) bool {
+    if (t == tp) {
+        return true
+    }
+    if (t == types.TYPE_ID_NONE) {
+        return false
+    }
+    const k = c.ts.kind(t)
+    if (k == types.TYPE_KIND_UNION or k == types.TYPE_KIND_INTERSECTION) {
+        for (c.ts.union_or_intersection_types(t)) |m| {
+            if (is_type_parameter_at_top_level(c, m, tp)) {
+                return true
+            }
+        }
+        return false
+    }
+    if (k == types.TYPE_KIND_CONDITIONAL) {
+        const d = c.ts.conditionals[c.ts.data_idx(t)]
+        return is_type_parameter_at_top_level(c, d.true_type, tp) or is_type_parameter_at_top_level(c, d.false_type, tp)
+    }
+    return false
+}
+
+fn has_primitive_constraint(c: ck.Checker, tp: types.TypeId) bool {
+    const constraint = c.ts.type_params[c.ts.data_idx(tp)].constraint
+    if (constraint == types.TYPE_ID_NONE) {
+        return false
+    }
+    const mask = tf.TYPE_FLAGS_PRIMITIVE | tf.TYPE_FLAGS_INDEX | tf.TYPE_FLAGS_TEMPLATE_LITERAL | tf.TYPE_FLAGS_STRING_MAPPING
+    if (tf.type_flags_has(c.ts.flags(constraint), mask)) {
+        return true
+    }
+    const k = c.ts.kind(constraint)
+    if (k == types.TYPE_KIND_UNION or k == types.TYPE_KIND_INTERSECTION) {
+        for (c.ts.union_or_intersection_types(constraint)) |m| {
+            if (tf.type_flags_has(c.ts.flags(m), mask)) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// Fixes the inferred type of every type parameter, in order, so that a
+// constraint may refer to the type parameters inferred before it.
+fn get_inferred_types(inout c: ck.Checker, a: Allocator, inout ctx: InferenceContext, return_type: types.TypeId) void {
+    var i: i64 = 0
+    while (i < @len(ctx.type_parameters)) {
+        ctx.inferred[i] = get_inferred_type(&c, a, &ctx, i, return_type)
+        i = i + 1
+    }
+}
+
+fn get_inferred_type(inout c: ck.Checker, a: Allocator, inout ctx: InferenceContext, index: i64, return_type: types.TypeId) types.TypeId {
+    const tp = ctx.type_parameters[index]
+    var covariant: Buf(types.TypeId) = .empty
+    defer a.free(covariant)
+    var contra: Buf(types.TypeId) = .empty
+    defer a.free(contra)
+    for (ctx.candidates) |cand| {
+        if (cand.index == index) {
+            if (cand.contravariant) {
+                a.push(&contra, cand.type_id)
+            } else {
+                a.push(&covariant, cand.type_id)
+            }
+        }
+    }
+    var inferred_type = types.TYPE_ID_NONE
+    if (@len(covariant) > 0) {
+        // We widen inferred literal types if
+        // all inferences were made to top-level occurrences of the type parameter, and
+        // the type parameter has no constraint or its constraint includes no primitive or literal types, and
+        // the type parameter was fixed during inference or does not occur at top-level in the return type.
+        const primitive_constraint = has_primitive_constraint(c, tp)
+        const widen_literal_types = !primitive_constraint and ctx.top_level[index] and !is_type_parameter_at_top_level(c, return_type, tp)
+        var base: Buf(types.TypeId) = .empty
+        defer a.free(base)
+        for (covariant) |t| {
+            a.push(&base, if (widen_literal_types) c.widen_literal_type(t) else t)
+        }
+        inferred_type = get_common_supertype(&c, a, base[0..])
+    } else if (@len(contra) > 0) {
+        inferred_type = get_common_subtype(&c, a, contra[0..])
+    } else {
+        const default_type = c.ts.type_params[c.ts.data_idx(tp)].default_type
+        inferred_type = if (default_type != types.TYPE_ID_NONE) instantiate_with_context(&c, a, ctx, default_type) else c.ts.unknown_type
+    }
+    const constraint = c.ts.type_params[c.ts.data_idx(tp)].constraint
+    if (constraint != types.TYPE_ID_NONE) {
+        const instantiated_constraint = instantiate_with_context(&c, a, ctx, constraint)
+        if (!c.relater.is_type_assignable_to(a, c.ts, inferred_type, instantiated_constraint)) {
+            inferred_type = instantiated_constraint
+        }
+    }
+    return inferred_type
+}
+
+// Instantiates t with the type parameters inferred so far.
+fn instantiate_with_context(inout c: ck.Checker, a: Allocator, ctx: InferenceContext, t: types.TypeId) types.TypeId {
+    var sources: Buf(types.TypeId) = .empty
+    defer a.free(sources)
+    var targets: Buf(types.TypeId) = .empty
+    defer a.free(targets)
+    var i: i64 = 0
+    while (i < @len(ctx.type_parameters)) {
+        if (ctx.inferred[i] != types.TYPE_ID_NONE) {
+            a.push(&sources, ctx.type_parameters[i])
+            a.push(&targets, ctx.inferred[i])
+        }
+        i = i + 1
+    }
+    return c.instantiate_type(a, t, sources[0..], targets[0..])
+}
+
+fn literal_types_with_same_base_type(c: ck.Checker, ts_in: []types.TypeId) bool {
+    var common = tf.TYPE_FLAGS_NONE
+    for (ts_in) |t| {
+        const fl = c.ts.flags(t)
+        var base = tf.TYPE_FLAGS_NONE
+        if (tf.type_flags_has(fl, tf.TYPE_FLAGS_STRING_LIKE)) {
+            base = tf.TYPE_FLAGS_STRING
+        } else if (tf.type_flags_has(fl, tf.TYPE_FLAGS_NUMBER_LIKE)) {
+            base = tf.TYPE_FLAGS_NUMBER
+        } else if (tf.type_flags_has(fl, tf.TYPE_FLAGS_BIG_INT_LIKE)) {
+            base = tf.TYPE_FLAGS_BIG_INT
+        } else if (tf.type_flags_has(fl, tf.TYPE_FLAGS_BOOLEAN_LIKE)) {
+            base = tf.TYPE_FLAGS_BOOLEAN
+        } else {
+            return false
+        }
+        if (common == tf.TYPE_FLAGS_NONE) {
+            common = base
+        } else if (common != base) {
+            return false
+        }
+    }
+    return true
+}
+
+fn get_common_supertype(inout c: ck.Checker, a: Allocator, ts_in: []types.TypeId) types.TypeId {
+    if (@len(ts_in) == 1) {
+        return ts_in[0]
+    }
+    // Remove nullable types from each of the candidates.
+    var primary: Buf(types.TypeId) = .empty
+    defer a.free(primary)
+    var nullable = tf.TYPE_FLAGS_NONE
+    for (ts_in) |t| {
+        const ms = c.type_members_copy(a, t)
+        defer a.free(ms)
+        var kept: Buf(types.TypeId) = .empty
+        defer a.free(kept)
+        for (ms) |m| {
+            const mfl = c.ts.flags(m)
+            if (c.opts.strict_null_checks and tf.type_flags_has(mfl, tf.TYPE_FLAGS_NULLABLE)) {
+                nullable = nullable | (mfl & tf.TYPE_FLAGS_NULLABLE)
+            } else {
+                a.push(&kept, m)
+            }
+        }
+        a.push(&primary, c.ts.get_union_type(a, kept[0..]))
+    }
+    // When the candidate types are all literal types with the same base type, return a union
+    // of those literal types. Otherwise, return the leftmost type for which no type to the
+    // right is a supertype.
+    var result = types.TYPE_ID_NONE
+    if (literal_types_with_same_base_type(c, primary[0..])) {
+        result = c.ts.get_union_type(a, primary[0..])
+    } else {
+        result = primary[0]
+        var i: i64 = 1
+        while (i < @len(primary)) {
+            if (c.relater.is_type_subtype_of(a, c.ts, result, primary[i])) {
+                result = primary[i]
+            }
+            i = i + 1
+        }
+    }
+    // Add any nullable types that occurred in the candidates back to the result.
+    if (tf.type_flags_has(nullable, tf.TYPE_FLAGS_NULL)) {
+        result = c.ts.get_union_type(a, [_]types.TypeId{ result, c.ts.null_type }[0..])
+    }
+    if (tf.type_flags_has(nullable, tf.TYPE_FLAGS_UNDEFINED)) {
+        result = c.ts.get_union_type(a, [_]types.TypeId{ result, c.ts.undefined_type }[0..])
+    }
+    return result
+}
+
+// The leftmost type that is a subtype of every type to its right.
+fn get_common_subtype(inout c: ck.Checker, a: Allocator, ts_in: []types.TypeId) types.TypeId {
+    var result = ts_in[0]
+    var i: i64 = 1
+    while (i < @len(ts_in)) {
+        if (c.relater.is_type_subtype_of(a, c.ts, ts_in[i], result)) {
+            result = ts_in[i]
+        }
+        i = i + 1
+    }
+    return result
+}

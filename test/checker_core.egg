@@ -7,6 +7,9 @@ const po = @import("tsegg/ast/parseoptions")
 const sk = @import("tsegg/core/scriptkind")
 const rp = @import("tsegg/tspath/rooted_path")
 const parser = @import("tsegg/parser/parser")
+const binder = @import("tsegg/binder/binder")
+const sym = @import("tsegg/ast/symbol")
+const fl = @import("tsegg/ast/flow")
 const checker = @import("tsegg/checker/checker")
 
 fn run_case(a: Allocator, io: Io, name: str, src: str) void {
@@ -22,10 +25,11 @@ fn run_case(a: Allocator, io: Io, name: str, src: str) void {
     const factory = ast.new_ast_store(a)
     const pdiags = diag.new_diagnostic_store(a)
     const parsed = parser.parse_source_file(a, factory, pdiags, parse_opts, src, sk.SCRIPT_KIND_TS)
-    defer parsed.factory.free(a)
-    defer parsed.diags.free(a)
+    const bound = binder.bind_source_file(a, parsed.factory, sym.new_symbol_store(a), fl.new_flow_store(a), parsed.diags, parsed.file)
+    defer bound.factory.free(a)
+    defer bound.diags.free(a)
 
-    const res = checker.check_source_file(a, parsed.factory, parsed.file, checker.default_checker_options())
+    const res = checker.check_source_file(a, bound.factory, bound.symbols, bound.flows, parsed.file, checker.default_checker_options())
     defer res.free(a)
 
     if (@len(res.diag_ids) == 0) {

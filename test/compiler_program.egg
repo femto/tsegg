@@ -1,0 +1,127 @@
+// compiler.NewProgram: test/compiler_program.expected is what the Go code
+// prints for the same configs (tools/goref.sh compiler_program).
+uses alloc
+uses io
+
+const ast = @import("tsegg/ast/ast_generated")
+const diag = @import("tsegg/ast/diagnostic")
+const ast_util = @import("tsegg/ast/utilities")
+const jsnum = @import("tsegg/jsnum/jsnum")
+const jsnum_str = @import("tsegg/jsnum/string")
+const tspath = @import("tsegg/tspath/path")
+const vfs = @import("tsegg/vfs/vfs")
+const values = @import("tsegg/tsoptions/values")
+const tsconfig = @import("tsegg/tsoptions/tsconfigparsing")
+const compiler = @import("tsegg/compiler/program")
+
+fn append_number(a: Allocator, inout out: Buf(u8), n: i64) void {
+    const s = jsnum_str.to_string(a, @as(jsnum.Number, @as(f64, n)))
+    defer a.free(s)
+    a.append_str(&out, s[0..])
+}
+
+fn print_diag(a: Allocator, io: Io, kind: str, f: ast.AstStore, diags: diag.DiagnosticStore, d: diag.DiagnosticId) void {
+    const data = diags.get(d)
+    const msg = data.message.localize(a, diags.message_args(d))
+    defer a.free(msg)
+    var line: Buf(u8) = .empty
+    defer a.free(line)
+    a.append_str(&line, "  ")
+    a.append_str(&line, kind)
+    a.append_str(&line, " TS")
+    append_number(a, &line, @as(i64, data.code))
+    const file = diags.file(d)
+    if (file != 0) {
+        a.push(&line, ' ')
+        a.append_str(&line, @as(str, f.source_file(file).file_name))
+        a.push(&line, '(')
+        append_number(a, &line, diags.pos(d))
+        a.push(&line, ',')
+        append_number(a, &line, diags.end(d))
+        a.push(&line, ')')
+    }
+    a.append_str(&line, ": ")
+    a.append_str(&line, msg[0..])
+    io.print(line)
+}
+
+fn make_fs(a: Allocator) vfs.MemFS {
+    var fs = vfs.new_mem_fs(tspath.CASE_SENSITIVE)
+    fs.add_file(a, "/a/tsconfig.json", "{ \"compilerOptions\": { \"noLib\": true }, \"files\": [\"main.ts\"] }")
+    fs.add_file(a, "/a/main.ts", "/// <reference path=\"./globals.d.ts\" />\nimport { u } from \"./util\";\nimport type { T } from \"./types\";\nimport \"./missing\";\nexport const m: T = u;\n")
+    fs.add_file(a, "/a/globals.d.ts", "declare var G: number;\n")
+    fs.add_file(a, "/a/util.ts", "import { d } from \"./dep\";\nexport const u = d;\n")
+    fs.add_file(a, "/a/dep.ts", "export const d = 1;\n")
+    fs.add_file(a, "/a/types.ts", "export type T = number;\n")
+    fs.add_file(a, "/b/tsconfig.json", "{ \"compilerOptions\": { \"noLib\": true }, \"include\": [\"src\"] }")
+    fs.add_file(a, "/b/src/x.ts", "import { s } from \"../shared/s\";\nexport const x = s;\n")
+    fs.add_file(a, "/b/src/y.ts", "import { x } from \"./x\";\nexport const y = x;\n")
+    fs.add_file(a, "/b/shared/s.ts", "export const s = 2;\n")
+    fs.add_file(a, "/c/tsconfig.json", "{ \"compilerOptions\": { \"noLib\": true }, \"files\": [\"a.js\", \"missing.ts\", \"c.ts\", \"img.png\"] }")
+    fs.add_file(a, "/c/a.js", "var a = 1;\n")
+    fs.add_file(a, "/c/c.ts", "/// <reference path=\"./c.ts\" />\n/// <reference path=\"./nope.ts\" />\n/// <reference path=\"./lib\" />\n/// <reference path=\"./other\" />\nlet c: number = 1;\n")
+    fs.add_file(a, "/c/lib.ts", "let fromLib = 1;\n")
+    fs.add_file(a, "/c/img.png", "x")
+    fs.add_file(a, "/d/tsconfig.json", "{ \"compilerOptions\": { \"noLib\": true, \"strict\": true }, \"files\": [\"bad.ts\", \"types.ts\"] }")
+    fs.add_file(a, "/d/bad.ts", "let x: number = \"s\";\nlet y = (1 +;\n")
+    fs.add_file(a, "/d/types.ts", "function f(n: string | undefined) {\n    if (n) {\n        const k: number = n;\n    }\n}\n")
+    fs.add_file(a, "/e/tsconfig.json", "{ \"compilerOptions\": { \"noLib\": true, \"allowJs\": true, \"noEmit\": true }, \"files\": [\"m.ts\"] }")
+    fs.add_file(a, "/e/m.ts", "import { j } from \"./j\";\nimport * as p from \"pkg\";\nexport const m = j;\n")
+    fs.add_file(a, "/e/j.js", "export const j = 1;\n")
+    fs.add_file(a, "/e/node_modules/pkg/package.json", "{ \"name\": \"pkg\", \"types\": \"index.d.ts\" }")
+    fs.add_file(a, "/e/node_modules/pkg/index.d.ts", "export declare const p: number;\n")
+    return fs
+}
+
+fn run(a: Allocator, io: Io, config: str) void {
+    io.print("=== ", config)
+    const fs = make_fs(a)
+    const empty_store = values.new_value_store(a)
+    defer empty_store.free(a)
+    const empty_map = values.new_option_map()
+    defer empty_map.free(a)
+    const parsed = tsconfig.get_parsed_command_line_of_config_file(a, config, fs, empty_map, empty_store)
+    defer parsed.free(a)
+    const dir = tspath.get_directory_path(a, config)
+    defer a.free(dir)
+    var prog = compiler.new_program(a, fs, parsed, a.leak(dir))
+    defer prog.free(a)
+    const program_diags = prog.get_program_diagnostics(a)
+    defer a.free(program_diags)
+    for (program_diags) |d| {
+        print_diag(a, io, "program", prog.factory, prog.diags, d)
+    }
+    var files: Buf(ast.NodeId) = .empty
+    defer a.free(files)
+    for (prog.files) |f| {
+        a.push(&files, f)
+    }
+    for (files) |file| {
+        io.print("file ", prog.file_name(file))
+        const syn = prog.get_syntactic_diagnostics(a, file)
+        defer a.free(syn)
+        for (syn) |d| {
+            print_diag(a, io, "syntactic", prog.factory, prog.diags, d)
+        }
+        const inc = prog.get_include_processor_diagnostics(a, file)
+        defer a.free(inc)
+        for (inc) |d| {
+            print_diag(a, io, "include", prog.factory, prog.diags, d)
+        }
+        if (prog.factory.node_list_len(prog.factory.source_file(file).imports) == 0 and !ast_util.is_external_module(prog.factory, file)) {
+            const sem = prog.get_semantic_diagnostics(a, file)
+            defer sem.free(a)
+            for (sem.diag_ids) |d| {
+                print_diag(a, io, "semantic", prog.factory, sem.diags, d)
+            }
+        }
+    }
+}
+
+fn main(a: Allocator, io: Io) void {
+    run(a, io, "/a/tsconfig.json")
+    run(a, io, "/b/tsconfig.json")
+    run(a, io, "/c/tsconfig.json")
+    run(a, io, "/d/tsconfig.json")
+    run(a, io, "/e/tsconfig.json")
+}

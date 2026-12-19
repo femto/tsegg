@@ -20,6 +20,7 @@ const dg = @import("../diagnostics/diagnostics_generated.egg")
 const jsnum = @import("../jsnum/jsnum.egg")
 const jsnum_str = @import("../jsnum/string.egg")
 const tokens = @import("../scanner/tokens.egg")
+const scanner_util = @import("../scanner/utilities.egg")
 const te = @import("../transformers/typeeraser.egg")
 const tf = @import("typeflags.egg")
 const types = @import("types.egg")
@@ -1052,7 +1053,8 @@ const Checker = struct {
         if (self.suppress_diags > 0) {
             return
         }
-        const loc = if (node != ast.NODE_ID_NONE) f.loc(node) else core_text.new_text_range(0, 0)
+        // Go: createDiagnosticForNode, at scanner.GetErrorRangeForNode.
+        const loc = if (node != ast.NODE_ID_NONE) scanner_util.get_error_range_for_node(f, a, self.sf_id, node) else core_text.new_text_range(0, 0)
         const did = diag.new_diagnostic(&self.diags, a, self.sf_id, loc, msg, args)
         a.push(&self.diag_ids, did)
     }
@@ -2396,6 +2398,10 @@ const Checker = struct {
             }
             kind_gen.KIND_IDENTIFIER => {
                 const nm = f.identifier(n).text
+                // A missing identifier (parse error recovery) is not reported again (Go: checkIdentifier on a missing node).
+                if (@len(nm) == 0) {
+                    return self.ts.error_type
+                }
                 if (nm == "undefined") {
                     return self.ts.undefined_type
                 }

@@ -1,0 +1,32 @@
+=== /a/tsconfig.json
+file /a/globals.d.ts
+file /a/dep.ts
+file /a/util.ts
+file /a/types.ts
+file /a/main.ts
+=== /b/tsconfig.json
+file /b/shared/s.ts
+file /b/src/x.ts
+file /b/src/y.ts
+=== /c/tsconfig.json
+  program TS6053: File '/c/missing.ts' not found.
+  program TS6054: File '/c/img.png' has an unsupported extension. The only supported extensions are '.ts', '.tsx', '.d.ts', '.cts', '.d.cts', '.mts', '.d.mts'.
+  program TS6504: File '/c/a.js' is a JavaScript file. Did you mean to enable the 'allowJs' option?
+file /c/lib.ts
+file /c/c.ts
+  include TS1006 /c/c.ts(21,27): A file cannot have a reference to itself.
+  include TS6053 /c/c.ts(53,62): File './nope.ts' not found.
+  include TS6231 /c/c.ts(119,126): Could not resolve the path './other' with the extensions: '.ts', '.tsx', '.d.ts', '.cts', '.d.cts', '.mts', '.d.mts'.
+  semantic TS1006 /c/c.ts(21,27): A file cannot have a reference to itself.
+  semantic TS6053 /c/c.ts(53,62): File './nope.ts' not found.
+  semantic TS6231 /c/c.ts(119,126): Could not resolve the path './other' with the extensions: '.ts', '.tsx', '.d.ts', '.cts', '.d.cts', '.mts', '.d.mts'.
+=== /d/tsconfig.json
+file /d/bad.ts
+  syntactic TS1109 /d/bad.ts(33,34): Expression expected.
+  semantic TS2322 /d/bad.ts(4,5): Type 'string' is not assignable to type 'number'.
+file /d/types.ts
+  semantic TS2322 /d/types.ts(63,64): Type 'string' is not assignable to type 'number'.
+=== /e/tsconfig.json
+file /e/j.js
+file /e/node_modules/pkg/index.d.ts
+file /e/m.ts

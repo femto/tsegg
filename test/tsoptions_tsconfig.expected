@@ -82,5 +82,9 @@ file /p13/a.js
 file /p13/b.ts
 target=0 module=0 strict=unknown noEmit=false declaration=unknown allowJs=true skipLibCheck=true outDir="" rootDir="" maxNodeModuleJsDepth=2
 lib=nil typeRoots=nil paths={} pathsBasePath="" configFilePath="/p13/jsconfig.json" compileOnSave=false
+=== /p14/tsconfig.json
+file /p14/a.ts
+target=0 module=0 strict=true noEmit=unknown declaration=unknown allowJs=unknown skipLibCheck=unknown outDir="" rootDir="" maxNodeModuleJsDepth=nil
+lib=nil typeRoots=nil paths={} pathsBasePath="" configFilePath="/p14/tsconfig.json" compileOnSave=false
 === /nope/tsconfig.json
 TS5083: Cannot read file '/nope/tsconfig.json'.

@@ -196,6 +196,9 @@ fn main(a: Allocator, io: Io) void {
     fs.add_file(a, "/p13/jsconfig.json", "{ \"compilerOptions\": { \"noEmit\": false } }\n")
     fs.add_file(a, "/p13/a.js", "x")
     fs.add_file(a, "/p13/b.ts", "x")
+    fs.add_file(a, "/p14/tsconfig.json", "{ \"extends\": \"./empty.json\", \"compilerOptions\": { \"strict\": true } }\n")
+    fs.add_file(a, "/p14/empty.json", "")
+    fs.add_file(a, "/p14/a.ts", "x")
     run(a, io, fs, "/p1/tsconfig.json")
     run(a, io, fs, "/p2/tsconfig.json")
     run(a, io, fs, "/p3/tsconfig.json")
@@ -209,5 +212,6 @@ fn main(a: Allocator, io: Io) void {
     run(a, io, fs, "/p11/tsconfig.json")
     run(a, io, fs, "/p12/tsconfig.json")
     run(a, io, fs, "/p13/jsconfig.json")
+    run(a, io, fs, "/p14/tsconfig.json")
     run(a, io, fs, "/nope/tsconfig.json")
 }

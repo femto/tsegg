@@ -93,8 +93,11 @@ func main() {
 		"/p13/jsconfig.json": "{ \"compilerOptions\": { \"noEmit\": false } }\n",
 		"/p13/a.js": "x",
 		"/p13/b.ts": "x",
+		"/p14/tsconfig.json": "{ \"extends\": \"./empty.json\", \"compilerOptions\": { \"strict\": true } }\n",
+		"/p14/empty.json": "",
+		"/p14/a.ts": "x",
 	}, tspath.CaseSensitive)
-	for _, config := range []string{"/p1/tsconfig.json", "/p2/tsconfig.json", "/p3/tsconfig.json", "/p4/tsconfig.json", "/p5/tsconfig.json", "/p6/tsconfig.json", "/p7/tsconfig.json", "/p8/tsconfig.json", "/p9/tsconfig.json", "/p10/tsconfig.json", "/p11/tsconfig.json", "/p12/tsconfig.json", "/p13/jsconfig.json", "/nope/tsconfig.json"} {
+	for _, config := range []string{"/p1/tsconfig.json", "/p2/tsconfig.json", "/p3/tsconfig.json", "/p4/tsconfig.json", "/p5/tsconfig.json", "/p6/tsconfig.json", "/p7/tsconfig.json", "/p8/tsconfig.json", "/p9/tsconfig.json", "/p10/tsconfig.json", "/p11/tsconfig.json", "/p12/tsconfig.json", "/p13/jsconfig.json", "/p14/tsconfig.json", "/nope/tsconfig.json"} {
 		fmt.Printf("=== %s\n", config)
 		parsed, errs := tsoptions.GetParsedCommandLineOfConfigFile(tspath.RootedFilePath(config), &core.CompilerOptions{}, nil, fs, nil)
 		for _, e := range errs {

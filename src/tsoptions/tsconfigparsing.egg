@@ -776,7 +776,7 @@ const ConfigParser = struct {
     fn parse_extended_config(inout p: ConfigParser, a: Allocator, fs: vfs.MemFS, file_name_in: []u8, resolution_stack: []Buf(u8)) ParsedTsconfig {
         const file_name = leak_copy(a, file_name_in)
         const read = fs.read_file_path(a, file_name)
-        if (!read.ok or @len(read.contents) == 0) {
+        if (!read.ok) {
             p.compiler_error(a, dg.CANNOT_READ_FILE_0, [_]str{ file_name }[0..])
             return empty_parsed_tsconfig()
         }

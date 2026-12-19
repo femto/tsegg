@@ -751,7 +751,10 @@ const Checker = struct {
             return self.ts.get_index_type_deferred(a, t)
         }
         const fl = self.ts.flags(t)
-        if (tf.type_flags_has(fl, tf.TYPE_FLAGS_ANY)) {
+        if (tf.type_flags_has(fl, tf.TYPE_FLAGS_UNKNOWN)) {
+            return self.ts.never_type
+        }
+        if (tf.type_flags_has(fl, tf.TYPE_FLAGS_ANY | tf.TYPE_FLAGS_NEVER)) {
             return self.ts.get_union_type(a, [_]types.TypeId{ self.ts.string_type, self.ts.number_type, self.ts.es_symbol_type }[0..])
         }
         const k = self.ts.kind(t)
@@ -775,6 +778,8 @@ const Checker = struct {
             }
             return self.ts.get_union_type(a, keys[0..])
         }
+        // Arrays, tuples and primitives get their keys from lib.d.ts (Array, String, ...),
+        // which is not bundled yet; without it, as in Go with noLib, they have none.
         if (k != types.TYPE_KIND_OBJECT) {
             return self.ts.never_type
         }
@@ -783,11 +788,6 @@ const Checker = struct {
         defer a.free(names)
         for (self.ts.props_of(obj.props)) |p| {
             a.push(&names, p.name)
-        }
-        var keys: Buf(types.TypeId) = .empty
-        defer a.free(keys)
-        for (names) |nm| {
-            a.push(&keys, self.ts.get_string_literal_type(a, nm))
         }
         var has_string_index = false
         var has_number_index = false
@@ -799,6 +799,11 @@ const Checker = struct {
                 has_number_index = true
             }
         }
+        var keys: Buf(types.TypeId) = .empty
+        defer a.free(keys)
+        for (names) |nm| {
+            a.push(&keys, self.ts.get_string_literal_type(a, nm))
+        }
         if (has_string_index) {
             a.push(&keys, self.ts.string_type)
             a.push(&keys, self.ts.number_type)
@@ -806,7 +811,9 @@ const Checker = struct {
             a.push(&keys, self.ts.number_type)
         }
         const result = self.ts.get_union_type(a, keys[0..])
-        if (self.ts.kind(result) == types.TYPE_KIND_UNION and !tf.type_flags_has(self.ts.flags(result), tf.TYPE_FLAGS_BOOLEAN)) {
+        const has_origin = self.ts.alias(t) != 0 or
+            tf.object_flags_has(self.ts.object_flags(t), tf.OBJECT_FLAGS_CLASS_OR_INTERFACE | tf.OBJECT_FLAGS_REFERENCE)
+        if (has_origin and self.ts.kind(result) == types.TYPE_KIND_UNION and !tf.type_flags_has(self.ts.flags(result), tf.TYPE_FLAGS_BOOLEAN)) {
             // The union remembers its origin, `keyof T`, for display.
             const shown = types.type_to_string(a, self.ts, t)
             defer a.free(shown)
@@ -845,6 +852,14 @@ const Checker = struct {
                 return elems[i]
             }
             return self.ts.error_type
+        }
+        if (ok == types.TYPE_KIND_TUPLE and tf.type_flags_has(self.ts.flags(index_type), tf.TYPE_FLAGS_NUMBER)) {
+            var ets: Buf(types.TypeId) = .empty
+            defer a.free(ets)
+            for (self.ts.type_ids_of(self.ts.tuples[self.ts.data_idx(object_type)].element_types)) |e| {
+                a.push(&ets, e)
+            }
+            return self.ts.get_union_type(a, ets[0..])
         }
         if (ok == types.TYPE_KIND_ARRAY and tf.type_flags_has(self.ts.flags(index_type), tf.TYPE_FLAGS_NUMBER_LIKE)) {
             return self.ts.arrays[self.ts.data_idx(object_type)].element_type
@@ -1149,27 +1164,9 @@ const Checker = struct {
         return false
     }
 
+    // for...of iterates through the Iterable types of lib.d.ts, which is not bundled
+    // yet; without it, as in Go with noLib, the element type is any.
     fn get_for_of_element_type(inout self: Checker, a: Allocator, f: ast.AstStore, for_stmt: ast.NodeId) types.TypeId {
-        const t = self.get_type_of_expression(a, f, f.for_in_or_of_statement(for_stmt).expression)
-        return self.get_iterated_type(a, t)
-    }
-
-    fn get_iterated_type(inout self: Checker, a: Allocator, t: types.TypeId) types.TypeId {
-        switch (self.ts.kind(t)) {
-            types.TYPE_KIND_ARRAY => { return self.ts.arrays[self.ts.data_idx(t)].element_type }
-            types.TYPE_KIND_TUPLE => {
-                var ets: Buf(types.TypeId) = .empty
-                defer a.free(ets)
-                for (self.ts.type_ids_of(self.ts.tuples[self.ts.data_idx(t)].element_types)) |e| {
-                    a.push(&ets, e)
-                }
-                return self.ts.get_union_type(a, ets[0..])
-            }
-            else => {}
-        }
-        if (tf.type_flags_has(self.ts.flags(t), tf.TYPE_FLAGS_STRING_LIKE)) {
-            return self.ts.string_type
-        }
         return self.ts.any_type
     }
 
@@ -1911,10 +1908,7 @@ const Checker = struct {
                     }
                     const found = self.lookup_type(a, f, nm)
                     if (found != types.TYPE_ID_NONE) {
-                        if (@len(targs) > 0) {
-                            return self.get_type_from_generic_reference(a, f, nm, found, targs)
-                        }
-                        return found
+                        return self.get_type_from_generic_reference(a, f, n, nm, found, targs)
                     }
                     self.error_at_node(a, f, tr.type_name, dg.CANNOT_FIND_NAME_0, [_]str{ nm }[0..])
                     return self.ts.error_type
@@ -1929,7 +1923,7 @@ const Checker = struct {
 
     // Name<targs> for a generic type alias, interface or class: checks each type
     // argument against its constraint, then instantiates the declared type.
-    fn get_type_from_generic_reference(inout self: Checker, a: Allocator, f: ast.AstStore, nm: str, found: types.TypeId, targ_nodes: []ast.NodeId) types.TypeId {
+    fn get_type_from_generic_reference(inout self: Checker, a: Allocator, f: ast.AstStore, ref_node: ast.NodeId, nm: str, found: types.TypeId, targ_nodes: []ast.NodeId) types.TypeId {
         var tps: Buf(types.TypeId) = .empty
         defer a.free(tps)
         var alias_name = ""
@@ -1961,7 +1955,51 @@ const Checker = struct {
         for (targ_nodes) |tn| {
             a.push(&targs, self.get_type_from_type_node(a, f, tn))
         }
+        var min_type_args: i64 = 0
+        var ti: i64 = 0
+        while (ti < @len(tps)) {
+            if (self.ts.type_params[self.ts.data_idx(tps[ti])].default_type == types.TYPE_ID_NONE) {
+                min_type_args = ti + 1
+            }
+            ti = ti + 1
+        }
+        if (@len(targs) < min_type_args or @len(targs) > @len(tps)) {
+            // An interface or class is written with its type parameters (Box<T>), an alias by name.
+            var shown_buf: Buf(u8) = .empty
+            defer a.free(shown_buf)
+            a.append_str(&shown_buf, nm)
+            if (!is_alias) {
+                a.push(&shown_buf, '<')
+                var pi: i64 = 0
+                while (pi < @len(tps)) {
+                    if (pi > 0) {
+                        a.append_str(&shown_buf, ", ")
+                    }
+                    a.append_str(&shown_buf, self.ts.type_params[self.ts.data_idx(tps[pi])].name)
+                    pi = pi + 1
+                }
+                a.push(&shown_buf, '>')
+            }
+            const name = a.leak(shown_buf)
+            const report_node = ref_node
+            if (min_type_args == @len(tps)) {
+                self.error_at_node(a, f, report_node, dg.GENERIC_TYPE_0_REQUIRES_1_TYPE_ARGUMENT_S, [_]str{ name, int_str_leaked(a, @len(tps)) }[0..])
+            } else {
+                self.error_at_node(a, f, report_node, dg.GENERIC_TYPE_0_REQUIRES_BETWEEN_1_AND_2_TYPE_ARGUMENTS, [_]str{ name, int_str_leaked(a, min_type_args), int_str_leaked(a, @len(tps)) }[0..])
+            }
+            return self.ts.error_type
+        }
+        if (@len(targs) == 0) {
+            return found
+        }
         self.check_type_argument_constraints(a, f, tps[0..], targs[0..], targ_nodes)
+        // Missing type arguments take their defaults, which may refer to the earlier ones.
+        ti = @len(targs)
+        while (ti < @len(tps)) {
+            const default_t = self.instantiate_type(a, self.ts.type_params[self.ts.data_idx(tps[ti])].default_type, tps[0..ti], targs[0..])
+            a.push(&targs, default_t)
+            ti = ti + 1
+        }
         if (!is_alias) {
             return self.instantiate_declared_type(a, found, tps[0..], targs[0..])
         }
@@ -2107,11 +2145,11 @@ const Checker = struct {
             kind_gen.KIND_FOR_IN_STATEMENT, kind_gen.KIND_FOR_OF_STATEMENT => {
                 self.push_scope()
                 const fs = f.for_in_or_of_statement(n)
-                const expr_t = self.check_expression(a, f, fs.expression)
+                _ = self.check_expression(a, f, fs.expression)
                 if (fs.initializer != ast.NODE_ID_NONE) {
                     if (f.kind(fs.initializer) == kind_gen.KIND_VARIABLE_DECLARATION_LIST) {
                         const is_const = (@as(u32, f.flags(fs.initializer)) & @as(u32, nf.NODE_FLAGS_CONST)) != 0
-                        const elem_t = if (f.kind(n) == kind_gen.KIND_FOR_IN_STATEMENT) self.ts.string_type else self.get_iterated_type(a, expr_t)
+                        const elem_t = if (f.kind(n) == kind_gen.KIND_FOR_IN_STATEMENT) self.ts.string_type else self.get_for_of_element_type(a, f, n)
                         for (f.node_list_nodes(f.variable_declaration_list(fs.initializer).declarations)) |d| {
                             const vd = f.variable_declaration(d)
                             if (vd.name != ast.NODE_ID_NONE and f.kind(vd.name) == kind_gen.KIND_IDENTIFIER) {
@@ -2985,6 +3023,10 @@ const Checker = struct {
             i = i + 1
         }
 
+        if (@len(sig_tps) == 0 and @len(type_arg_nodes) > 0) {
+            self.error_at_node(a, f, type_arg_nodes[0], dg.EXPECTED_0_TYPE_ARGUMENTS_BUT_GOT_1, [_]str{ "0", int_str_leaked(a, @len(type_arg_nodes)) }[0..])
+            return self.ts.error_type
+        }
         if (@len(sig_tps) > 0) {
             var targs: Buf(types.TypeId) = .empty
             defer a.free(targs)

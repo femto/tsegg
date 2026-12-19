@@ -251,6 +251,39 @@ const rtv: string = rt;
 const okPartial: MyPartial<Person> = {};
 `,
 		},
+		{
+			name: "for-in/of, type argument arity, unknown and generic narrowing",
+			src: `declare const obj: { a: number; b: string };
+for (const k in obj) {
+    const n: number = k;
+}
+declare const arr: number[];
+for (const x of arr) {
+    const s: string = x;
+}
+interface Box2<T> { v: T; }
+declare const b0: Box2;
+type Pair<A, B = A> = { a: A; b: B };
+declare const p1: Pair<string>;
+const p1b: number = p1.b;
+declare const p3: Pair<string, number, boolean>;
+function plain(x: number): number { return x; }
+plain<string>(1);
+function nu(x: unknown) {
+    if (x) {
+        const y: number = x;
+    }
+}
+function ng<T>(x: T) {
+    if (x != null) {
+        const y: number = x;
+    }
+}
+function pick<T>(x: { a: T }): T { return x.a; }
+declare const ab: { a: string } & { b: number };
+const pr: number = pick(ab);
+`,
+		},
 	}
 
 	ctx := context.Background()

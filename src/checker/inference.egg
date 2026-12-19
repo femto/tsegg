@@ -64,7 +64,8 @@ fn infer_from_types(inout c: ck.Checker, a: Allocator, inout ctx: InferenceConte
     }
     const index = ctx.index_of(target)
     if (index >= 0) {
-        // Error and silent-never types are not inferred from.
+        // Go skips non-inferrable markers here; the port has none, and the error
+        // type stands in for the ones that come from errors.
         if (source == c.ts.error_type) {
             return
         }
@@ -88,7 +89,7 @@ fn infer_from_types(inout c: ck.Checker, a: Allocator, inout ctx: InferenceConte
         infer_to_multiple_types(&c, a, &ctx, source, target, original_target, contravariant, depth)
         return
     }
-    if (sk == types.TYPE_KIND_UNION) {
+    if (sk == types.TYPE_KIND_UNION or sk == types.TYPE_KIND_INTERSECTION) {
         // Source is a union or intersection type, infer from each constituent type
         const ms = c.type_members_copy(a, source)
         defer a.free(ms)
@@ -172,11 +173,11 @@ fn infer_to_multiple_types(inout c: ck.Checker, a: Allocator, inout ctx: Inferen
             a.push(&unmatched, s)
         }
     }
+    // Non-generic constituents make no inferences, but arrays and objects of
+    // type parameters do.
     for (others) |t| {
-        if (c.is_generic_type(a, t)) {
-            for (unmatched) |s| {
-                infer_from_types(&c, a, &ctx, s, t, original_target, contravariant, depth + 1)
-            }
+        for (unmatched) |s| {
+            infer_from_types(&c, a, &ctx, s, t, original_target, contravariant, depth + 1)
         }
     }
     if (@len(naked) == 1 and @len(unmatched) > 0) {

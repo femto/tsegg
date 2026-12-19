@@ -475,10 +475,97 @@ fn get_type_with_facts(inout c: ck.Checker, a: Allocator, f: ast.AstStore, t: ty
     return filter_type(&c, a, f, t, filter_args(FILTER_HAS_FACTS, types.TYPE_ID_NONE, include))
 }
 
-// Go also replaces unknown with {} | null | undefined and intersects the
-// remaining generic constituents with {} under strictNullChecks.
+// This function is similar to get_type_with_facts, except that in strictNullChecks mode it replaces type
+// unknown with the union {} | null | undefined (and reduces that accordingly), and it intersects remaining
+// instantiable types with {}, {} | null, or {} | undefined in order to remove null and/or undefined.
 fn get_adjusted_type_with_facts(inout c: ck.Checker, a: Allocator, f: ast.AstStore, t: types.TypeId, facts: TypeFacts) types.TypeId {
-    return get_type_with_facts(&c, a, f, t, facts)
+    const strict = c.opts.strict_null_checks
+    var source = t
+    if (strict and tf.type_flags_has(c.ts.flags(t), tf.TYPE_FLAGS_UNKNOWN)) {
+        source = get_unknown_union_type(&c, a)
+    }
+    const with_facts = get_type_with_facts(&c, a, f, source, facts)
+    const reduced = recombine_unknown_type(&c, a, with_facts)
+    if (!strict) {
+        return reduced
+    }
+    if (facts == TYPE_FACTS_NE_UNDEFINED) {
+        const other_type = c.ts.null_type
+        return remove_nullable_by_intersection(&c, a, reduced, TYPE_FACTS_EQ_UNDEFINED, TYPE_FACTS_EQ_NULL, TYPE_FACTS_IS_NULL, other_type)
+    }
+    if (facts == TYPE_FACTS_NE_NULL) {
+        const other_type = c.ts.undefined_type
+        return remove_nullable_by_intersection(&c, a, reduced, TYPE_FACTS_EQ_NULL, TYPE_FACTS_EQ_UNDEFINED, TYPE_FACTS_IS_UNDEFINED, other_type)
+    }
+    if (facts == TYPE_FACTS_NE_UNDEFINED_OR_NULL or facts == TYPE_FACTS_TRUTHY) {
+        const ms = type_constituents(&c, a, reduced)
+        defer a.free(ms)
+        var out: Buf(types.TypeId) = .empty
+        defer a.free(out)
+        var changed = false
+        for (ms) |m| {
+            if (has_type_facts(&c, a, m, TYPE_FACTS_EQ_UNDEFINED_OR_NULL)) {
+                // Go instantiates the global NonNullable<T>; without lib.d.ts it is T & {}.
+                const empty_object = c.ts.empty_object_type
+                a.push(&out, c.ts.get_intersection_type(a, [_]types.TypeId{ m, empty_object }[0..]))
+                changed = true
+            } else {
+                a.push(&out, m)
+            }
+        }
+        if (!changed) {
+            return reduced
+        }
+        return c.ts.get_union_type(a, out[0..])
+    }
+    return reduced
+}
+
+// {} | null | undefined, what unknown is narrowed as.
+fn get_unknown_union_type(inout c: ck.Checker, a: Allocator) types.TypeId {
+    const parts = [_]types.TypeId{ c.ts.empty_object_type, c.ts.null_type, c.ts.undefined_type }
+    return c.ts.get_union_type(a, parts[0..])
+}
+
+fn recombine_unknown_type(inout c: ck.Checker, a: Allocator, t: types.TypeId) types.TypeId {
+    if (c.ts.kind(t) != types.TYPE_KIND_UNION) {
+        return t
+    }
+    const unknown_union = get_unknown_union_type(&c, a)
+    if (same_constituents(&c, a, t, unknown_union)) {
+        return c.ts.unknown_type
+    }
+    return t
+}
+
+fn remove_nullable_by_intersection(inout c: ck.Checker, a: Allocator, t: types.TypeId, target_facts: TypeFacts, other_facts: TypeFacts, other_includes_facts: TypeFacts, other_type: types.TypeId) types.TypeId {
+    const facts = get_type_facts(&c, a, t, TYPE_FACTS_EQ_UNDEFINED | TYPE_FACTS_EQ_NULL | TYPE_FACTS_IS_UNDEFINED | TYPE_FACTS_IS_NULL)
+    // Simply return the type if it never compares equal to the target nullable.
+    if (facts & target_facts == TYPE_FACTS_NONE) {
+        return t
+    }
+    // By default we intersect with a union of {} and the opposite nullable.
+    const empty_object = c.ts.empty_object_type
+    const empty_and_other_union = c.ts.get_union_type(a, [_]types.TypeId{ empty_object, other_type }[0..])
+    // For each constituent type that can compare equal to the target nullable, intersect with the above union
+    // if the type doesn't already include the opposite nullable and the constituent can compare equal to the
+    // opposite nullable; otherwise, just intersect with {}.
+    const ms = type_constituents(&c, a, t)
+    defer a.free(ms)
+    var out: Buf(types.TypeId) = .empty
+    defer a.free(out)
+    for (ms) |m| {
+        if (has_type_facts(&c, a, m, target_facts)) {
+            if (facts & other_includes_facts == TYPE_FACTS_NONE and has_type_facts(&c, a, m, other_facts)) {
+                a.push(&out, c.ts.get_intersection_type(a, [_]types.TypeId{ m, empty_and_other_union }[0..]))
+            } else {
+                a.push(&out, c.ts.get_intersection_type(a, [_]types.TypeId{ m, empty_object }[0..]))
+            }
+        } else {
+            a.push(&out, m)
+        }
+    }
+    return c.ts.get_union_type(a, out[0..])
 }
 
 fn get_flow_type_of_reference(inout c: ck.Checker, a: Allocator, f: ast.AstStore, reference: ast.NodeId, declared_type: types.TypeId, initial_type: types.TypeId, flow_container: ast.NodeId) types.TypeId {

@@ -1094,7 +1094,17 @@ fn is_single_call_or_construct_function(ts: TypeStore, id: TypeId) bool {
     return (obj.call_sigs.len == 1 and obj.construct_sigs.len == 0) or (obj.call_sigs.len == 0 and obj.construct_sigs.len == 1)
 }
 
+fn is_unaliased_conditional(ts: TypeStore, id: TypeId) bool {
+    return id != TYPE_ID_NONE and ts.kind(id) == TYPE_KIND_CONDITIONAL and ts.alias(id) == 0
+}
+
 fn needs_parens_in_array(ts: TypeStore, id: TypeId) bool {
+    if (ts.alias(id) != 0) {
+        return false
+    }
+    if (is_unaliased_conditional(ts, id)) {
+        return true
+    }
     const fl = ts.flags(id)
     if (tf.type_flags_has(fl, tf.TYPE_FLAGS_BOOLEAN)) {
         return false
@@ -1158,7 +1168,7 @@ fn append_escaped_string(a: Allocator, inout out: Buf(u8), s: str) void {
     a.push(&out, '"')
 }
 
-fn write_signature(a: Allocator, ts: TypeStore, sig_id: SignatureId, arrow_style: bool, inout out: Buf(u8)) void {
+fn write_signature(a: Allocator, ts: TypeStore, sig_id: SignatureId, arrow_style: bool, infer: []TypeId, inout out: Buf(u8)) void {
     const sig = ts.signature(sig_id)
     if (sig.kind == tf.SIGNATURE_KIND_CONSTRUCT) {
         a.append_str(&out, "new ")
@@ -1177,14 +1187,14 @@ fn write_signature(a: Allocator, ts: TypeStore, sig_id: SignatureId, arrow_style
                 a.append_str(&out, tp.name)
                 if (tp.constraint != TYPE_ID_NONE) {
                     a.append_str(&out, " extends ")
-                    write_type(a, ts, tp.constraint, &out)
+                    write_type_in(a, ts, tp.constraint, infer, &out)
                 }
                 if (tp.default_type != TYPE_ID_NONE) {
                     a.append_str(&out, " = ")
-                    write_type(a, ts, tp.default_type, &out)
+                    write_type_in(a, ts, tp.default_type, infer, &out)
                 }
             } else {
-                write_type(a, ts, tp_id, &out)
+                write_type_in(a, ts, tp_id, infer, &out)
             }
             i = i + 1
         }
@@ -1206,7 +1216,7 @@ fn write_signature(a: Allocator, ts: TypeStore, sig_id: SignatureId, arrow_style
             a.push(&out, '?')
         }
         a.append_str(&out, ": ")
-        write_type(a, ts, p.type_id, &out)
+        write_type_in(a, ts, p.type_id, infer, &out)
         i = i + 1
     }
     a.push(&out, ')')
@@ -1215,10 +1225,15 @@ fn write_signature(a: Allocator, ts: TypeStore, sig_id: SignatureId, arrow_style
     } else {
         a.append_str(&out, ": ")
     }
-    write_type(a, ts, sig.return_type, &out)
+    write_type_in(a, ts, sig.return_type, infer, &out)
 }
 
 fn write_type(a: Allocator, ts: TypeStore, id: TypeId, inout out: Buf(u8)) void {
+    write_type_in(a, ts, id, [_]TypeId{ TYPE_ID_NONE }[0..0], &out)
+}
+
+// infer lists the `infer X` type parameters of the extends type being written.
+fn write_type_in(a: Allocator, ts: TypeStore, id: TypeId, infer: []TypeId, inout out: Buf(u8)) void {
     if (id == TYPE_ID_NONE) {
         a.append_str(&out, "any")
         return
@@ -1235,7 +1250,7 @@ fn write_type(a: Allocator, ts: TypeStore, id: TypeId, inout out: Buf(u8)) void 
                 if (i > 0) {
                     a.append_str(&out, ", ")
                 }
-                write_type(a, ts, targs[i], &out)
+                write_type_in(a, ts, targs[i], infer, &out)
                 i = i + 1
             }
             a.push(&out, '>')
@@ -1275,6 +1290,11 @@ fn write_type(a: Allocator, ts: TypeStore, id: TypeId, inout out: Buf(u8)) void 
             a.append_str(&out, "unique symbol")
         }
         TYPE_KIND_TYPE_PARAMETER => {
+            for (infer) |itp| {
+                if (itp == id) {
+                    a.append_str(&out, "infer ")
+                }
+            }
             a.append_str(&out, ts.type_params[ts.data_idx(id)].name)
         }
         TYPE_KIND_ARRAY => {
@@ -1286,7 +1306,7 @@ fn write_type(a: Allocator, ts: TypeStore, id: TypeId, inout out: Buf(u8)) void 
             if (parens) {
                 a.push(&out, '(')
             }
-            write_type(a, ts, arr.element_type, &out)
+            write_type_in(a, ts, arr.element_type, infer, &out)
             if (parens) {
                 a.push(&out, ')')
             }
@@ -1315,7 +1335,7 @@ fn write_type(a: Allocator, ts: TypeStore, id: TypeId, inout out: Buf(u8)) void 
                 if (parens) {
                     a.push(&out, '(')
                 }
-                write_type(a, ts, elems[i], &out)
+                write_type_in(a, ts, elems[i], infer, &out)
                 if (parens) {
                     a.push(&out, ')')
                 }
@@ -1340,7 +1360,7 @@ fn write_type(a: Allocator, ts: TypeStore, id: TypeId, inout out: Buf(u8)) void 
                         if (i > 0) {
                             a.append_str(&out, ", ")
                         }
-                        write_type(a, ts, targs[i], &out)
+                        write_type_in(a, ts, targs[i], infer, &out)
                         i = i + 1
                     }
                     a.push(&out, '>')
@@ -1350,10 +1370,10 @@ fn write_type(a: Allocator, ts: TypeStore, id: TypeId, inout out: Buf(u8)) void 
             if (is_single_call_or_construct_function(ts, id)) {
                 const cs = ts.sig_ids_of(obj.call_sigs)
                 if (@len(cs) == 1) {
-                    write_signature(a, ts, cs[0], true, &out)
+                    write_signature(a, ts, cs[0], true, infer, &out)
                 } else {
                     const ks = ts.sig_ids_of(obj.construct_sigs)
-                    write_signature(a, ts, ks[0], true, &out)
+                    write_signature(a, ts, ks[0], true, infer, &out)
                 }
                 return
             }
@@ -1371,7 +1391,7 @@ fn write_type(a: Allocator, ts: TypeStore, id: TypeId, inout out: Buf(u8)) void 
             while (i < @len(cs)) {
                 if (!first) { a.push(&out, ' ') }
                 first = false
-                write_signature(a, ts, cs[i], false, &out)
+                write_signature(a, ts, cs[i], false, infer, &out)
                 a.push(&out, ';')
                 i = i + 1
             }
@@ -1379,7 +1399,7 @@ fn write_type(a: Allocator, ts: TypeStore, id: TypeId, inout out: Buf(u8)) void 
             while (i < @len(ks)) {
                 if (!first) { a.push(&out, ' ') }
                 first = false
-                write_signature(a, ts, ks[i], false, &out)
+                write_signature(a, ts, ks[i], false, infer, &out)
                 a.push(&out, ';')
                 i = i + 1
             }
@@ -1395,9 +1415,9 @@ fn write_type(a: Allocator, ts: TypeStore, id: TypeId, inout out: Buf(u8)) void 
                 a.push(&out, '[')
                 a.append_str(&out, pname)
                 a.append_str(&out, ": ")
-                write_type(a, ts, ii.key_type, &out)
+                write_type_in(a, ts, ii.key_type, infer, &out)
                 a.append_str(&out, "]: ")
-                write_type(a, ts, ii.value_type, &out)
+                write_type_in(a, ts, ii.value_type, infer, &out)
                 a.push(&out, ';')
                 i = i + 1
             }
@@ -1414,7 +1434,7 @@ fn write_type(a: Allocator, ts: TypeStore, id: TypeId, inout out: Buf(u8)) void 
                     a.push(&out, '?')
                 }
                 a.append_str(&out, ": ")
-                write_type(a, ts, p.type_id, &out)
+                write_type_in(a, ts, p.type_id, infer, &out)
                 a.push(&out, ';')
                 i = i + 1
             }
@@ -1438,9 +1458,9 @@ fn write_type(a: Allocator, ts: TypeStore, id: TypeId, inout out: Buf(u8)) void 
                     if (emitted > 0) {
                         a.append_str(&out, " | ")
                     }
-                    const parens = is_single_call_or_construct_function(ts, m)
+                    const parens = is_single_call_or_construct_function(ts, m) or is_unaliased_conditional(ts, m)
                     if (parens) { a.push(&out, '(') }
-                    write_type(a, ts, m, &out)
+                    write_type_in(a, ts, m, infer, &out)
                     if (parens) { a.push(&out, ')') }
                     emitted = emitted + 1
                 }
@@ -1461,25 +1481,34 @@ fn write_type(a: Allocator, ts: TypeStore, id: TypeId, inout out: Buf(u8)) void 
             const target = ts.index_types[ts.data_idx(id)].target
             const parens = tf.type_flags_has(ts.flags(target), tf.TYPE_FLAGS_UNION_OR_INTERSECTION) and ts.alias(target) == 0
             if (parens) { a.push(&out, '(') }
-            write_type(a, ts, target, &out)
+            write_type_in(a, ts, target, infer, &out)
             if (parens) { a.push(&out, ')') }
         }
         TYPE_KIND_INDEXED_ACCESS => {
             const d = ts.indexed_accesses[ts.data_idx(id)]
-            write_type(a, ts, d.object_type, &out)
+            const parens = needs_parens_in_array(ts, d.object_type)
+            if (parens) { a.push(&out, '(') }
+            write_type_in(a, ts, d.object_type, infer, &out)
+            if (parens) { a.push(&out, ')') }
             a.push(&out, '[')
-            write_type(a, ts, d.index_type, &out)
+            write_type_in(a, ts, d.index_type, infer, &out)
             a.push(&out, ']')
         }
         TYPE_KIND_CONDITIONAL => {
             const d = ts.conditionals[ts.data_idx(id)]
-            write_type(a, ts, d.check_type, &out)
+            const check_parens = is_unaliased_conditional(ts, d.check_type)
+            if (check_parens) { a.push(&out, '(') }
+            write_type_in(a, ts, d.check_type, infer, &out)
+            if (check_parens) { a.push(&out, ')') }
             a.append_str(&out, " extends ")
-            write_type(a, ts, d.extends_type, &out)
+            const ext_parens = is_unaliased_conditional(ts, d.extends_type)
+            if (ext_parens) { a.push(&out, '(') }
+            write_type_in(a, ts, d.extends_type, ts.type_ids_of(d.infer_type_params), &out)
+            if (ext_parens) { a.push(&out, ')') }
             a.append_str(&out, " ? ")
-            write_type(a, ts, d.true_type, &out)
+            write_type_in(a, ts, d.true_type, infer, &out)
             a.append_str(&out, " : ")
-            write_type(a, ts, d.false_type, &out)
+            write_type_in(a, ts, d.false_type, infer, &out)
         }
         TYPE_KIND_MAPPED => {
             const d = ts.mappeds[ts.data_idx(id)]
@@ -1492,7 +1521,7 @@ fn write_type(a: Allocator, ts: TypeStore, id: TypeId, inout out: Buf(u8)) void 
             a.push(&out, '[')
             a.append_str(&out, ts.type_params[ts.data_idx(d.type_parameter)].name)
             a.append_str(&out, " in ")
-            write_type(a, ts, d.constraint_type, &out)
+            write_type_in(a, ts, d.constraint_type, infer, &out)
             a.push(&out, ']')
             if (d.optional_modifier > 0) {
                 a.push(&out, '?')
@@ -1500,7 +1529,7 @@ fn write_type(a: Allocator, ts: TypeStore, id: TypeId, inout out: Buf(u8)) void 
                 a.append_str(&out, "-?")
             }
             a.append_str(&out, ": ")
-            write_type(a, ts, d.template_type, &out)
+            write_type_in(a, ts, d.template_type, infer, &out)
             a.append_str(&out, "; }")
         }
         TYPE_KIND_INTERSECTION => {
@@ -1512,9 +1541,10 @@ fn write_type(a: Allocator, ts: TypeStore, id: TypeId, inout out: Buf(u8)) void 
                 }
                 const m = members[i]
                 const mfl = ts.flags(m)
-                const parens = (tf.type_flags_has(mfl, tf.TYPE_FLAGS_UNION) and !tf.type_flags_has(mfl, tf.TYPE_FLAGS_BOOLEAN)) or is_single_call_or_construct_function(ts, m)
+                const parens = (tf.type_flags_has(mfl, tf.TYPE_FLAGS_UNION) and !tf.type_flags_has(mfl, tf.TYPE_FLAGS_BOOLEAN) and ts.alias(m) == 0) or
+                    is_single_call_or_construct_function(ts, m) or is_unaliased_conditional(ts, m)
                 if (parens) { a.push(&out, '(') }
-                write_type(a, ts, m, &out)
+                write_type_in(a, ts, m, infer, &out)
                 if (parens) { a.push(&out, ')') }
                 i = i + 1
             }

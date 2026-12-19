@@ -56,3 +56,12 @@ TS2540: Cannot assign to 'age' because it is a read-only property.
 TS2322: Type '"b" | "c"' is not assignable to type '"a"'.
 TS2322: Type '"no"' is not assignable to type '"yes"'.
 TS2322: Type 'boolean' is not assignable to type 'string'.
+=== for-in/of, type argument arity, unknown and generic narrowing
+TS2322: Type 'string' is not assignable to type 'number'.
+TS2314: Generic type 'Box2<T>' requires 1 type argument(s).
+TS2322: Type 'string' is not assignable to type 'number'.
+TS2707: Generic type 'Pair' requires between 1 and 2 type arguments.
+TS2558: Expected 0 type arguments, but got 1.
+TS2322: Type '{}' is not assignable to type 'number'.
+TS2322: Type 'T & {}' is not assignable to type 'number'.
+TS2322: Type 'string' is not assignable to type 'number'.

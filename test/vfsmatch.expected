@@ -1,0 +1,165 @@
+=== true include=src exclude= ext=.ts,.tsx,.d.ts depth=-1
+/proj/src/a.ts
+/proj/src/b.tsx
+/proj/src/c.d.ts
+/proj/src/sub/d.ts
+/proj/src/sub/deep/e.ts
+/proj/src/Ünï/ÄBC.ts
+/proj/src/é/x.ts
+=== true include=**/* exclude=node_modules,test ext=.ts,.tsx,.d.ts depth=-1
+/proj/linked/d.ts
+/proj/linked/deep/e.ts
+/proj/linked/loop/a.ts
+/proj/linked/loop/b.tsx
+/proj/linked/loop/c.d.ts
+/proj/linked/loop/Ünï/ÄBC.ts
+/proj/linked/loop/é/x.ts
+=== true include=src/**/*.ts exclude=src/sub ext= depth=-1
+/proj/src/a.ts
+/proj/src/c.d.ts
+/proj/src/Ünï/ÄBC.ts
+/proj/src/é/x.ts
+=== true include=lib/* exclude= ext=.js depth=-1
+/proj/lib/i.js
+=== true include=lib/*.min.js exclude= ext=.js depth=-1
+/proj/lib/h.min.js
+=== true include=src/?.ts exclude= ext= depth=-1
+/proj/src/a.ts
+=== true include=**/* exclude= ext=.ts,.tsx,.d.ts depth=2
+/proj/linked/d.ts
+/proj/src/a.ts
+/proj/src/b.tsx
+/proj/src/c.d.ts
+/proj/test/k.spec.ts
+=== true include=SRC/*.TS exclude= ext= depth=-1
+=== true include=../other/*.ts,src/sub/* exclude= ext=.ts,.tsx,.d.ts depth=-1
+/other/l.ts
+/proj/src/sub/d.ts
+=== true include=linked/**/* exclude= ext=.ts,.tsx,.d.ts depth=-1
+/proj/linked/d.ts
+/proj/linked/deep/e.ts
+/proj/linked/loop/a.ts
+/proj/linked/loop/b.tsx
+/proj/linked/loop/c.d.ts
+/proj/linked/loop/Ünï/ÄBC.ts
+/proj/linked/loop/é/x.ts
+=== true include=src/** exclude= ext= depth=-1
+=== true include= exclude=src/**/*.d.ts,**/node_modules ext=.ts,.tsx,.d.ts depth=-1
+/proj/linked/d.ts
+/proj/linked/deep/e.ts
+/proj/linked/loop/.g.ts
+/proj/linked/loop/a.ts
+/proj/linked/loop/b.tsx
+/proj/linked/loop/c.d.ts
+/proj/linked/loop/.hidden/f.ts
+/proj/linked/loop/Bower_Components/b.ts
+/proj/linked/loop/jspm_packages/j.ts
+/proj/linked/loop/Ünï/ÄBC.ts
+/proj/linked/loop/é/x.ts
+/proj/test/k.spec.ts
+=== true include=src/.hidden/*,src/*/deep/*.ts exclude= ext= depth=-1
+/proj/src/.hidden/f.ts
+/proj/src/sub/deep/e.ts
+=== true include=src/ünï/äbc.ts exclude= ext= depth=-1
+=== true include=src/?/*.ts exclude= ext= depth=-1
+/proj/src/é/x.ts
+=== true include=src/*/*.ts exclude= ext= depth=-1
+/proj/src/sub/d.ts
+/proj/src/Ünï/ÄBC.ts
+/proj/src/é/x.ts
+spec /proj/src/a.ts 0
+spec /proj/src/sub/d.ts 0
+spec /proj/SRC/A.TS -1
+spec /proj/lib/h.min.js -1
+spec /proj/lib/i.js 1
+spec /proj/src/node_modules/x.ts -1
+spec /proj/src/.h/x.ts -1
+exclude /proj/src -1
+exclude /proj/src/a.ts 0
+exclude /proj/test/k.spec.ts 1
+exclude /proj/lib/i.js -1
+=== false include=src exclude= ext=.ts,.tsx,.d.ts depth=-1
+/proj/src/a.ts
+/proj/src/b.tsx
+/proj/src/c.d.ts
+/proj/src/sub/d.ts
+/proj/src/sub/deep/e.ts
+/proj/src/Ünï/ÄBC.ts
+/proj/src/é/x.ts
+=== false include=**/* exclude=node_modules,test ext=.ts,.tsx,.d.ts depth=-1
+/proj/linked/d.ts
+/proj/linked/deep/e.ts
+/proj/linked/loop/a.ts
+/proj/linked/loop/b.tsx
+/proj/linked/loop/c.d.ts
+/proj/linked/loop/Ünï/ÄBC.ts
+/proj/linked/loop/é/x.ts
+=== false include=src/**/*.ts exclude=src/sub ext= depth=-1
+/proj/src/Upper.TS
+/proj/src/a.ts
+/proj/src/c.d.ts
+/proj/src/Ünï/ÄBC.ts
+/proj/src/é/x.ts
+=== false include=lib/* exclude= ext=.js depth=-1
+/proj/lib/i.js
+=== false include=lib/*.min.js exclude= ext=.js depth=-1
+/proj/lib/h.min.js
+=== false include=src/?.ts exclude= ext= depth=-1
+/proj/src/a.ts
+=== false include=**/* exclude= ext=.ts,.tsx,.d.ts depth=2
+/proj/linked/d.ts
+/proj/src/a.ts
+/proj/src/b.tsx
+/proj/src/c.d.ts
+/proj/test/k.spec.ts
+=== false include=SRC/*.TS exclude= ext= depth=-1
+/proj/src/Upper.TS
+/proj/src/a.ts
+/proj/src/c.d.ts
+=== false include=../other/*.ts,src/sub/* exclude= ext=.ts,.tsx,.d.ts depth=-1
+/other/l.ts
+/proj/src/sub/d.ts
+=== false include=linked/**/* exclude= ext=.ts,.tsx,.d.ts depth=-1
+/proj/linked/d.ts
+/proj/linked/deep/e.ts
+/proj/linked/loop/a.ts
+/proj/linked/loop/b.tsx
+/proj/linked/loop/c.d.ts
+/proj/linked/loop/Ünï/ÄBC.ts
+/proj/linked/loop/é/x.ts
+=== false include=src/** exclude= ext= depth=-1
+=== false include= exclude=src/**/*.d.ts,**/node_modules ext=.ts,.tsx,.d.ts depth=-1
+/proj/linked/d.ts
+/proj/linked/deep/e.ts
+/proj/linked/loop/.g.ts
+/proj/linked/loop/a.ts
+/proj/linked/loop/b.tsx
+/proj/linked/loop/c.d.ts
+/proj/linked/loop/.hidden/f.ts
+/proj/linked/loop/Bower_Components/b.ts
+/proj/linked/loop/jspm_packages/j.ts
+/proj/linked/loop/Ünï/ÄBC.ts
+/proj/linked/loop/é/x.ts
+/proj/test/k.spec.ts
+=== false include=src/.hidden/*,src/*/deep/*.ts exclude= ext= depth=-1
+/proj/src/.hidden/f.ts
+/proj/src/sub/deep/e.ts
+=== false include=src/ünï/äbc.ts exclude= ext= depth=-1
+/proj/src/Ünï/ÄBC.ts
+=== false include=src/?/*.ts exclude= ext= depth=-1
+/proj/src/é/x.ts
+=== false include=src/*/*.ts exclude= ext= depth=-1
+/proj/src/sub/d.ts
+/proj/src/Ünï/ÄBC.ts
+/proj/src/é/x.ts
+spec /proj/src/a.ts 0
+spec /proj/src/sub/d.ts 0
+spec /proj/SRC/A.TS 0
+spec /proj/lib/h.min.js -1
+spec /proj/lib/i.js 1
+spec /proj/src/node_modules/x.ts -1
+spec /proj/src/.h/x.ts -1
+exclude /proj/src -1
+exclude /proj/src/a.ts 0
+exclude /proj/test/k.spec.ts 1
+exclude /proj/lib/i.js -1

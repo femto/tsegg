@@ -1,0 +1,747 @@
+// Port of tsc/internal/vfs/vfsmatch/vfsmatch.go: the glob matching of
+// tsconfig.json's include/exclude/files specs (MATCHING_ALGORITHM.md) and the
+// directory walk that ReadDirectory does with it. Go matches a directory
+// prefix and an entry name without joining them; here the path is joined.
+uses alloc
+
+const map = @import("std/map")
+const strings = @import("../go/strings.egg")
+const stringutil = @import("../stringutil/util.egg")
+const tspath = @import("../tspath/path.egg")
+const dynamic = @import("../tspath/dynamic.egg")
+const vfs = @import("vfs.egg")
+const ext = @import("../tspath/extension.egg")
+
+const Usage = distinct i8
+
+const USAGE_FILES: Usage = 0
+const USAGE_DIRECTORIES: Usage = 1
+const USAGE_EXCLUDE: Usage = 2
+
+// UnlimitedDepth can be passed as the depth argument to indicate there is no depth limit.
+const UNLIMITED_DEPTH: i64 = 9223372036854775807
+
+// IsImplicitGlob checks if a path component is implicitly a glob.
+// An "includes" path "foo" is implicitly a glob "foo/**/*" if its last component has no extension,
+// and does not contain any glob characters itself.
+fn is_implicit_glob(last_path_component: []u8) bool {
+    for (last_path_component) |c| {
+        if (c == '.' or c == '*' or c == '?') {
+            return false
+        }
+    }
+    return true
+}
+
+fn index_any_wildcard(s: []u8) i64 {
+    var i: i64 = 0
+    while (i < @len(s)) {
+        if (s[i] == '*' or s[i] == '?') {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn last_index_byte(s: []u8, c: u8) i64 {
+    var i: i64 = @len(s) - 1
+    while (i >= 0) {
+        if (s[i] == c) {
+            return i
+        }
+        i = i - 1
+    }
+    return -1
+}
+
+fn get_include_base_path(a: Allocator, absolute: []u8) Buf(u8) {
+    const wildcard_offset = index_any_wildcard(absolute)
+    if (wildcard_offset < 0) {
+        // No "*" or "?" in the path
+        if (!tspath.has_extension(a, absolute)) {
+            return a.concat(absolute, "")
+        }
+        const dir = tspath.get_directory_path(a, absolute)
+        defer a.free(dir)
+        return a.concat(tspath.remove_trailing_directory_separator(dir[0..]), "")
+    }
+    var end = last_index_byte(absolute[0..wildcard_offset], '/')
+    const root = tspath.get_root_length(absolute)
+    if (end < root) {
+        end = root
+    }
+    return a.concat(absolute[0..end], "")
+}
+
+// getBasePaths computes the unique non-wildcard base paths amongst the provided include patterns.
+fn get_base_paths(a: Allocator, path: []u8, includes: []str, case_sensitivity: tspath.CaseSensitivity) Buf(Buf(u8)) {
+    // Storage for our results in the form of literal paths (e.g. the paths as written by the user).
+    var base_paths: Buf(Buf(u8)) = .empty
+    a.push(&base_paths, a.concat(path, ""))
+    if (@len(includes) == 0) {
+        return base_paths
+    }
+    // Storage for literal base paths amongst the include patterns.
+    var include_base_paths: Buf(Buf(u8)) = .empty
+    defer a.free(include_base_paths)
+    for (includes) |include| {
+        // We also need to check the relative paths by converting them to absolute and normalizing
+        // in case they escape the base path (e.g "..\somedirectory")
+        const combined = if (tspath.is_rooted_disk_path(include)) a.concat(include, "") else tspath.combine_paths(a, path, [_][]u8{ include }[0..])
+        defer a.free(combined)
+        const absolute = tspath.normalize_path(a, combined[0..])
+        defer a.free(absolute)
+        // Append the literal and canonical candidate base paths.
+        a.push(&include_base_paths, get_include_base_path(a, absolute[0..]))
+    }
+    // Sort the offsets array using either the literal or canonical path representations (stable).
+    var k: i64 = 1
+    while (k < @len(include_base_paths)) {
+        var m = k
+        while (m > 0 and tspath.compare_paths(a, include_base_paths[m - 1][0..], include_base_paths[m][0..], case_sensitivity) > 0) {
+            @swap(&include_base_paths, m - 1, m)
+            m = m - 1
+        }
+        k = k + 1
+    }
+    // Iterate over each include base path and include unique base paths that are not a
+    // subpath of an existing base path
+    var i: i64 = 0
+    while (i < @len(include_base_paths)) {
+        var contained = false
+        for (base_paths) |bp| {
+            if (tspath.contains_path(a, bp[0..], include_base_paths[i][0..], case_sensitivity)) {
+                contained = true
+            }
+        }
+        if (!contained) {
+            a.push(&base_paths, a.concat(include_base_paths[i][0..], ""))
+        }
+        i = i + 1
+    }
+    return base_paths
+}
+
+const ComponentKind = distinct u8
+
+const KIND_LITERAL: ComponentKind = 0 // exact match (e.g., "src")
+const KIND_WILDCARD: ComponentKind = 1 // contains * or ? (e.g., "*.ts")
+const KIND_DOUBLE_ASTERISK: ComponentKind = 2 // ** matches zero or more directories
+
+const SegmentKind = distinct u8
+
+const SEG_LITERAL: SegmentKind = 0 // exact text
+const SEG_STAR: SegmentKind = 1 // * matches any chars except /
+const SEG_QUESTION: SegmentKind = 2 // ? matches single char except /
+
+// segment is a piece of a wildcard component.
+// Example: "*.ts" becomes [segStar, segLiteral(".ts")]
+const Segment = struct {
+    kind: SegmentKind
+    literal: str // only for SEG_LITERAL
+}
+
+// component is a single path segment in a glob pattern; a wildcard's
+// segments are GlobPattern.segments[seg_start..seg_start+seg_len].
+const Component = struct {
+    kind: ComponentKind
+    literal: str
+    seg_start: i64
+    seg_len: i64
+    // Include patterns with wildcards skip common package folders (node_modules, etc.)
+    skip_package_folders: bool
+}
+
+// globPattern is a compiled glob pattern for matching file paths without regex.
+const GlobPattern = struct {
+    components: Buf(Component) // path segments to match (e.g., ["src", "**", "*.ts"])
+    segments: Buf(Segment)
+    is_exclude: bool // exclude patterns have different matching rules
+    case_sensitivity: tspath.CaseSensitivity
+    exclude_min_js: bool // for "files" patterns, exclude .min.js by default
+
+    fn free(sink self: GlobPattern, a: Allocator) void {
+        a.free(self.components)
+        a.free(self.segments)
+    }
+
+    // matches returns true if path matches this pattern.
+    fn matches(self: GlobPattern, a: Allocator, path: []u8) bool {
+        return self.match_path(a, path, 0, 0, false)
+    }
+
+    // matchesPrefix returns true if files under path could match.
+    fn matches_prefix(self: GlobPattern, a: Allocator, path: []u8) bool {
+        return self.match_path(a, path, 0, 0, true)
+    }
+
+    fn match_path(self: GlobPattern, a: Allocator, path: []u8, path_offset_in: i64, comp_idx_in: i64, prefix_only: bool) bool {
+        var path_offset = path_offset_in
+        var comp_idx = comp_idx_in
+        while (true) {
+            const next = next_path_part(path, path_offset)
+            if (!next.ok) {
+                if (prefix_only) {
+                    return true
+                }
+                return self.pattern_satisfied(comp_idx)
+            }
+            if (comp_idx >= @len(self.components)) {
+                return self.is_exclude and !prefix_only
+            }
+            const path_part = path[next.start..next.end]
+            const comp = self.components[comp_idx]
+            switch (comp.kind) {
+                KIND_DOUBLE_ASTERISK => {
+                    if (self.match_path(a, path, path_offset, comp_idx + 1, prefix_only)) {
+                        return true
+                    }
+                    if (!self.is_exclude and (is_hidden_path(path_part) or is_package_folder(path_part))) {
+                        return false
+                    }
+                    path_offset = next.next_offset
+                    continue
+                }
+                KIND_LITERAL => {
+                    if (!self.strings_equal(comp.literal, path_part)) {
+                        return false
+                    }
+                }
+                else => {
+                    if (comp.skip_package_folders and is_package_folder(path_part)) {
+                        return false
+                    }
+                    if (!self.match_wildcard(a, comp, path_part)) {
+                        return false
+                    }
+                }
+            }
+            path_offset = next.next_offset
+            comp_idx = comp_idx + 1
+        }
+        return false
+    }
+
+    // patternSatisfied checks if remaining pattern components can match empty input.
+    fn pattern_satisfied(self: GlobPattern, comp_idx: i64) bool {
+        // A pattern is satisfied when remaining components can match empty input.
+        // For both include and exclude patterns, only trailing "**" components may match nothing.
+        var i = comp_idx
+        while (i < @len(self.components)) {
+            if (self.components[i].kind != KIND_DOUBLE_ASTERISK) {
+                return false
+            }
+            i = i + 1
+        }
+        return true
+    }
+
+    // matchWildcard matches a path component against wildcard segments.
+    fn match_wildcard(self: GlobPattern, a: Allocator, comp: Component, s: []u8) bool {
+        const segs = self.segments[comp.seg_start..comp.seg_start + comp.seg_len]
+        // Include patterns: wildcards at start cannot match hidden files
+        if (!self.is_exclude and @len(segs) > 0 and is_hidden_path(s) and (segs[0].kind == SEG_STAR or segs[0].kind == SEG_QUESTION)) {
+            return false
+        }
+        // Fast path: single * followed by literal suffix (e.g., "*.ts")
+        if (@len(segs) == 2 and segs[0].kind == SEG_STAR and segs[1].kind == SEG_LITERAL) {
+            const suffix = segs[1].literal
+            if (@len(s) < @len(suffix) or !self.strings_equal(suffix, s[@len(s) - @len(suffix)..])) {
+                return false
+            }
+            return self.should_include_min_js(a, s, comp)
+        }
+        return self.match_segments(comp, s) and self.should_include_min_js(a, s, comp)
+    }
+
+    // matchSegments matches segments against string s using an iterative algorithm.
+    // This avoids exponential backtracking by tracking only the last star position.
+    // The algorithm is O(n*m) where n is the string length and m is pattern length.
+    fn match_segments(self: GlobPattern, comp: Component, s: []u8) bool {
+        const segs = self.segments[comp.seg_start..comp.seg_start + comp.seg_len]
+        var seg_idx: i64 = 0
+        var s_idx: i64 = 0
+        var star_seg_idx: i64 = -1
+        var star_s_idx: i64 = 0
+        while (s_idx < @len(s)) {
+            if (seg_idx < @len(segs)) {
+                const seg = segs[seg_idx]
+                if (seg.kind == SEG_LITERAL) {
+                    const end = s_idx + @len(seg.literal)
+                    if (end <= @len(s) and self.strings_equal(seg.literal, s[s_idx..end])) {
+                        s_idx = end
+                        seg_idx = seg_idx + 1
+                        continue
+                    }
+                } else if (seg.kind == SEG_QUESTION) {
+                    if (s[s_idx] != '/') {
+                        s_idx = s_idx + rune_size(s, s_idx)
+                        seg_idx = seg_idx + 1
+                        continue
+                    }
+                } else {
+                    // Record star position for backtracking, then try matching zero chars.
+                    star_seg_idx = seg_idx
+                    star_s_idx = s_idx
+                    seg_idx = seg_idx + 1
+                    continue
+                }
+            }
+            // Current segment didn't match. Backtrack to last star if possible.
+            if (star_seg_idx >= 0 and star_s_idx < @len(s) and s[star_s_idx] != '/') {
+                // Star consumes one more character (rune), retry from segment after star.
+                star_s_idx = star_s_idx + rune_size(s, star_s_idx)
+                s_idx = star_s_idx
+                seg_idx = star_seg_idx + 1
+                continue
+            }
+            return false
+        }
+        // Consume any trailing stars.
+        while (seg_idx < @len(segs) and segs[seg_idx].kind == SEG_STAR) {
+            seg_idx = seg_idx + 1
+        }
+        return seg_idx >= @len(segs)
+    }
+
+    fn should_include_min_js(self: GlobPattern, a: Allocator, filename: []u8, comp: Component) bool {
+        if (!self.exclude_min_js) {
+            return true
+        }
+        // Preserve legacy behavior:
+        // - When matching is case-sensitive, only the exact ".min.js" suffix is excluded by default.
+        // - When matching is case-insensitive, any casing variant is excluded by default.
+        if (!self.has_min_js_suffix(filename)) {
+            return true
+        }
+        // Allow when the user's pattern explicitly references the .min. suffix.
+        return self.pattern_mentions_min_suffix(a, comp)
+    }
+
+    fn has_min_js_suffix(self: GlobPattern, filename: []u8) bool {
+        const min_js = ".min.js"
+        if (@len(filename) < @len(min_js)) {
+            return false
+        }
+        const tail = filename[@len(filename) - @len(min_js)..]
+        if (self.case_sensitivity.is_case_sensitive()) {
+            return strings.compare(tail, min_js) == 0
+        }
+        return equal_fold(tail, min_js)
+    }
+
+    fn pattern_mentions_min_suffix(self: GlobPattern, a: Allocator, comp: Component) bool {
+        const segs = self.segments[comp.seg_start..comp.seg_start + comp.seg_len]
+        for (segs) |seg| {
+            if (seg.kind != SEG_LITERAL) {
+                continue
+            }
+            var lit = a.concat(seg.literal, "")
+            if (self.case_sensitivity.is_case_insensitive()) {
+                const lower = strings.to_lower(a, lit[0..])
+                a.free(@replace(&lit, lower))
+            }
+            const mentions = contains(lit[0..], ".min.js") or contains(lit[0..], ".min.")
+            a.free(lit)
+            if (mentions) {
+                return true
+            }
+        }
+        return false
+    }
+
+    // stringsEqual compares strings with appropriate case sensitivity.
+    fn strings_equal(self: GlobPattern, x: []u8, y: []u8) bool {
+        if (self.case_sensitivity.is_case_sensitive()) {
+            return strings.compare(x, y) == 0
+        }
+        return equal_fold(x, y)
+    }
+}
+
+const PathPart = struct {
+    start: i64
+    end: i64
+    next_offset: i64
+    ok: bool
+}
+
+// nextPathPart extracts the next path component from path starting at offset.
+fn next_path_part(s: []u8, offset_in: i64) PathPart {
+    var offset = offset_in
+    if (offset >= @len(s)) {
+        return PathPart{ .start = 0, .end = 0, .next_offset = offset, .ok = false }
+    }
+    if (offset == 0 and @len(s) > 0 and s[0] == '/') {
+        return PathPart{ .start = 0, .end = 0, .next_offset = 1, .ok = true }
+    }
+    while (offset < @len(s) and s[offset] == '/') {
+        offset = offset + 1
+    }
+    if (offset >= @len(s)) {
+        return PathPart{ .start = 0, .end = 0, .next_offset = offset, .ok = false }
+    }
+    var end = offset
+    while (end < @len(s) and s[end] != '/') {
+        end = end + 1
+    }
+    return PathPart{ .start = offset, .end = end, .next_offset = end, .ok = true }
+}
+
+// The byte length of the UTF-8 rune starting at s[i]: Go's
+// utf8.DecodeRuneInString, which is 1 for an invalid encoding.
+fn rune_size(s: []u8, i: i64) i64 {
+    return stringutil.decode_rune(s[i..]).size
+}
+
+// strings.EqualFold: equal under simple Unicode case folding.
+fn equal_fold(x: []u8, y: []u8) bool {
+    return strings.equal_fold(x, y)
+}
+
+fn contains(s: []u8, sub: []u8) bool {
+    if (@len(sub) > @len(s)) {
+        return false
+    }
+    var i: i64 = 0
+    while (i + @len(sub) <= @len(s)) {
+        if (strings.compare(s[i..i + @len(sub)], sub) == 0) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// isHiddenPath checks if a path component is hidden (starts with dot).
+fn is_hidden_path(name: []u8) bool {
+    return @len(name) > 0 and name[0] == '.'
+}
+
+// isPackageFolder checks if name is a common package folder (node_modules, etc.)
+fn is_package_folder(name: []u8) bool {
+    return equal_fold(name, "node_modules") or equal_fold(name, "jspm_packages") or equal_fold(name, "bower_components")
+}
+
+const CompileResult = struct {
+    pattern: GlobPattern
+    ok: bool
+}
+
+// compileGlobPattern compiles a glob spec (e.g., "src/**/*.ts") into a pattern.
+// ok is false if the pattern would match nothing.
+fn compile_glob_pattern(a: Allocator, spec: []u8, base_path: []u8, usage: Usage, case_sensitivity_in: tspath.CaseSensitivity) CompileResult {
+    var case_sensitivity = case_sensitivity_in
+    const raw_parts = tspath.get_normalized_path_components(a, spec, base_path)
+    defer a.free(raw_parts)
+    var parts: Buf(str) = .empty
+    defer a.free(parts)
+    if (strings.has_prefix(raw_parts[0][0..], dynamic.DYNAMIC_URI_FILE_NAME_PREFIX)) {
+        case_sensitivity = tspath.CASE_SENSITIVE
+    }
+    var p = GlobPattern{
+        .components = .empty,
+        .segments = .empty,
+        .is_exclude = usage == USAGE_EXCLUDE,
+        .case_sensitivity = case_sensitivity,
+        .exclude_min_js = usage == USAGE_FILES,
+    }
+    // "src/**" without a filename matches nothing (for include patterns)
+    if (usage != USAGE_EXCLUDE and strings.compare(raw_parts[@len(raw_parts) - 1][0..], "**") == 0) {
+        return CompileResult{ .pattern = p, .ok = false }
+    }
+    // Normalize root: "/home/" -> "/home"
+    const root = tspath.remove_trailing_directory_separator(raw_parts[0][0..])
+    if (strings.has_prefix(root, dynamic.DYNAMIC_URI_FILE_NAME_PREFIX)) {
+        var start: i64 = 0
+        var i: i64 = 0
+        while (i <= @len(root)) {
+            if (i == @len(root) or root[i] == '/') {
+                a.push(&parts, leak_copy(a, root[start..i]))
+                start = i + 1
+            }
+            i = i + 1
+        }
+    } else {
+        a.push(&parts, leak_copy(a, root))
+    }
+    var ri: i64 = 1
+    while (ri < @len(raw_parts)) {
+        a.push(&parts, leak_copy(a, raw_parts[ri][0..]))
+        ri = ri + 1
+    }
+    // Directories implicitly match all files: "src" -> "src/**/*"
+    if (is_implicit_glob(parts[@len(parts) - 1])) {
+        a.push(&parts, "**")
+        a.push(&parts, "*")
+    }
+    for (parts) |part| {
+        parse_component(a, &p, part, usage != USAGE_EXCLUDE)
+    }
+    return CompileResult{ .pattern = p, .ok = true }
+}
+
+// parseComponent converts a path segment string into a component.
+fn parse_component(a: Allocator, inout p: GlobPattern, s: str, is_include: bool) void {
+    if (s == "**") {
+        a.push(&p.components, Component{ .kind = KIND_DOUBLE_ASTERISK, .literal = "", .seg_start = 0, .seg_len = 0, .skip_package_folders = false })
+        return
+    }
+    if (index_any_wildcard(s) < 0) {
+        a.push(&p.components, Component{ .kind = KIND_LITERAL, .literal = s, .seg_start = 0, .seg_len = 0, .skip_package_folders = false })
+        return
+    }
+    // parseSegments breaks "*.ts" into [segStar, segLiteral(".ts")]
+    const seg_start = @len(p.segments)
+    var start: i64 = 0
+    var i: i64 = 0
+    while (i < @len(s)) {
+        if (s[i] == '*' or s[i] == '?') {
+            if (i > start) {
+                a.push(&p.segments, Segment{ .kind = SEG_LITERAL, .literal = s[start..i] })
+            }
+            a.push(&p.segments, Segment{ .kind = if (s[i] == '*') SEG_STAR else SEG_QUESTION, .literal = "" })
+            start = i + 1
+        }
+        i = i + 1
+    }
+    if (start < @len(s)) {
+        a.push(&p.segments, Segment{ .kind = SEG_LITERAL, .literal = s[start..] })
+    }
+    a.push(&p.components, Component{ .kind = KIND_WILDCARD, .literal = "", .seg_start = seg_start, .seg_len = @len(p.segments) - seg_start, .skip_package_folders = is_include })
+}
+
+// globMatcher combines include and exclude patterns for file matching.
+const GlobMatcher = struct {
+    includes: Buf(GlobPattern)
+    excludes: Buf(GlobPattern)
+    had_includes: bool // true if include specs were provided (even if none compiled)
+
+    fn free(sink self: GlobMatcher, a: Allocator) void {
+        free_patterns(a, self.includes)
+        free_patterns(a, self.excludes)
+    }
+
+    // matchesFile: the index of the matching include pattern, or -1 if path does not match.
+    fn matches_file(self: GlobMatcher, a: Allocator, path: []u8) i64 {
+        for (self.excludes) |e| {
+            if (e.matches(a, path)) {
+                return -1
+            }
+        }
+        if (@len(self.includes) == 0) {
+            return if (self.had_includes) -1 else 0
+        }
+        var i: i64 = 0
+        while (i < @len(self.includes)) {
+            if (self.includes[i].matches(a, path)) {
+                return i
+            }
+            i = i + 1
+        }
+        return -1
+    }
+
+    // matchesDirectory checks if files under the directory path could match any pattern.
+    fn matches_directory(self: GlobMatcher, a: Allocator, path: []u8) bool {
+        for (self.excludes) |e| {
+            if (e.matches(a, path)) {
+                return false
+            }
+        }
+        if (@len(self.includes) == 0) {
+            return !self.had_includes
+        }
+        for (self.includes) |inc| {
+            if (inc.matches_prefix(a, path)) {
+                return true
+            }
+        }
+        return false
+    }
+}
+
+fn free_patterns(a: Allocator, sink patterns: Buf(GlobPattern)) void {
+    var ps = patterns
+    var i: i64 = 0
+    while (i < @len(ps)) {
+        const p = @replace(&ps[i], empty_glob_pattern())
+        p.free(a)
+        i = i + 1
+    }
+    a.free(ps)
+}
+
+fn empty_glob_pattern() GlobPattern {
+    return GlobPattern{ .components = .empty, .segments = .empty, .is_exclude = false, .case_sensitivity = tspath.CASE_SENSITIVE, .exclude_min_js = false }
+}
+
+fn new_glob_matcher(a: Allocator, include_specs: []str, exclude_specs: []str, base_path: []u8, case_sensitivity: tspath.CaseSensitivity, usage: Usage) GlobMatcher {
+    var m = GlobMatcher{ .includes = .empty, .excludes = .empty, .had_includes = @len(include_specs) > 0 }
+    for (include_specs) |spec| {
+        const r = compile_glob_pattern(a, spec, base_path, usage, case_sensitivity)
+        if (r.ok) {
+            a.push(&m.includes, r.pattern)
+        } else {
+            r.pattern.free(a)
+        }
+    }
+    for (exclude_specs) |spec| {
+        const r = compile_glob_pattern(a, spec, base_path, USAGE_EXCLUDE, case_sensitivity)
+        if (r.ok) {
+            a.push(&m.excludes, r.pattern)
+        } else {
+            r.pattern.free(a)
+        }
+    }
+    return m
+}
+
+fn join_path(a: Allocator, dir: []u8, name: []u8) Buf(u8) {
+    const prefix = tspath.ensure_trailing_directory_separator(a, dir)
+    defer a.free(prefix)
+    return a.concat(prefix[0..], name)
+}
+
+// globVisitor traverses directories matching files against glob patterns.
+const GlobVisitor = struct {
+    file_matcher: GlobMatcher
+    directory_matcher: GlobMatcher
+    case_sensitivity: tspath.CaseSensitivity
+    visited: Buf(Buf(u8))
+    results: Buf(Buf(Buf(u8))) // one bucket per include pattern
+
+    // visit walks a directory tree, collecting files that match the glob patterns.
+    fn visit(inout v: GlobVisitor, a: Allocator, host: vfs.MemFS, extensions: []str, absolute_path: []u8, depth_in: i64) void {
+        var depth = depth_in
+        // Detect symlink cycles
+        const real_path = host.realpath(a, absolute_path)
+        defer a.free(real_path)
+        const canonical_path = host.canonical_key(a, real_path[0..])
+        for (v.visited) |seen| {
+            if (strings.compare(seen[0..], canonical_path[0..]) == 0) {
+                a.free(canonical_path)
+                return
+            }
+        }
+        a.push(&v.visited, canonical_path)
+
+        const entries = host.get_accessible_entries_path(a, absolute_path)
+        defer entries.free(a)
+
+        for (entries.files) |file| {
+            if (@len(extensions) > 0 and !ext.file_extension_is_one_of(file[0..], extensions)) {
+                continue
+            }
+            const full = join_path(a, absolute_path, file[0..])
+            const idx = v.file_matcher.matches_file(a, full[0..])
+            if (idx >= 0) {
+                a.push(&v.results[idx], full)
+            } else {
+                a.free(full)
+            }
+        }
+
+        if (depth != UNLIMITED_DEPTH) {
+            depth = depth - 1
+            if (depth == 0) {
+                return
+            }
+        }
+
+        for (entries.directories) |dir| {
+            const abs_dir = join_path(a, absolute_path, dir[0..])
+            defer a.free(abs_dir)
+            if (!v.directory_matcher.matches_directory(a, abs_dir[0..])) {
+                continue
+            }
+            v.visit(a, host, extensions, abs_dir[0..], depth)
+        }
+    }
+}
+
+// ReadDirectory / matchFileNames: the files under path with one of extensions
+// that the includes and not the excludes match, in include order.
+fn read_directory(a: Allocator, host: vfs.MemFS, path: []u8, extensions: []str, excludes: []str, includes: []str, depth: i64) Buf(Buf(u8)) {
+    const case_sensitivity = host.case_sensitivity
+    var v = GlobVisitor{
+        .file_matcher = new_glob_matcher(a, includes, excludes, path, case_sensitivity, USAGE_FILES),
+        .directory_matcher = new_glob_matcher(a, includes, excludes, path, case_sensitivity, USAGE_DIRECTORIES),
+        .case_sensitivity = case_sensitivity,
+        .visited = .empty,
+        .results = .empty,
+    }
+    var buckets = @len(v.file_matcher.includes)
+    if (buckets < 1) {
+        buckets = 1
+    }
+    var b: i64 = 0
+    while (b < buckets) {
+        a.push(&v.results, .empty)
+        b = b + 1
+    }
+    const base_paths = get_base_paths(a, path, includes, case_sensitivity)
+    defer a.free(base_paths)
+    for (base_paths) |base_path| {
+        v.visit(a, host, extensions, base_path[0..], depth)
+    }
+    var out: Buf(Buf(u8)) = .empty
+    for (v.results) |bucket| {
+        for (bucket) |f| {
+            a.push(&out, a.concat(f[0..], ""))
+        }
+    }
+    a.free(v.results)
+    a.free(v.visited)
+    v.file_matcher.free(a)
+    v.directory_matcher.free(a)
+    return out
+}
+
+// SpecMatcher wraps multiple glob patterns for matching paths.
+const SpecMatcher = struct {
+    patterns: Buf(GlobPattern)
+
+    fn free(sink self: SpecMatcher, a: Allocator) void {
+        free_patterns(a, self.patterns)
+    }
+
+    // MatchString returns true if any pattern matches the path.
+    fn match_string(self: SpecMatcher, a: Allocator, path: []u8) bool {
+        return self.match_index(a, path) >= 0
+    }
+
+    // MatchIndex returns the index of the first matching pattern, or -1.
+    fn match_index(self: SpecMatcher, a: Allocator, path: []u8) i64 {
+        var i: i64 = 0
+        while (i < @len(self.patterns)) {
+            if (self.patterns[i].matches(a, path)) {
+                return i
+            }
+            i = i + 1
+        }
+        return -1
+    }
+}
+
+// NewSpecMatcher creates a matcher for one or more glob specs; it has no
+// patterns where Go returns nil.
+fn new_spec_matcher(a: Allocator, specs: []str, base_path: []u8, usage: Usage, case_sensitivity: tspath.CaseSensitivity) SpecMatcher {
+    var m = SpecMatcher{ .patterns = .empty }
+    for (specs) |spec| {
+        const r = compile_glob_pattern(a, spec, base_path, usage, case_sensitivity)
+        if (r.ok) {
+            a.push(&m.patterns, r.pattern)
+        } else {
+            r.pattern.free(a)
+        }
+    }
+    return m
+}
+
+fn leak_copy(a: Allocator, s: []u8) str {
+    const b = a.concat(s, "")
+    defer a.free(b)
+    return a.leak(b)
+}

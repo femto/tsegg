@@ -1,0 +1,108 @@
+// vfsmatch.ReadDirectory and NewSpecMatcher: test/vfsmatch.expected is what
+// the Go code prints for the same tree (tools/goref.sh vfsmatch).
+uses alloc
+uses io
+
+const tspath = @import("tsegg/tspath/path")
+const vfs = @import("tsegg/vfs/vfs")
+const vfsmatch = @import("tsegg/vfs/vfsmatch")
+const statics = @import("tsegg/statics")
+
+const FILES = comptime statics.strs(@comptimeAllocator(), [_]str{
+    "/proj/src/a.ts",
+    "/proj/src/b.tsx",
+    "/proj/src/c.d.ts",
+    "/proj/src/Upper.TS",
+    "/proj/src/sub/d.ts",
+    "/proj/src/sub/deep/e.ts",
+    "/proj/src/.hidden/f.ts",
+    "/proj/src/.g.ts",
+    "/proj/node_modules/pkg/index.ts",
+    "/proj/lib/h.min.js",
+    "/proj/lib/i.js",
+    "/proj/lib/j.MIN.JS",
+    "/proj/test/k.spec.ts",
+    "/other/l.ts",
+}[0..])
+
+fn join(a: Allocator, xs: []str) Buf(u8) {
+    var out: Buf(u8) = .empty
+    var i: i64 = 0
+    while (i < @len(xs)) {
+        if (i > 0) {
+            a.push(&out, ',')
+        }
+        a.append_str(&out, xs[i])
+        i = i + 1
+    }
+    return out
+}
+
+fn query(a: Allocator, io: Io, fs: vfs.MemFS, includes: []str, excludes: []str, extensions: []str, depth: i64) void {
+    var line: Buf(u8) = .empty
+    defer a.free(line)
+    a.append_str(&line, "=== ")
+    a.append_str(&line, if (fs.case_sensitivity.is_case_sensitive()) "true" else "false")
+    a.append_str(&line, " include=")
+    const inc = join(a, includes)
+    defer a.free(inc)
+    a.append_str(&line, inc[0..])
+    a.append_str(&line, " exclude=")
+    const exc = join(a, excludes)
+    defer a.free(exc)
+    a.append_str(&line, exc[0..])
+    a.append_str(&line, " ext=")
+    const ext = join(a, extensions)
+    defer a.free(ext)
+    a.append_str(&line, ext[0..])
+    a.append_str(&line, " depth=")
+    a.append_int(&line, if (depth == vfsmatch.UNLIMITED_DEPTH) -1 else depth)
+    io.print(line)
+    const result = vfsmatch.read_directory(a, fs, "/proj", extensions, excludes, includes, depth)
+    defer a.free(result)
+    for (result) |f| {
+        io.print(f)
+    }
+}
+
+fn run(a: Allocator, io: Io, cs: tspath.CaseSensitivity) void {
+    var fs = vfs.new_mem_fs(cs)
+    defer fs.free(a)
+    for (FILES) |f| {
+        fs.add_file(a, f, "x")
+    }
+    fs.add_symlink(a, "/proj/linked", "/proj/src/sub")
+    fs.add_symlink(a, "/proj/src/sub/loop", "/proj/src")
+    const ts = [_]str{ ".ts", ".tsx", ".d.ts" }
+    const none = [_]str{ "" }
+    const unlimited = vfsmatch.UNLIMITED_DEPTH
+    query(a, io, fs, [_]str{ "src" }[0..], none[0..0], ts[0..], unlimited)
+    query(a, io, fs, [_]str{ "**/*" }[0..], [_]str{ "node_modules", "test" }[0..], ts[0..], unlimited)
+    query(a, io, fs, [_]str{ "src/**/*.ts" }[0..], [_]str{ "src/sub" }[0..], none[0..0], unlimited)
+    query(a, io, fs, [_]str{ "lib/*" }[0..], none[0..0], [_]str{ ".js" }[0..], unlimited)
+    query(a, io, fs, [_]str{ "lib/*.min.js" }[0..], none[0..0], [_]str{ ".js" }[0..], unlimited)
+    query(a, io, fs, [_]str{ "src/?.ts" }[0..], none[0..0], none[0..0], unlimited)
+    query(a, io, fs, [_]str{ "**/*" }[0..], none[0..0], ts[0..], 2)
+    query(a, io, fs, [_]str{ "SRC/*.TS" }[0..], none[0..0], none[0..0], unlimited)
+    query(a, io, fs, [_]str{ "../other/*.ts", "src/sub/*" }[0..], none[0..0], ts[0..], unlimited)
+    query(a, io, fs, [_]str{ "linked/**/*" }[0..], none[0..0], ts[0..], unlimited)
+    query(a, io, fs, [_]str{ "src/**" }[0..], none[0..0], none[0..0], unlimited)
+    query(a, io, fs, none[0..0], [_]str{ "src/**/*.d.ts", "**/node_modules" }[0..], ts[0..], unlimited)
+    query(a, io, fs, [_]str{ "src/.hidden/*", "src/*/deep/*.ts" }[0..], none[0..0], none[0..0], unlimited)
+
+    const m = vfsmatch.new_spec_matcher(a, [_]str{ "src/**/*.ts", "lib/*.js" }[0..], "/proj", vfsmatch.USAGE_FILES, cs)
+    defer m.free(a)
+    for ([_]str{ "/proj/src/a.ts", "/proj/src/sub/d.ts", "/proj/SRC/A.TS", "/proj/lib/h.min.js", "/proj/lib/i.js", "/proj/src/node_modules/x.ts", "/proj/src/.h/x.ts" }) |p| {
+        io.print("spec ", p, " ", m.match_index(a, p))
+    }
+    const e = vfsmatch.new_spec_matcher(a, [_]str{ "src", "**/*.spec.ts" }[0..], "/proj", vfsmatch.USAGE_EXCLUDE, cs)
+    defer e.free(a)
+    for ([_]str{ "/proj/src", "/proj/src/a.ts", "/proj/test/k.spec.ts", "/proj/lib/i.js" }) |p| {
+        io.print("exclude ", p, " ", e.match_index(a, p))
+    }
+}
+
+fn main(a: Allocator, io: Io) void {
+    run(a, io, tspath.CASE_SENSITIVE)
+    run(a, io, tspath.CASE_INSENSITIVE)
+}

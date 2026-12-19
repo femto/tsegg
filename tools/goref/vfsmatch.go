@@ -68,7 +68,9 @@ func main() {
 		{[]string{"src/**"}, nil, nil, vfsmatch.UnlimitedDepth},
 		{nil, []string{"src/**/*.d.ts", "**/node_modules"}, ts, vfsmatch.UnlimitedDepth},
 		{[]string{"src/.hidden/*", "src/*/deep/*.ts"}, nil, nil, vfsmatch.UnlimitedDepth},
-		{[]string{"src/ünï/äbc.ts", "src/?/*.ts", "src/*/*.ts"}, nil, nil, vfsmatch.UnlimitedDepth},
+		{[]string{"src/ünï/äbc.ts"}, nil, nil, vfsmatch.UnlimitedDepth},
+		{[]string{"src/?/*.ts"}, nil, nil, vfsmatch.UnlimitedDepth},
+		{[]string{"src/*/*.ts"}, nil, nil, vfsmatch.UnlimitedDepth},
 	}
 	for _, cs := range []tspath.CaseSensitivity{tspath.CaseSensitive, tspath.CaseInsensitive} {
 		fs := makeFS(cs)

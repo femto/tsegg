@@ -60,10 +60,13 @@
 === true include=src/.hidden/*,src/*/deep/*.ts exclude= ext= depth=-1
 /proj/src/.hidden/f.ts
 /proj/src/sub/deep/e.ts
-=== true include=src/ünï/äbc.ts,src/?/*.ts,src/*/*.ts exclude= ext= depth=-1
+=== true include=src/ünï/äbc.ts exclude= ext= depth=-1
+=== true include=src/?/*.ts exclude= ext= depth=-1
 /proj/src/é/x.ts
+=== true include=src/*/*.ts exclude= ext= depth=-1
 /proj/src/sub/d.ts
 /proj/src/Ünï/ÄBC.ts
+/proj/src/é/x.ts
 spec /proj/src/a.ts 0
 spec /proj/src/sub/d.ts 0
 spec /proj/SRC/A.TS -1
@@ -141,10 +144,14 @@ exclude /proj/lib/i.js -1
 === false include=src/.hidden/*,src/*/deep/*.ts exclude= ext= depth=-1
 /proj/src/.hidden/f.ts
 /proj/src/sub/deep/e.ts
-=== false include=src/ünï/äbc.ts,src/?/*.ts,src/*/*.ts exclude= ext= depth=-1
+=== false include=src/ünï/äbc.ts exclude= ext= depth=-1
+/proj/src/Ünï/ÄBC.ts
+=== false include=src/?/*.ts exclude= ext= depth=-1
+/proj/src/é/x.ts
+=== false include=src/*/*.ts exclude= ext= depth=-1
+/proj/src/sub/d.ts
 /proj/src/Ünï/ÄBC.ts
 /proj/src/é/x.ts
-/proj/src/sub/d.ts
 spec /proj/src/a.ts 0
 spec /proj/src/sub/d.ts 0
 spec /proj/SRC/A.TS 0

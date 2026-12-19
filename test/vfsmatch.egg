@@ -93,7 +93,9 @@ fn run(a: Allocator, io: Io, cs: tspath.CaseSensitivity) void {
     query(a, io, fs, [_]str{ "src/**" }[0..], none[0..0], none[0..0], unlimited)
     query(a, io, fs, none[0..0], [_]str{ "src/**/*.d.ts", "**/node_modules" }[0..], ts[0..], unlimited)
     query(a, io, fs, [_]str{ "src/.hidden/*", "src/*/deep/*.ts" }[0..], none[0..0], none[0..0], unlimited)
-    query(a, io, fs, [_]str{ "src/ünï/äbc.ts", "src/?/*.ts", "src/*/*.ts" }[0..], none[0..0], none[0..0], unlimited)
+    query(a, io, fs, [_]str{ "src/ünï/äbc.ts" }[0..], none[0..0], none[0..0], unlimited)
+    query(a, io, fs, [_]str{ "src/?/*.ts" }[0..], none[0..0], none[0..0], unlimited)
+    query(a, io, fs, [_]str{ "src/*/*.ts" }[0..], none[0..0], none[0..0], unlimited)
 
     const m = vfsmatch.new_spec_matcher(a, [_]str{ "src/**/*.ts", "lib/*.js" }[0..], "/proj", vfsmatch.USAGE_FILES, cs)
     defer m.free(a)

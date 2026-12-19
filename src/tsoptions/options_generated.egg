@@ -50,6 +50,7 @@ fn parse_compiler_options(a: Allocator, key: str, value: values.ValueId, store: 
     }
     if (key == "customConditions") {
         ph.set_string_list(a, &path_options.custom_conditions, store, value)
+        path_options.has_custom_conditions = true
         return true
     }
     if (key == "composite") {
@@ -195,6 +196,7 @@ fn parse_compiler_options(a: Allocator, key: str, value: values.ValueId, store: 
     }
     if (key == "moduleSuffixes") {
         ph.set_string_list(a, &path_options.module_suffixes, store, value)
+        path_options.has_module_suffixes = true
         return true
     }
     if (key == "moduleDetection" or key == "moduleDetectionKind") {

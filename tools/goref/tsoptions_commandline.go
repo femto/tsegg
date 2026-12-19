@@ -87,6 +87,7 @@ func main() {
 		{"--target", "null", "--jsx", "react-jsx", "--newLine", "LF", "--moduleDetection", "force"},
 		{"--customConditions", "browser,worker", "--moduleSuffixes", ".ios,,.native,"},
 		{"--lib"},
+		{"--customConditions", "--moduleSuffixes", ""},
 		{"--maxNodeModuleJsDepth", "9007199254740993"},
 		{"--maxNodeModuleJsDepth", "99999999999999999999"},
 		{"--maxNodeModuleJsDepth", "-1"},

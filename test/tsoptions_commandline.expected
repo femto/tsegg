@@ -105,6 +105,11 @@ raw lib = []
 TS6044: Compiler option 'lib' expects an argument.
 target=0 module=0 moduleResolution=0 jsx=0 newLine=0 moduleDetection=0 strict=unknown noEmit=unknown declaration=unknown outDir="" project="" locale="" maxNodeModuleJsDepth=nil
 lib=[] types=nil rootDirs=[] typeRoots=[] customConditions=nil moduleSuffixes=nil incremental=unknown
+=== --customConditions --moduleSuffixes 
+raw customConditions = []
+raw moduleSuffixes = []
+target=0 module=0 moduleResolution=0 jsx=0 newLine=0 moduleDetection=0 strict=unknown noEmit=unknown declaration=unknown outDir="" project="" locale="" maxNodeModuleJsDepth=nil
+lib=nil types=nil rootDirs=[] typeRoots=[] customConditions=[] moduleSuffixes=[] incremental=unknown
 === --maxNodeModuleJsDepth 9007199254740993
 raw maxNodeModuleJsDepth = 9007199254740993
 target=0 module=0 moduleResolution=0 jsx=0 newLine=0 moduleDetection=0 strict=unknown noEmit=unknown declaration=unknown outDir="" project="" locale="" maxNodeModuleJsDepth=9007199254740993

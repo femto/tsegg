@@ -435,7 +435,9 @@ const CompilerPathOptions = struct {
     has_types: bool
     types: Buf(Buf(u8))
     root_dirs: Buf(Buf(u8))
+    has_custom_conditions: bool
     custom_conditions: Buf(Buf(u8))
+    has_module_suffixes: bool
     module_suffixes: Buf(Buf(u8))
     paths: Buf(PathMappingEntry)
     has_lib: bool // lib: [] is not an omitted lib
@@ -518,7 +520,9 @@ fn empty_compiler_path_options() CompilerPathOptions {
         .has_types = false,
         .types = .empty,
         .root_dirs = .empty,
+        .has_custom_conditions = false,
         .custom_conditions = .empty,
+        .has_module_suffixes = false,
         .module_suffixes = .empty,
         .paths = .empty,
         .has_lib = false,

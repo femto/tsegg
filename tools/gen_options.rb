@@ -304,7 +304,7 @@ cases.each do |c|
   body = c.sub(/\A[^\n]*\n/, "").sub(/\tdefault:\n\t\treturn false\n\z/, "")
   if (field = PATH_LISTS[name])
     stmt = "ph.set_string_list(a, &path_options.#{field}, store, value)"
-    stmt += "\n        path_options.has_#{field} = true" if %w[type_roots types lib].include?(field)
+    stmt += "\n        path_options.has_#{field} = true" if %w[type_roots types lib custom_conditions module_suffixes].include?(field)
   elsif name == "paths"
     stmt = "ph.set_paths(a, &path_options.paths, store, value)"
   elsif name == "plugins"

@@ -170,6 +170,7 @@ fn parse_compiler_options(a: Allocator, key: str, value: values.ValueId, store: 
     }
     if (key == "lib") {
         ph.set_string_list(a, &path_options.lib, store, value)
+        path_options.has_lib = true
         return true
     }
     if (key == "libReplacement") {

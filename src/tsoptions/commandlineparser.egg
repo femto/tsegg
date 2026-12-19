@@ -192,10 +192,11 @@ const CommandLineParser = struct {
         switch (opt.kind) {
             clo.COMMAND_LINE_OPTION_TYPE_NUMBER => {
                 // !!! Make sure this parseInt matches JS parseInt
-                if (is_go_atoi(args[i])) {
-                    const num = @as(f64, jsnum_str.from_string(a, args[i]))
-                    if (num >= @as(f64, opt.min_value)) {
-                        p.set(a, opt.name, p.store.new_number(a, num))
+                const parsed = go_atoi(args[i])
+                if (parsed.ok) {
+                    const num = parsed.value
+                    if (num >= opt.min_value) {
+                        p.set(a, opt.name, p.store.new_integer(a, num))
                     } else {
                         p.error_(a, dg.OPTION_0_REQUIRES_VALUE_TO_BE_GREATER_THAN_1, [_]str{ opt.name, int_str(a, opt.min_value) }[0..])
                     }
@@ -385,22 +386,44 @@ fn int_str(a: Allocator, n: i64) str {
     return a.leak(buf)
 }
 
-// Whether Go's strconv.Atoi accepts s: an optional sign and decimal digits.
-fn is_go_atoi(s: str) bool {
+const AtoiResult = struct {
+    value: i64
+    ok: bool
+}
+
+// Go's strconv.Atoi: an optional sign and decimal digits, within int64.
+fn go_atoi(s: str) AtoiResult {
     var i: i64 = 0
+    var negative = false
     if (@len(s) > 0 and (s[0] == '+' or s[0] == '-')) {
+        negative = s[0] == '-'
         i = 1
     }
     if (i >= @len(s)) {
-        return false
+        return AtoiResult{ .value = 0, .ok = false }
     }
+    // Accumulate negatively so that the most negative int64 fits.
+    var n: i64 = 0
+    const min_div10: i64 = -922337203685477580
     while (i < @len(s)) {
-        if (s[i] < '0' or s[i] > '9') {
-            return false
+        const c = s[i]
+        if (c < '0' or c > '9') {
+            return AtoiResult{ .value = 0, .ok = false }
         }
+        const d = @as(i64, c - '0')
+        if (n < min_div10 or (n == min_div10 and d > 8)) {
+            return AtoiResult{ .value = 0, .ok = false }
+        }
+        n = n * 10 - d
         i = i + 1
     }
-    return true
+    if (!negative) {
+        if (n == -9223372036854775807 - 1) {
+            return AtoiResult{ .value = 0, .ok = false }
+        }
+        n = -n
+    }
+    return AtoiResult{ .value = n, .ok = true }
 }
 
 // Go uses golang.org/x/text/language.Parse; this accepts the same

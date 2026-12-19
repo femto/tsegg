@@ -1,6 +1,6 @@
 // Reference output for test/tsoptions_commandline.egg: tsoptions.ParseCommandLine
 // on each command line, printing the raw options, file names, errors and the
-// resulting compiler options that are set.
+// resulting values of the compiler options the cases set.
 package main
 
 import (
@@ -85,6 +85,11 @@ func main() {
 		{"@bad.rsp", "@missing.rsp"},
 		{"--outDir", "//server/share"},
 		{"--target", "null", "--jsx", "react-jsx", "--newLine", "LF", "--moduleDetection", "force"},
+		{"--customConditions", "browser,worker", "--moduleSuffixes", ".ios,,.native,"},
+		{"--lib"},
+		{"--maxNodeModuleJsDepth", "9007199254740993"},
+		{"--maxNodeModuleJsDepth", "99999999999999999999"},
+		{"--maxNodeModuleJsDepth", "-1"},
 	}
 	for _, args := range cases {
 		fmt.Printf("=== %s\n", strings.Join(args, " "))
@@ -102,8 +107,16 @@ func main() {
 		o := parsed.CompilerOptions()
 		fmt.Printf("target=%d module=%d moduleResolution=%d jsx=%d newLine=%d moduleDetection=%d strict=%s noEmit=%s declaration=%s outDir=%q project=%q locale=%q maxNodeModuleJsDepth=%v\n",
 			o.Target, o.Module, o.ModuleResolution, o.Jsx, o.NewLine, o.ModuleDetection, tristate(o.Strict), tristate(o.NoEmit), tristate(o.Declaration), o.OutDir, o.Project, o.Locale, depth(o.MaxNodeModuleJsDepth))
-		fmt.Printf("lib=%s types=%s rootDirs=%s typeRoots=%s\n", formatValue(o.Lib), formatValue(o.Types), dirs(o.RootDirs), dirs(o.TypeRoots))
+		fmt.Printf("lib=%s types=%s rootDirs=%s typeRoots=%s customConditions=%s moduleSuffixes=%s incremental=%s\n", strs(o.Lib), strs(o.Types), dirs(o.RootDirs), dirs(o.TypeRoots), strs(o.CustomConditions), strs(o.ModuleSuffixes), tristate(o.Incremental))
 	}
+}
+
+// A []string, or nil when it is unset.
+func strs(v []string) string {
+	if v == nil {
+		return "nil"
+	}
+	return formatValue(v)
 }
 
 func depth(p *int) string {

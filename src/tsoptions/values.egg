@@ -20,6 +20,8 @@ const Value = struct {
     kind: ValueKind
     boolean: bool
     number: f64
+    integer: i64 // a number parsed as a Go int keeps its exact value here
+    is_integer: bool
     string: str
     start: u32 // a list's items or an object's entries: ValueStore.items[start..start+len]
     len: u32
@@ -51,19 +53,24 @@ const ValueStore = struct {
     }
 
     fn new_null(inout self: ValueStore, a: Allocator) ValueId {
-        return self.add(a, Value{ .kind = VALUE_KIND_NULL, .boolean = false, .number = 0.0, .string = "", .start = 0, .len = 0 })
+        return self.add(a, Value{ .kind = VALUE_KIND_NULL, .boolean = false, .number = 0.0, .integer = 0, .is_integer = false, .string = "", .start = 0, .len = 0 })
     }
 
     fn new_boolean(inout self: ValueStore, a: Allocator, b: bool) ValueId {
-        return self.add(a, Value{ .kind = VALUE_KIND_BOOLEAN, .boolean = b, .number = 0.0, .string = "", .start = 0, .len = 0 })
+        return self.add(a, Value{ .kind = VALUE_KIND_BOOLEAN, .boolean = b, .number = 0.0, .integer = 0, .is_integer = false, .string = "", .start = 0, .len = 0 })
     }
 
     fn new_number(inout self: ValueStore, a: Allocator, n: f64) ValueId {
-        return self.add(a, Value{ .kind = VALUE_KIND_NUMBER, .boolean = false, .number = n, .string = "", .start = 0, .len = 0 })
+        return self.add(a, Value{ .kind = VALUE_KIND_NUMBER, .boolean = false, .number = n, .integer = 0, .is_integer = false, .string = "", .start = 0, .len = 0 })
+    }
+
+    // A Go int (from strconv.Atoi): exact, and a number like any other.
+    fn new_integer(inout self: ValueStore, a: Allocator, n: i64) ValueId {
+        return self.add(a, Value{ .kind = VALUE_KIND_NUMBER, .boolean = false, .number = @as(f64, n), .integer = n, .is_integer = true, .string = "", .start = 0, .len = 0 })
     }
 
     fn new_string(inout self: ValueStore, a: Allocator, s: str) ValueId {
-        return self.add(a, Value{ .kind = VALUE_KIND_STRING, .boolean = false, .number = 0.0, .string = s, .start = 0, .len = 0 })
+        return self.add(a, Value{ .kind = VALUE_KIND_STRING, .boolean = false, .number = 0.0, .integer = 0, .is_integer = false, .string = s, .start = 0, .len = 0 })
     }
 
     fn new_list(inout self: ValueStore, a: Allocator, items: []ValueId) ValueId {
@@ -72,7 +79,7 @@ const ValueStore = struct {
             a.push(&self.items, it)
             a.push(&self.keys, "")
         }
-        return self.add(a, Value{ .kind = VALUE_KIND_LIST, .boolean = false, .number = 0.0, .string = "", .start = start, .len = @as(u32, @len(items)) })
+        return self.add(a, Value{ .kind = VALUE_KIND_LIST, .boolean = false, .number = 0.0, .integer = 0, .is_integer = false, .string = "", .start = start, .len = @as(u32, @len(items)) })
     }
 
     fn new_object(inout self: ValueStore, a: Allocator, keys: []str, items: []ValueId) ValueId {
@@ -83,7 +90,7 @@ const ValueStore = struct {
             a.push(&self.keys, keys[i])
             i = i + 1
         }
-        return self.add(a, Value{ .kind = VALUE_KIND_OBJECT, .boolean = false, .number = 0.0, .string = "", .start = start, .len = @as(u32, @len(items)) })
+        return self.add(a, Value{ .kind = VALUE_KIND_OBJECT, .boolean = false, .number = 0.0, .integer = 0, .is_integer = false, .string = "", .start = start, .len = @as(u32, @len(items)) })
     }
 
     // The items of a list or the values of an object.
@@ -114,7 +121,7 @@ const ValueStore = struct {
 fn new_value_store(a: Allocator) ValueStore {
     var s = ValueStore{ .values = .empty, .items = .empty, .keys = .empty }
     // Id 0 is none.
-    a.push(&s.values, Value{ .kind = VALUE_KIND_NULL, .boolean = false, .number = 0.0, .string = "", .start = 0, .len = 0 })
+    a.push(&s.values, Value{ .kind = VALUE_KIND_NULL, .boolean = false, .number = 0.0, .integer = 0, .is_integer = false, .string = "", .start = 0, .len = 0 })
     return s
 }
 

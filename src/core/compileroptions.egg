@@ -438,6 +438,7 @@ const CompilerPathOptions = struct {
     custom_conditions: Buf(Buf(u8))
     module_suffixes: Buf(Buf(u8))
     paths: Buf(PathMappingEntry)
+    has_lib: bool // lib: [] is not an omitted lib
     lib: Buf(Buf(u8))
     plugins: Buf(Buf(u8)) // the plugin names (Go: Plugins), parsed only to report them
 
@@ -520,6 +521,7 @@ fn empty_compiler_path_options() CompilerPathOptions {
         .custom_conditions = .empty,
         .module_suffixes = .empty,
         .paths = .empty,
+        .has_lib = false,
         .lib = .empty,
         .plugins = .empty,
     }

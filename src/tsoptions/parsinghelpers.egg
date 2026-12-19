@@ -32,7 +32,8 @@ fn parse_string(store: values.ValueStore, value: values.ValueId) str {
 // Go returns *int; -1 is nil here.
 fn parse_number(store: values.ValueStore, value: values.ValueId) i64 {
     if (value != values.VALUE_ID_NONE and store.kind(value) == values.VALUE_KIND_NUMBER) {
-        return @as(i64, store.get(value).number)
+        const v = store.get(value)
+        return if (v.is_integer) v.integer else @as(i64, v.number)
     }
     return -1
 }

@@ -34,7 +34,13 @@ fn append_value(a: Allocator, inout out: Buf(u8), store: values.ValueStore, id: 
     switch (v.kind) {
         values.VALUE_KIND_NULL => { a.append_str(&out, "null") }
         values.VALUE_KIND_BOOLEAN => { a.append_str(&out, if (v.boolean) "true" else "false") }
-        values.VALUE_KIND_NUMBER => { append_number(a, &out, v.number) }
+        values.VALUE_KIND_NUMBER => {
+            if (v.is_integer) {
+                a.append_int(&out, v.integer)
+            } else {
+                append_number(a, &out, v.number)
+            }
+        }
         values.VALUE_KIND_STRING => { append_quoted(a, &out, v.string) }
         values.VALUE_KIND_LIST => {
             a.push(&out, '[')
@@ -78,6 +84,15 @@ fn append_list(a: Allocator, inout out: Buf(u8), items: []Buf(u8)) void {
         i = i + 1
     }
     a.push(&out, ']')
+}
+
+// A list, or nil when it is unset.
+fn append_set_list(a: Allocator, inout out: Buf(u8), is_set: bool, items: []Buf(u8)) void {
+    if (!is_set) {
+        a.append_str(&out, "nil")
+        return
+    }
+    append_list(a, &out, items)
 }
 
 fn tri(t: tristate.Tristate) str {
@@ -157,19 +172,25 @@ fn run(a: Allocator, io: Io, fs: vfs.MemFS, args: []str) void {
     if (o.max_node_module_js_depth < 0) {
         a.append_str(&line, "nil")
     } else {
-        append_number(a, &line, @as(f64, o.max_node_module_js_depth))
+        a.append_int(&line, o.max_node_module_js_depth)
     }
     io.print(line)
     var line2: Buf(u8) = .empty
     defer a.free(line2)
     a.append_str(&line2, "lib=")
-    append_list(a, &line2, parsed.path_options.lib[0..])
+    append_set_list(a, &line2, parsed.path_options.has_lib, parsed.path_options.lib[0..])
     a.append_str(&line2, " types=")
-    append_list(a, &line2, parsed.path_options.types[0..])
+    append_set_list(a, &line2, parsed.path_options.has_types, parsed.path_options.types[0..])
     a.append_str(&line2, " rootDirs=")
     append_list(a, &line2, parsed.path_options.root_dirs[0..])
     a.append_str(&line2, " typeRoots=")
     append_list(a, &line2, parsed.path_options.type_roots[0..])
+    a.append_str(&line2, " customConditions=")
+    append_set_list(a, &line2, @len(parsed.path_options.custom_conditions) > 0, parsed.path_options.custom_conditions[0..])
+    a.append_str(&line2, " moduleSuffixes=")
+    append_set_list(a, &line2, @len(parsed.path_options.module_suffixes) > 0, parsed.path_options.module_suffixes[0..])
+    a.append_str(&line2, " incremental=")
+    a.append_str(&line2, tri(o.incremental))
     io.print(line2)
 }
 
@@ -196,4 +217,9 @@ fn main(a: Allocator, io: Io) void {
     run(a, io, fs, [_]str{ "@bad.rsp", "@missing.rsp" }[0..])
     run(a, io, fs, [_]str{ "--outDir", "//server/share" }[0..])
     run(a, io, fs, [_]str{ "--target", "null", "--jsx", "react-jsx", "--newLine", "LF", "--moduleDetection", "force" }[0..])
+    run(a, io, fs, [_]str{ "--customConditions", "browser,worker", "--moduleSuffixes", ".ios,,.native," }[0..])
+    run(a, io, fs, [_]str{ "--lib" }[0..])
+    run(a, io, fs, [_]str{ "--maxNodeModuleJsDepth", "9007199254740993" }[0..])
+    run(a, io, fs, [_]str{ "--maxNodeModuleJsDepth", "99999999999999999999" }[0..])
+    run(a, io, fs, [_]str{ "--maxNodeModuleJsDepth", "-1" }[0..])
 }

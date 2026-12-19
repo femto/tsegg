@@ -11,6 +11,7 @@ const co = @import("../core/compileroptions.egg")
 const mk = @import("../core/modulekind.egg")
 const st = @import("../core/scripttarget.egg")
 const dg = @import("../diagnostics/diagnostics_generated.egg")
+const statics = @import("../statics.egg")
 
 fn common_options_with_build_list(a: Allocator) Buf(clo.CommandLineOption) {
     var b: Buf(clo.CommandLineOption) = .empty
@@ -183,6 +184,8 @@ fn command_line_option_elements_list(a: Allocator) Buf(clo.CommandLineOption) {
 }
 
 const COMMAND_LINE_OPTION_ELEMENTS = comptime command_line_option_elements_list(@comptimeAllocator())
+
+const COMMAND_LINE_OPTION_ELEMENT_KEYS = comptime statics.strs(@comptimeAllocator(), [_]str{ "lib", "rootDirs", "typeRoots", "types", "moduleSuffixes", "customConditions", "plugins", "references", "contentMappers", "files", "include", "exclude", "extends", "libFiles" }[0..])
 
 fn options_for_build_list(a: Allocator) Buf(clo.CommandLineOption) {
     var b: Buf(clo.CommandLineOption) = .empty

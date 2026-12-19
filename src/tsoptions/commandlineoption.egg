@@ -128,10 +128,11 @@ const CommandLineOption = struct {
     }
 }
 
+// The element option of the list option named name (Go: commandLineOptionElements[name]).
 fn find_element_option(name: str) i64 {
     var i: i64 = 0
-    while (i < @len(decls.COMMAND_LINE_OPTION_ELEMENTS)) {
-        if (decls.COMMAND_LINE_OPTION_ELEMENTS[i].name == name) {
+    while (i < @len(decls.COMMAND_LINE_OPTION_ELEMENT_KEYS)) {
+        if (decls.COMMAND_LINE_OPTION_ELEMENT_KEYS[i] == name) {
             return i
         }
         i = i + 1

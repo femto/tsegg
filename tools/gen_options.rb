@@ -41,8 +41,9 @@ def option_literals(body)
   opts = []
   cur = nil
   body.each_line do |line|
-    if line =~ /\A\t(?:"[^"]*": )?\{\s*\z/
+    if line =~ /\A\t(?:"([^"]*)": )?\{\s*\z/
       cur = {}
+      cur[:key] = $1 if $1
     elsif line =~ /\A\t\},?\s*\z/
       opts << cur
       cur = nil
@@ -72,7 +73,7 @@ def option_literal(o)
   known = %w[Name ShortName Kind PathKind IsFilePath IsTSConfigOnly IsCommandLineOnly Description
              DefaultValueDescription ShowInSimplifiedHelpView Category extraValidation minValue
              listPreserveFalsyValues]
-  (o.keys - known).each { |k| abort "gen_options: unknown field #{k}" }
+  (o.keys - known - [:key]).each { |k| abort "gen_options: unknown field #{k}" }
   dv_kind = "clo.DEFAULT_VALUE_NONE"
   dv_bool = "false"
   dv_message = "0"
@@ -170,6 +171,7 @@ out = +<<~HEAD
   const mk = @import("../core/modulekind.egg")
   const st = @import("../core/scripttarget.egg")
   const dg = @import("../diagnostics/diagnostics_generated.egg")
+  const statics = @import("../statics.egg")
 
 HEAD
 
@@ -177,6 +179,10 @@ option_list(out, "common_options_with_build_list", "COMMON_OPTIONS_WITH_BUILD", 
 option_list(out, "options_for_compiler_list", "OPTIONS_FOR_COMPILER", var_block("optionsForCompiler"))
 option_list(out, "type_acquisition_decls_list", "TYPE_ACQUISITION_DECLS", var_block("typeAcquisitionDecls"))
 option_list(out, "command_line_option_elements_list", "COMMAND_LINE_OPTION_ELEMENTS", var_block("commandLineOptionElements"))
+# The names of the list options the elements belong to (the Go map's keys),
+# which differ from the elements' own names for customConditions and plugins.
+element_keys = option_literals(var_block("commandLineOptionElements")).map { |o| egg_str(o.fetch(:key)) }
+out << "const COMMAND_LINE_OPTION_ELEMENT_KEYS = comptime statics.strs(@comptimeAllocator(), [_]str{ #{element_keys.join(", ")} }[0..])\n\n"
 option_list(out, "options_for_build_list", "OPTIONS_FOR_BUILD", var_block("OptionsForBuild"))
 
 # TscBuildOption is a single literal.
@@ -298,7 +304,7 @@ cases.each do |c|
   body = c.sub(/\A[^\n]*\n/, "").sub(/\tdefault:\n\t\treturn false\n\z/, "")
   if (field = PATH_LISTS[name])
     stmt = "ph.set_string_list(a, &path_options.#{field}, store, value)"
-    stmt += "\n        path_options.has_#{field} = true" if %w[type_roots types].include?(field)
+    stmt += "\n        path_options.has_#{field} = true" if %w[type_roots types lib].include?(field)
   elsif name == "paths"
     stmt = "ph.set_paths(a, &path_options.paths, store, value)"
   elsif name == "plugins"

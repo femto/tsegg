@@ -1,0 +1,86 @@
+=== /p1/tsconfig.json
+file /p1/src/a.ts
+file /p1/src/b.tsx
+file /p1/src/c.d.ts
+target=7 module=199 strict=true noEmit=unknown declaration=unknown allowJs=unknown skipLibCheck=unknown outDir="/p1/dist" rootDir="" maxNodeModuleJsDepth=nil
+lib=["lib.es2020.d.ts", "lib.dom.d.ts"] typeRoots=nil paths={} pathsBasePath="" configFilePath="/p1/tsconfig.json" compileOnSave=false
+=== /p2/tsconfig.json
+TS5025 /p2/tsconfig.json(29,37): Unknown compiler option 'strcit'. Did you mean 'strict'?
+TS5024 /p2/tsconfig.json(59,60): Compiler option 'target' requires a value of type enum.
+TS6046 /p2/tsconfig.json(76,83): Argument for '--module' option must be: 'commonjs', 'es6', 'es2015', 'es2020', 'es2022', 'esnext', 'node16', 'node18', 'node20', 'nodenext', 'preserve'.
+TS5024 /p2/tsconfig.json(119,124): Compiler option 'noEmit' requires a value of type boolean.
+TS6046 /p2/tsconfig.json(148,154): Argument for '--lib' option must be: 'es5', 'es6', 'es2015', 'es7', 'es2016', 'es2017', 'es2018', 'es2019', 'es2020', 'es2021', 'es2022', 'es2023', 'es2024', 'es2025', 'es2026', 'esnext', 'dom', 'dom.iterable', 'dom.asynciterable', 'webworker', 'webworker.importscripts', 'webworker.iterable', 'webworker.asynciterable', 'scripthost', 'es2015.core', 'es2015.collection', 'es2015.generator', 'es2015.iterable', 'es2015.promise', 'es2015.proxy', 'es2015.reflect', 'es2015.symbol', 'es2015.symbol.wellknown', 'es2016.array.include', 'es2016.intl', 'es2017.arraybuffer', 'es2017.date', 'es2017.object', 'es2017.sharedmemory', 'es2017.string', 'es2017.intl', 'es2017.typedarrays', 'es2018.asyncgenerator', 'es2018.asynciterable', 'es2018.intl', 'es2018.promise', 'es2018.regexp', 'es2019.array', 'es2019.object', 'es2019.string', 'es2019.symbol', 'es2019.intl', 'es2020.bigint', 'es2020.date', 'es2020.promise', 'es2020.sharedmemory', 'es2020.string', 'es2020.symbol.wellknown', 'es2020.intl', 'es2020.number', 'es2021.promise', 'es2021.string', 'es2021.weakref', 'es2021.intl', 'es2022.array', 'es2022.error', 'es2022.intl', 'es2022.object', 'es2022.string', 'es2022.regexp', 'es2023.array', 'es2023.collection', 'es2023.intl', 'es2024.arraybuffer', 'es2024.collection', 'es2024.object', 'es2024.promise', 'es2024.regexp', 'es2024.sharedmemory', 'es2024.string', 'es2025.collection', 'es2025.float16', 'es2025.intl', 'es2025.iterator', 'es2025.promise', 'es2025.regexp', 'es2026.array', 'es2026.collection', 'es2026.error', 'es2026.iterator', 'es2026.json', 'es2026.math', 'es2026.typedarrays', 'esnext.asynciterable', 'esnext.symbol', 'esnext.bigint', 'esnext.weakref', 'esnext.object', 'esnext.regexp', 'esnext.string', 'esnext.float16', 'esnext.array', 'esnext.collection', 'esnext.error', 'esnext.typedarrays', 'esnext.iterator', 'esnext.promise', 'esnext.date', 'esnext.decorators', 'esnext.disposable', 'esnext.intl', 'esnext.modulesource', 'esnext.sharedmemory', 'esnext.temporal', 'decorators', 'decorators.legacy'.
+TS6266 /p2/tsconfig.json(161,167): Option 'help' can only be specified on command line.
+TS5025 /p2/tsconfig.json(179,187): Unknown compiler option 'Strict'. Did you mean 'strict'?
+TS6114 /p2/tsconfig.json(219,229): Unknown option 'excludes'. Did you mean 'exclude'?
+TS17018 /p2/tsconfig.json(261,269): Unknown type acquisition option 'enabel'. Did you mean 'enable'?
+file /p2/a.ts
+target=0 module=0 strict=unknown noEmit=unknown declaration=unknown allowJs=unknown skipLibCheck=unknown outDir="" rootDir="" maxNodeModuleJsDepth=nil
+lib=["lib.es2020.d.ts"] typeRoots=nil paths={} pathsBasePath="" configFilePath="/p2/tsconfig.json" compileOnSave=true
+=== /p3/tsconfig.json
+file /p3/src2/x.ts
+file /p3/src2/y.ts
+target=9 module=1 strict=false noEmit=true declaration=true allowJs=unknown skipLibCheck=unknown outDir="/p3/out" rootDir="" maxNodeModuleJsDepth=nil
+lib=nil typeRoots=nil paths={} pathsBasePath="" configFilePath="/p3/tsconfig.json" compileOnSave=true
+=== /p4/tsconfig.json
+TS18000: Circularity detected while resolving configuration: {0}
+file /p4/m.ts
+target=0 module=0 strict=unknown noEmit=unknown declaration=unknown allowJs=unknown skipLibCheck=unknown outDir="" rootDir="" maxNodeModuleJsDepth=nil
+lib=nil typeRoots=nil paths={} pathsBasePath="" configFilePath="/p4/tsconfig.json" compileOnSave=false
+=== /p5/tsconfig.json
+TS5024 /p5/tsconfig.json(147,152): Compiler option 'references' requires a value of type object.
+TS5024 /p5/tsconfig.json(74,75): Compiler option 'reference.path' requires a value of type string.
+TS18051 /p5/tsconfig.json(93,95): Compiler option 'reference.path' cannot be given an empty string.
+TS5024 /p5/tsconfig.json(134,139): Compiler option 'reference.circular' requires a value of type boolean.
+reference /p1
+reference /p3
+target=0 module=0 strict=unknown noEmit=unknown declaration=unknown allowJs=unknown skipLibCheck=unknown outDir="" rootDir="" maxNodeModuleJsDepth=nil
+lib=nil typeRoots=nil paths={} pathsBasePath="" configFilePath="/p5/tsconfig.json" compileOnSave=false
+=== /p6/tsconfig.json
+TS18002 /p6/tsconfig.json(13,15): The 'files' list in config file '/p6/tsconfig.json' is empty.
+target=0 module=0 strict=unknown noEmit=unknown declaration=unknown allowJs=unknown skipLibCheck=unknown outDir="" rootDir="" maxNodeModuleJsDepth=nil
+lib=nil typeRoots=nil paths={} pathsBasePath="" configFilePath="/p6/tsconfig.json" compileOnSave=false
+=== /p7/tsconfig.json
+TS5010 /p7/tsconfig.json(16,24): File specification cannot end in a recursive directory wildcard ('**'): 'src/**'.
+TS5065 /p7/tsconfig.json(26,39): File specification cannot contain a parent directory ('..') that appears after a recursive directory wildcard ('**'): 'src/**/../x'.
+TS18003: No inputs were found in config file '/p7/tsconfig.json'. Specified 'include' paths were '["src/**","src/**/../x","nothing/*.ts"]' and 'exclude' paths were '["<b>"]'.
+target=0 module=0 strict=unknown noEmit=unknown declaration=unknown allowJs=unknown skipLibCheck=unknown outDir="" rootDir="" maxNodeModuleJsDepth=nil
+lib=nil typeRoots=nil paths={} pathsBasePath="" configFilePath="/p7/tsconfig.json" compileOnSave=false
+=== /p8/tsconfig.json
+file /p8/main.ts
+file /p8/extra/e.ts
+file /p8/lib/a.ts
+file /p8/lib/b.d.ts
+file /p8/lib/b.js
+file /p8/lib/c.tsx
+file /p8/data/d.json
+target=0 module=0 strict=unknown noEmit=unknown declaration=unknown allowJs=true skipLibCheck=unknown outDir="" rootDir="" maxNodeModuleJsDepth=nil
+lib=nil typeRoots=nil paths={} pathsBasePath="" configFilePath="/p8/tsconfig.json" compileOnSave=false
+=== /p9/tsconfig.json
+file /p9/src/i.ts
+target=0 module=0 strict=unknown noEmit=unknown declaration=unknown allowJs=unknown skipLibCheck=unknown outDir="/p9/dist" rootDir="/p9/src" maxNodeModuleJsDepth=nil
+lib=nil typeRoots=["/p9/types", "/p9/types"] paths={"@app/*": ["/p9/src/app/*", "./vendor/*"]} pathsBasePath="/p9" configFilePath="/p9/tsconfig.json" compileOnSave=false
+=== /p10/tsconfig.json
+TS6053 /p10/tsconfig.json(14,25): File './missing' not found.
+TS18051 /p10/tsconfig.json(50,52): Compiler option 'extends' cannot be given an empty string.
+file /p10/a.ts
+file /p1/src/a.ts
+file /p1/src/b.tsx
+file /p1/src/c.d.ts
+target=7 module=199 strict=true noEmit=unknown declaration=unknown allowJs=unknown skipLibCheck=unknown outDir="/p1/dist" rootDir="" maxNodeModuleJsDepth=nil
+lib=["lib.es2020.d.ts", "lib.dom.d.ts"] typeRoots=nil paths={} pathsBasePath="" configFilePath="/p10/tsconfig.json" compileOnSave=false
+=== /p11/tsconfig.json
+file /p11/a.ts
+target=0 module=0 strict=true noEmit=unknown declaration=unknown allowJs=unknown skipLibCheck=unknown outDir="" rootDir="" maxNodeModuleJsDepth=nil
+lib=nil typeRoots=nil paths={} pathsBasePath="" configFilePath="/p11/tsconfig.json" compileOnSave=false
+=== /p12/tsconfig.json
+TS18003: No inputs were found in config file '/p12/tsconfig.json'. Specified 'include' paths were '[]' and 'exclude' paths were '[]'.
+target=0 module=0 strict=true noEmit=unknown declaration=unknown allowJs=unknown skipLibCheck=unknown outDir="" rootDir="" maxNodeModuleJsDepth=nil
+lib=nil typeRoots=nil paths={} pathsBasePath="" configFilePath="/p12/tsconfig.json" compileOnSave=false
+=== /p13/jsconfig.json
+file /p13/a.js
+file /p13/b.ts
+target=0 module=0 strict=unknown noEmit=false declaration=unknown allowJs=true skipLibCheck=true outDir="" rootDir="" maxNodeModuleJsDepth=2
+lib=nil typeRoots=nil paths={} pathsBasePath="" configFilePath="/p13/jsconfig.json" compileOnSave=false
+=== /nope/tsconfig.json
+TS5083: Cannot read file '/nope/tsconfig.json'.

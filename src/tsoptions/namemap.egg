@@ -143,3 +143,7 @@ fn get_spelling_suggestion(a: Allocator, list: OptionList, name: str) str {
     }
     return spelling.get_spelling_suggestion_for_strings(a, name, names[0..])
 }
+
+fn spelling_suggestion_for(a: Allocator, name: str, names: []str) str {
+    return spelling.get_spelling_suggestion_for_strings(a, name, names)
+}

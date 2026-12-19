@@ -1,0 +1,1697 @@
+// Port of tsc/internal/tsoptions/tsconfigparsing.go: reading tsconfig.json
+// (JSON to option values with their diagnostics, `extends`, `files`,
+// `include`, `exclude` and `references`) into a ParsedConfig.
+//
+// Go merges the CompilerOptions of extended configs field by field
+// (mergeCompilerOptionFields); the port keeps each config's converted option
+// values in an OptionMap and merges by setting them in order (extended
+// configs, the config, then the command line), an explicit null clearing a
+// key, and makes CompilerOptions from the result. Content mappers and
+// package-name `extends` (module.ResolveConfig) are not ported yet.
+uses alloc
+
+const ast = @import("../ast/ast_generated.egg")
+const diag = @import("../ast/diagnostic.egg")
+const kind_gen = @import("../ast/kind_generated.egg")
+const po = @import("../ast/parseoptions.egg")
+const co = @import("../core/compileroptions.egg")
+const core_text = @import("../core/text.egg")
+const sk = @import("../core/scriptkind.egg")
+const diagnostics = @import("../diagnostics/diagnostics.egg")
+const dg = @import("../diagnostics/diagnostics_generated.egg")
+const strings = @import("../go/strings.egg")
+const jsnum = @import("../jsnum/jsnum.egg")
+const jsnum_str = @import("../jsnum/string.egg")
+const parser = @import("../parser/parser.egg")
+const tokens = @import("../scanner/tokens.egg")
+const ext = @import("../tspath/extension.egg")
+const tspath = @import("../tspath/path.egg")
+const rp = @import("../tspath/rooted_path.egg")
+const vfs = @import("../vfs/vfs.egg")
+const vfsmatch = @import("../vfs/vfsmatch.egg")
+const values = @import("values.egg")
+const clo = @import("commandlineoption.egg")
+const decls = @import("declarations_generated.egg")
+const namemap = @import("namemap.egg")
+const ph = @import("parsinghelpers.egg")
+const clp = @import("commandlineparser.egg")
+
+const CONFIG_DIR_TEMPLATE = "${configDir}"
+const DEFAULT_INCLUDE_SPEC = "**/*"
+
+// Which element options an object option has (Go: ElementOptions).
+const OptionScope = distinct u8
+
+const SCOPE_NONE: OptionScope = 0
+const SCOPE_ROOT: OptionScope = 1 // tsconfigRootOptionsMap
+const SCOPE_COMPILER: OptionScope = 2 // CommandLineCompilerOptionsMap
+const SCOPE_TYPE_ACQUISITION: OptionScope = 3 // typeAcquisitionDeclaration's
+
+// Go's *CommandLineOption as conversion passes it around: present is false for nil.
+const OptionRef = struct {
+    present: bool
+    decl: clo.CommandLineOption
+    elements: OptionScope
+}
+
+fn no_option() OptionRef {
+    return OptionRef{ .present = false, .decl = plain_option("", clo.COMMAND_LINE_OPTION_TYPE_STRING), .elements = SCOPE_NONE }
+}
+
+fn plain_option(name: str, kind: clo.CommandLineOptionKind) clo.CommandLineOption {
+    return clo.CommandLineOption{
+        .name = name, .short_name = "", .kind = kind, .path_kind = clo.COMMAND_LINE_OPTION_PATH_KIND_NONE,
+        .is_file_path = false, .is_tsconfig_only = false, .is_command_line_only = false, .description = 0,
+        .default_value_kind = clo.DEFAULT_VALUE_NONE, .default_value_boolean = false, .default_value_message = 0,
+        .default_value_number = 0, .default_value_string = "", .show_in_simplified_help_view = false, .category = 0,
+        .extra_validation = clo.EXTRA_VALIDATION_NONE, .min_value = 0, .list_preserve_falsy_values = false,
+    }
+}
+
+fn option_ref(decl: clo.CommandLineOption, elements: OptionScope) OptionRef {
+    return OptionRef{ .present = true, .decl = decl, .elements = elements }
+}
+
+// tsconfigRootOptionsMap.
+fn root_options() OptionRef {
+    return option_ref(plain_option("undefined", clo.COMMAND_LINE_OPTION_TYPE_OBJECT), SCOPE_ROOT)
+}
+
+fn is_extends(o: OptionRef) bool {
+    return o.present and o.elements == SCOPE_NONE and o.decl.name == "extends" and o.decl.kind == clo.COMMAND_LINE_OPTION_TYPE_LIST_OR_ELEMENT
+}
+
+// ElementOptions.Get(name) of an object option, where only the declared
+// name itself (not another casing) counts, as convertObjectLiteralExpressionToJson has it.
+fn element_option(scope: OptionScope, name: str) OptionRef {
+    switch (scope) {
+        SCOPE_ROOT => {
+            if (name == "compilerOptions") {
+                return option_ref(plain_option("compilerOptions", clo.COMMAND_LINE_OPTION_TYPE_OBJECT), SCOPE_COMPILER)
+            }
+            if (name == "typeAcquisition") {
+                return option_ref(plain_option("typeAcquisition", clo.COMMAND_LINE_OPTION_TYPE_OBJECT), SCOPE_TYPE_ACQUISITION)
+            }
+            if (name == "extends") {
+                var e = plain_option("extends", clo.COMMAND_LINE_OPTION_TYPE_LIST_OR_ELEMENT)
+                e.category = dg.FILE_MANAGEMENT
+                return option_ref(e, SCOPE_NONE)
+            }
+            if (name == "references" or name == "contentMappers" or name == "files" or name == "include" or name == "exclude") {
+                return option_ref(plain_option(name, clo.COMMAND_LINE_OPTION_TYPE_LIST), SCOPE_NONE)
+            }
+            if (name == "compileOnSave") {
+                return option_ref(plain_option("compileOnSave", clo.COMMAND_LINE_OPTION_TYPE_BOOLEAN), SCOPE_NONE)
+            }
+        }
+        SCOPE_COMPILER => {
+            const i = namemap.compiler_option_index(name)
+            if (i >= 0 and namemap.compiler_option(i).name == name) {
+                return option_ref(namemap.compiler_option(i), SCOPE_NONE)
+            }
+        }
+        SCOPE_TYPE_ACQUISITION => {
+            for (decls.TYPE_ACQUISITION_DECLS) |o| {
+                if (o.name == name) {
+                    return option_ref(o, SCOPE_NONE)
+                }
+            }
+        }
+        else => {}
+    }
+    return no_option()
+}
+
+// The option an element of scope is suggested for, for a "did you mean"
+// (Go: ElementOptions.Get, then GetSpellingSuggestion); "" if none.
+fn suggested_option_name(a: Allocator, scope: OptionScope, key: str) str {
+    if (scope == SCOPE_COMPILER) {
+        const i = namemap.compiler_option_index(key)
+        if (i >= 0) {
+            return namemap.compiler_option(i).name
+        }
+        return namemap.get_spelling_suggestion(a, namemap.OPTION_LIST_COMPILER, key)
+    }
+    if (scope == SCOPE_TYPE_ACQUISITION) {
+        var names: Buf(str) = .empty
+        defer a.free(names)
+        for (decls.TYPE_ACQUISITION_DECLS) |o| {
+            if (namemap.ascii_equal_fold(o.name, key) and (o.name == key or namemap.is_lower(key))) {
+                return o.name
+            }
+            a.push(&names, o.name)
+        }
+        return spelling_for(a, key, names[0..])
+    }
+    return ""
+}
+
+fn spelling_for(a: Allocator, key: str, names: []str) str {
+    return namemap.spelling_suggestion_for(a, key, names)
+}
+
+fn extra_key_diagnostic(scope: OptionScope) diagnostics.Message {
+    if (scope == SCOPE_COMPILER) {
+        return dg.UNKNOWN_COMPILER_OPTION_0
+    }
+    if (scope == SCOPE_TYPE_ACQUISITION) {
+        return dg.UNKNOWN_TYPE_ACQUISITION_OPTION_0
+    }
+    return 0
+}
+
+fn extra_key_did_you_mean_diagnostic(scope: OptionScope) diagnostics.Message {
+    if (scope == SCOPE_COMPILER) {
+        return dg.UNKNOWN_COMPILER_OPTION_0_DID_YOU_MEAN_1
+    }
+    return dg.UNKNOWN_TYPE_ACQUISITION_OPTION_0_DID_YOU_MEAN_1
+}
+
+// A config read from a file (Go: parsedTsconfig): its raw object, its own
+// converted options, and the configs it extends.
+const ParsedTsconfig = struct {
+    raw: values.ValueId
+    options: values.OptionMap
+    paths_base_path: str
+    extended_config_paths: Buf(Buf(u8))
+    source_file: ast.NodeId // NODE_ID_NONE for a config given as JSON
+
+    fn free(sink self: ParsedTsconfig, a: Allocator) void {
+        self.options.free(a)
+        a.free(self.extended_config_paths)
+    }
+}
+
+// What GetParsedCommandLineOfConfigFile gives.
+const ParsedConfig = struct {
+    options: co.CompilerOptions
+    path_options: co.CompilerPathOptions
+    file_names: Buf(Buf(u8))
+    literal_file_names_len: i64
+    project_references: Buf(Buf(u8))
+    raw: values.ValueId
+    store: values.ValueStore
+    factory: ast.AstStore
+    diags: diag.DiagnosticStore
+    errors: Buf(diag.DiagnosticId)
+    config_file: ast.NodeId
+    compile_on_save: bool
+
+    fn free(sink self: ParsedConfig, a: Allocator) void {
+        self.path_options.free(a)
+        a.free(self.file_names)
+        a.free(self.project_references)
+        self.store.free(a)
+        self.factory.free(a)
+        self.diags.free(a)
+        a.free(self.errors)
+    }
+}
+
+const ConfigParser = struct {
+    factory: ast.AstStore
+    diags: diag.DiagnosticStore
+    store: values.ValueStore
+    errors: Buf(diag.DiagnosticId)
+    case_sensitivity: tspath.CaseSensitivity
+
+    fn free(sink p: ConfigParser, a: Allocator) void {
+        p.factory.free(a)
+        p.diags.free(a)
+        p.store.free(a)
+        a.free(p.errors)
+    }
+
+    fn compiler_error(inout p: ConfigParser, a: Allocator, message: diagnostics.Message, args: []str) void {
+        a.push(&p.errors, diag.new_compiler_diagnostic(&p.diags, a, message, args))
+    }
+
+    // ast.NewDiagnostic(sourceFile, node.Loc, ...): at the node's full range.
+    fn error_at_loc(inout p: ConfigParser, a: Allocator, file: ast.NodeId, node: ast.NodeId, message: diagnostics.Message, args: []str) void {
+        a.push(&p.errors, diag.new_diagnostic(&p.diags, a, file, p.factory.loc(node), message, args))
+    }
+
+    // CreateDiagnosticForNodeInSourceFileOrCompilerDiagnostic: at the node's
+    // range without its leading trivia, or a compiler diagnostic.
+    fn error_at_node(inout p: ConfigParser, a: Allocator, file: ast.NodeId, node: ast.NodeId, message: diagnostics.Message, args: []str) void {
+        if (file == ast.NODE_ID_NONE or node == ast.NODE_ID_NONE) {
+            p.compiler_error(a, message, args)
+            return
+        }
+        const text = p.factory.source_file(file).text
+        const start = tokens.skip_trivia(text, p.factory.pos(node))
+        a.push(&p.errors, diag.new_diagnostic(&p.diags, a, file, core_text.new_text_range(start, p.factory.end(node)), message, args))
+    }
+
+    fn parse_json_file(inout p: ConfigParser, a: Allocator, file_name: str, text: str) ast.NodeId {
+        const opts = po.SourceFileParseOptions{
+            .file_name = @as(rp.RootedFilePath, file_name),
+            .path_key = "",
+            .external_module_indicator_options = po.ExternalModuleIndicatorOptions{ .jsx = false, .force = false },
+        }
+        const factory = @replace(&p.factory, ast.new_ast_store(a))
+        const diags = @replace(&p.diags, diag.new_diagnostic_store(a))
+        const pr = parser.parse_source_file(a, factory, diags, opts, text, sk.SCRIPT_KIND_JSON)
+        const empty_factory = @replace(&p.factory, pr.factory)
+        empty_factory.free(a)
+        const empty_diags = @replace(&p.diags, pr.diags)
+        empty_diags.free(a)
+        return pr.file
+    }
+
+    // The source file's parse diagnostics.
+    fn parse_diagnostics(p: ConfigParser, a: Allocator, file: ast.NodeId) Buf(diag.DiagnosticId) {
+        var out: Buf(diag.DiagnosticId) = .empty
+        const span = p.factory.source_file(file).diagnostics
+        var i = @as(i64, span.start)
+        while (i < @as(i64, span.start + span.count)) {
+            a.push(&out, p.diags.ids[i])
+            i = i + 1
+        }
+        return out
+    }
+
+    fn root_expression(p: ConfigParser, file: ast.NodeId) ast.NodeId {
+        const stmts = p.factory.node_list_nodes(p.factory.source_file(file).statements)
+        if (@len(stmts) == 0) {
+            return ast.NODE_ID_NONE
+        }
+        return p.factory.expression_statement(stmts[0]).expression
+    }
+
+    // convertPropertyValueToJson.
+    fn convert_property_value_to_json(inout p: ConfigParser, a: Allocator, fs: vfs.MemFS, file: ast.NodeId, value_expression: ast.NodeId, option: OptionRef, notify: bool, inout own: OwnConfigState) values.ValueId {
+        switch (p.factory.kind(value_expression)) {
+            kind_gen.KIND_TRUE_KEYWORD => { return p.store.new_boolean(a, true) }
+            kind_gen.KIND_FALSE_KEYWORD => { return p.store.new_boolean(a, false) }
+            kind_gen.KIND_NULL_KEYWORD => { return p.store.new_null(a) }
+            kind_gen.KIND_STRING_LITERAL => {
+                return p.store.new_string(a, p.factory.string_literal(value_expression).text)
+            }
+            kind_gen.KIND_NUMERIC_LITERAL => {
+                return p.store.new_number(a, @as(f64, jsnum_str.from_string(a, p.factory.numeric_literal(value_expression).text)))
+            }
+            kind_gen.KIND_PREFIX_UNARY_EXPRESSION => {
+                const pu = p.factory.prefix_unary_expression(value_expression)
+                if (pu.operator == kind_gen.KIND_MINUS_TOKEN and p.factory.kind(pu.operand) == kind_gen.KIND_NUMERIC_LITERAL) {
+                    return p.store.new_number(a, -@as(f64, jsnum_str.from_string(a, p.factory.numeric_literal(pu.operand).text)))
+                }
+            }
+            kind_gen.KIND_OBJECT_LITERAL_EXPRESSION => {
+                return p.convert_object_literal_expression_to_json(a, fs, file, value_expression, option, notify, &own)
+            }
+            kind_gen.KIND_ARRAY_LITERAL_EXPRESSION => {
+                var items: Buf(values.ValueId) = .empty
+                defer a.free(items)
+                for (p.factory.node_list_nodes(p.factory.array_literal_expression(value_expression).elements)) |element| {
+                    const v = p.convert_property_value_to_json(a, fs, file, element, option, false, &own)
+                    if (p.store.kind(v) != values.VALUE_KIND_NULL) {
+                        a.push(&items, v)
+                    }
+                }
+                return p.store.new_list(a, items[0..])
+            }
+            else => {}
+        }
+        if (option.present) {
+            const type_buf = clp.get_compiler_option_value_type_string(a, option.decl)
+            p.error_at_loc(a, file, value_expression, dg.COMPILER_OPTION_0_REQUIRES_A_VALUE_OF_TYPE_1, [_]str{ option.decl.name, a.leak(type_buf) }[0..])
+            a.free(type_buf)
+        } else {
+            p.error_at_loc(a, file, value_expression, dg.PROPERTY_VALUE_CAN_ONLY_BE_STRING_LITERAL_NUMERIC_LITERAL_TRUE_FALSE_NULL_OBJECT_LITERAL_OR_ARRAY_LITERAL, [_]str{ "" }[0..0])
+        }
+        return p.store.new_null(a)
+    }
+
+    // convertObjectLiteralExpressionToJson; notify is whether the jsonConversionNotifier is there.
+    fn convert_object_literal_expression_to_json(inout p: ConfigParser, a: Allocator, fs: vfs.MemFS, file: ast.NodeId, node: ast.NodeId, object_option: OptionRef, notify: bool, inout own: OwnConfigState) values.ValueId {
+        var keys: Buf(str) = .empty
+        defer a.free(keys)
+        var items: Buf(values.ValueId) = .empty
+        defer a.free(items)
+        for (p.factory.node_list_nodes(p.factory.object_literal_expression(node).properties)) |element| {
+            if (p.factory.kind(element) != kind_gen.KIND_PROPERTY_ASSIGNMENT) {
+                p.error_at_loc(a, file, element, dg.PROPERTY_ASSIGNMENT_EXPECTED, [_]str{ "" }[0..0])
+                continue
+            }
+            const pa = p.factory.property_assignment(element)
+            if (pa.postfix_token != ast.NODE_ID_NONE and p.factory.kind(pa.postfix_token) == kind_gen.KIND_QUESTION_TOKEN) {
+                p.error_at_loc(a, file, pa.postfix_token, dg.THE_0_MODIFIER_CAN_ONLY_BE_USED_IN_TYPESCRIPT_FILES, [_]str{ "?" }[0..])
+            }
+            const key_text = property_name_text(p.factory, pa.name)
+            var option = no_option()
+            if (@len(key_text) != 0 and object_option.present and object_option.elements != SCOPE_NONE) {
+                option = element_option(object_option.elements, key_text)
+            }
+            const value = p.convert_property_value_to_json(a, fs, file, pa.initializer, option, notify, &own)
+            if (@len(key_text) != 0) {
+                // The raw object keeps the value as written; onPropertySet's conversion feeds the options.
+                set_key(a, &keys, &items, key_text, value)
+                if (notify) {
+                    _ = p.on_property_set(a, fs, file, key_text, value, element, object_option, option, &own)
+                }
+            }
+        }
+        return p.store.new_object(a, keys[0..], items[0..])
+    }
+
+    // parseOwnConfigOfJsonSourceFile's onPropertySet: checks and converts a
+    // property's value, records compiler options, and finds `extends`.
+    fn on_property_set(inout p: ConfigParser, a: Allocator, fs: vfs.MemFS, file: ast.NodeId, key_text: str, value_in: values.ValueId, property: ast.NodeId, parent_option: OptionRef, option: OptionRef, inout own: OwnConfigState) values.ValueId {
+        var value = value_in
+        const pa = p.factory.property_assignment(property)
+        // Ensure value is verified except for extends which is handled in its own way for error reporting
+        if (option.present and !is_extends(option)) {
+            value = p.convert_json_option(a, option.decl, value, own.base_path, property, pa.initializer, file)
+        }
+        // An explicit null clears an option an extended config sets (Go: mergeCompilerOptions' explicitNullFields).
+        if (parent_option.present and parent_option.elements == SCOPE_COMPILER and option.present and is_null(p.store, value_in)) {
+            own.options.set(a, option.decl.name, p.store.new_null(a))
+        }
+        if (parent_option.present and parent_option.decl.name != "undefined" and !is_null(p.store, value)) {
+            if (option.present and @len(option.decl.name) != 0) {
+                if (parent_option.elements == SCOPE_COMPILER) {
+                    own.options.set(a, option.decl.name, value)
+                }
+            } else if (extra_key_diagnostic(parent_option.elements) != 0) {
+                const possible = suggested_option_name(a, parent_option.elements, key_text)
+                if (@len(possible) != 0 and possible != key_text) {
+                    p.error_at_node(a, file, pa.name, extra_key_did_you_mean_diagnostic(parent_option.elements), [_]str{ key_text, possible }[0..])
+                } else {
+                    p.error_at_node(a, file, pa.name, extra_key_diagnostic(parent_option.elements), [_]str{ key_text }[0..])
+                }
+            }
+        } else if (parent_option.present and parent_option.elements == SCOPE_ROOT) {
+            if (is_extends(option)) {
+                const fs_case = own.fs_case
+                const own_base_path = own.base_path
+                const own_config_dir = own.config_dir
+                p.get_extends_config_path_or_array(a, fs, value, fs_case, own_base_path, own_config_dir, property, pa.initializer, file, &own)
+            } else if (!option.present) {
+                if (key_text == "excludes") {
+                    p.error_at_node(a, file, pa.name, dg.UNKNOWN_OPTION_EXCLUDES_DID_YOU_MEAN_EXCLUDE, [_]str{ "" }[0..0])
+                }
+                for (decls.OPTIONS_FOR_COMPILER) |o| {
+                    if (o.name == key_text and own.root_compiler_option == ast.NODE_ID_NONE) {
+                        own.root_compiler_option = pa.name
+                    }
+                }
+            }
+        }
+        return value
+    }
+
+    // convertJsonOption: Go's nil result is a null value.
+    fn convert_json_option(inout p: ConfigParser, a: Allocator, opt: clo.CommandLineOption, value: values.ValueId, base_path: str, property: ast.NodeId, value_expression: ast.NodeId, file: ast.NodeId) values.ValueId {
+        if (opt.is_command_line_only) {
+            var node_value = ast.NODE_ID_NONE
+            if (property != ast.NODE_ID_NONE) {
+                node_value = p.factory.property_assignment(property).name
+            }
+            p.error_at_node(a, file, node_value, dg.OPTION_0_CAN_ONLY_BE_SPECIFIED_ON_COMMAND_LINE, [_]str{ opt.name }[0..])
+            return p.store.new_null(a)
+        }
+        if (!is_compiler_options_value(p.store, opt, value)) {
+            const type_buf = clp.get_compiler_option_value_type_string(a, opt)
+            p.error_at_node(a, file, value_expression, dg.COMPILER_OPTION_0_REQUIRES_A_VALUE_OF_TYPE_1, [_]str{ opt.name, a.leak(type_buf) }[0..])
+            a.free(type_buf)
+            return p.store.new_null(a)
+        }
+        const k = p.store.kind(value)
+        if (opt.kind == clo.COMMAND_LINE_OPTION_TYPE_LIST or (opt.kind == clo.COMMAND_LINE_OPTION_TYPE_LIST_OR_ELEMENT and k == values.VALUE_KIND_LIST)) {
+            if (k == values.VALUE_KIND_NULL) {
+                return value
+            }
+            return p.convert_json_option_of_list_type(a, opt, value, base_path, property, value_expression, file)
+        }
+        if (opt.kind == clo.COMMAND_LINE_OPTION_TYPE_LIST_OR_ELEMENT) {
+            return p.convert_json_option(a, opt.elements(), value, base_path, property, value_expression, file)
+        }
+        if (opt.kind == clo.COMMAND_LINE_OPTION_TYPE_ENUM) {
+            if (k == values.VALUE_KIND_NULL) {
+                return value
+            }
+            return p.convert_json_option_of_enum_type(a, opt, p.store.get(value).string, value_expression, file)
+        }
+        if (k == values.VALUE_KIND_NULL) {
+            return value
+        }
+        if (opt.extra_validation == clo.EXTRA_VALIDATION_LOCALE and !clp.is_locale(p.store.get(value).string)) {
+            p.error_at_node(a, file, value_expression, dg.LOCALE_MUST_BE_AN_IETF_BCP_47_LANGUAGE_TAG_EXAMPLES_COLON_0_1, [_]str{ "en", "ja-jp" }[0..])
+            return p.store.new_null(a)
+        }
+        if (k == values.VALUE_KIND_STRING and clo.path_kind_is_rooted(opt.path_kind) and clp.is_network_path_value(a, p.store.get(value).string, base_path)) {
+            p.error_at_node(a, file, value_expression, dg.NETWORK_PATH_0_IS_NOT_SUPPORTED, [_]str{ p.store.get(value).string }[0..])
+            return p.store.new_null(a)
+        }
+        return p.normalize_non_list_option_value(a, opt, base_path, value)
+    }
+
+    fn normalize_non_list_option_value(inout p: ConfigParser, a: Allocator, option: clo.CommandLineOption, base_path: str, value: values.ValueId) values.ValueId {
+        if (!clo.path_kind_is_rooted(option.path_kind)) {
+            return value
+        }
+        const slashes = tspath.normalize_slashes(a, p.store.get(value).string)
+        defer a.free(slashes)
+        if (starts_with_config_dir_template(slashes[0..])) {
+            return p.store.new_string(a, leak_copy(a, slashes[0..]))
+        }
+        const path = tspath.get_normalized_absolute_path(a, slashes[0..], @as(rp.RootedDirectoryPath, base_path))
+        defer a.free(path)
+        if (@len(path) == 0) {
+            return p.store.new_string(a, ".")
+        }
+        return p.store.new_string(a, leak_copy(a, path[0..]))
+    }
+
+    fn convert_json_option_of_list_type(inout p: ConfigParser, a: Allocator, option: clo.CommandLineOption, list: values.ValueId, base_path: str, property: ast.NodeId, value_expression: ast.NodeId, file: ast.NodeId) values.ValueId {
+        var raw_items: Buf(values.ValueId) = .empty
+        defer a.free(raw_items)
+        for (p.store.items_of(list)) |it| {
+            a.push(&raw_items, it)
+        }
+        var element_nodes: Buf(ast.NodeId) = .empty
+        defer a.free(element_nodes)
+        if (value_expression != ast.NODE_ID_NONE and p.factory.kind(value_expression) == kind_gen.KIND_ARRAY_LITERAL_EXPRESSION) {
+            for (p.factory.node_list_nodes(p.factory.array_literal_expression(value_expression).elements)) |n| {
+                a.push(&element_nodes, n)
+            }
+        }
+        const element = option.elements()
+        var out: Buf(values.ValueId) = .empty
+        defer a.free(out)
+        var i: i64 = 0
+        while (i < @len(raw_items)) {
+            const expression = if (i < @len(element_nodes)) element_nodes[i] else ast.NODE_ID_NONE
+            const result = p.convert_json_option(a, element, raw_items[i], base_path, property, expression, file)
+            if (option.list_preserve_falsy_values or !is_falsy(p.store, result)) {
+                a.push(&out, result)
+            }
+            i = i + 1
+        }
+        return p.store.new_list(a, out[0..])
+    }
+
+    fn convert_json_option_of_enum_type(inout p: ConfigParser, a: Allocator, opt: clo.CommandLineOption, value: str, value_expression: ast.NodeId, file: ast.NodeId) values.ValueId {
+        if (@len(value) == 0) {
+            return p.store.new_null(a)
+        }
+        const key = strings.to_lower(a, value)
+        defer a.free(key)
+        if (!clo.has_enum_map(opt.name)) {
+            return p.store.new_null(a)
+        }
+        const ei = clo.find_enum_entry(opt.name, key[0..])
+        if (ei >= 0) {
+            const e = clo.enum_entry(ei)
+            if (@len(e.file) != 0) {
+                return p.store.new_string(a, e.file)
+            }
+            return p.store.new_number(a, @as(f64, e.value))
+        }
+        const names = clo.enum_keys_string(a, opt.name)
+        defer a.free(names)
+        const opt_name = a.concat("--", opt.name)
+        defer a.free(opt_name)
+        p.error_at_node(a, file, value_expression, dg.ARGUMENT_FOR_0_OPTION_MUST_BE_COLON_1, [_]str{ a.leak(opt_name), a.leak(names) }[0..])
+        return p.store.new_null(a)
+    }
+
+    fn get_extends_config_path_or_array(inout p: ConfigParser, a: Allocator, fs: vfs.MemFS, value: values.ValueId, fs_case: tspath.CaseSensitivity, base_path: str, config_dir: str, property: ast.NodeId, value_expression: ast.NodeId, file: ast.NodeId, inout own: OwnConfigState) void {
+        const new_base = if (@len(config_dir) != 0) config_dir else base_path
+        const extends_option = element_option(SCOPE_ROOT, "extends").decl
+        const k = p.store.kind(value)
+        if (k == values.VALUE_KIND_NULL) {
+            _ = p.convert_json_option(a, extends_option, value, base_path, property, value_expression, file)
+            return
+        }
+        if (k == values.VALUE_KIND_STRING) {
+            p.get_extends_config_path(a, fs, p.store.get(value).string, new_base, value_expression, file, &own)
+            return
+        }
+        if (k == values.VALUE_KIND_LIST) {
+            var items: Buf(values.ValueId) = .empty
+            defer a.free(items)
+            for (p.store.items_of(value)) |it| {
+                a.push(&items, it)
+            }
+            var element_nodes: Buf(ast.NodeId) = .empty
+            defer a.free(element_nodes)
+            if (value_expression != ast.NODE_ID_NONE and p.factory.kind(value_expression) == kind_gen.KIND_ARRAY_LITERAL_EXPRESSION) {
+                for (p.factory.node_list_nodes(p.factory.array_literal_expression(value_expression).elements)) |n| {
+                    a.push(&element_nodes, n)
+                }
+            }
+            var index: i64 = 0
+            while (index < @len(items)) {
+                const expression = if (index < @len(element_nodes)) element_nodes[index] else ast.NODE_ID_NONE
+                if (p.store.kind(items[index]) == values.VALUE_KIND_STRING) {
+                    p.get_extends_config_path(a, fs, p.store.get(items[index]).string, new_base, expression, file, &own)
+                } else {
+                    _ = p.convert_json_option(a, extends_option.elements(), value, base_path, property, expression, file)
+                }
+                index = index + 1
+            }
+            return
+        }
+        _ = p.convert_json_option(a, extends_option, value, base_path, property, value_expression, file)
+    }
+
+    fn get_extends_config_path(inout p: ConfigParser, a: Allocator, fs: vfs.MemFS, extended_config_in: str, base_path: str, value_expression: ast.NodeId, file: ast.NodeId, inout own: OwnConfigState) void {
+        const extended_config_buf = tspath.normalize_slashes(a, extended_config_in)
+        defer a.free(extended_config_buf)
+        const extended_config = leak_copy(a, extended_config_buf[0..])
+        if (clp.is_network_path_value(a, extended_config, base_path)) {
+            p.error_at_node(a, file, value_expression, dg.NETWORK_PATH_0_IS_NOT_SUPPORTED, [_]str{ extended_config }[0..])
+            return
+        }
+        if (tspath.is_rooted_disk_path(extended_config) or strings.has_prefix(extended_config, "./") or strings.has_prefix(extended_config, "../")) {
+            var path = tspath.get_normalized_absolute_path(a, extended_config, @as(rp.RootedDirectoryPath, base_path))
+            if (!fs.file_exists_path(a, path[0..]) and !strings.has_suffix(path[0..], ext.EXTENSION_JSON)) {
+                const with_json = a.concat(path[0..], ext.EXTENSION_JSON)
+                a.free(@replace(&path, with_json))
+                if (!fs.file_exists_path(a, path[0..])) {
+                    a.free(path)
+                    p.error_at_node(a, file, value_expression, dg.FILE_0_NOT_FOUND, [_]str{ extended_config }[0..])
+                    return
+                }
+            }
+            a.push(&own.extended_config_paths, path)
+            return
+        }
+        // Go resolves other names like a module (module.ResolveConfig); not ported yet.
+        if (@len(extended_config) == 0) {
+            p.error_at_node(a, file, value_expression, dg.COMPILER_OPTION_0_CANNOT_BE_GIVEN_AN_EMPTY_STRING, [_]str{ "extends" }[0..])
+        } else {
+            p.error_at_node(a, file, value_expression, dg.FILE_0_NOT_FOUND, [_]str{ extended_config }[0..])
+        }
+    }
+
+    // parseOwnConfigOfJsonSourceFile.
+    fn parse_own_config_of_json_source_file(inout p: ConfigParser, a: Allocator, fs: vfs.MemFS, file: ast.NodeId, base_path: str, config_file_name: str) ParsedTsconfig {
+        var own = OwnConfigState{
+            .fs_case = fs.case_sensitivity,
+            .base_path = base_path,
+            .config_dir = if (@len(config_file_name) != 0) directory_of(a, config_file_name) else "",
+            .options = values.new_option_map(),
+            .extended_config_paths = .empty,
+            .root_compiler_option = ast.NODE_ID_NONE,
+        }
+        if (is_jsconfig(config_file_name)) {
+            // getDefaultCompilerOptions for jsconfig.json
+            own.options.set(a, "allowJs", p.store.new_boolean(a, true))
+            own.options.set(a, "noEmit", p.store.new_boolean(a, true))
+            own.options.set(a, "skipLibCheck", p.store.new_boolean(a, true))
+            own.options.set(a, "maxNodeModuleJsDepth", p.store.new_integer(a, 2))
+        }
+        const raw = p.convert_config_file_to_object(a, fs, file, true, &own)
+        if (own.root_compiler_option != ast.NODE_ID_NONE and p.store.kind(raw) == values.VALUE_KIND_OBJECT and p.store.object_get(raw, "compilerOptions") == values.VALUE_ID_NONE) {
+            p.error_at_node(a, file, own.root_compiler_option, dg.X_0_SHOULD_BE_SET_INSIDE_THE_COMPILEROPTIONS_OBJECT_OF_THE_CONFIG_JSON_FILE, [_]str{ property_name_text(p.factory, own.root_compiler_option) }[0..])
+        }
+        return ParsedTsconfig{
+            .raw = raw,
+            .options = own.options,
+            .paths_base_path = "",
+            .extended_config_paths = own.extended_config_paths,
+            .source_file = file,
+        }
+    }
+
+    // convertConfigFileToObject; notify is false for convertToObject.
+    fn convert_config_file_to_object(inout p: ConfigParser, a: Allocator, fs: vfs.MemFS, file: ast.NodeId, notify: bool, inout own: OwnConfigState) values.ValueId {
+        const root_expression = p.root_expression(file)
+        if (root_expression != ast.NODE_ID_NONE and p.factory.kind(root_expression) != kind_gen.KIND_OBJECT_LITERAL_EXPRESSION) {
+            // Last-ditch error recovery. Somewhat useful because the JSON parser will recover from some parse errors by
+            // synthesizing a top-level array literal expression. There's a reasonable chance the first element of that
+            // array is a well-formed configuration object, made into an array element by stray characters.
+            // (Go returns that conversion's errors, so the root error is reported only without one.)
+            if (p.factory.kind(root_expression) == kind_gen.KIND_ARRAY_LITERAL_EXPRESSION) {
+                for (p.factory.node_list_nodes(p.factory.array_literal_expression(root_expression).elements)) |element| {
+                    if (p.factory.kind(element) == kind_gen.KIND_OBJECT_LITERAL_EXPRESSION) {
+                        return p.convert_property_value_to_json(a, fs, file, element, if (notify) root_options() else no_option(), notify, &own)
+                    }
+                }
+            }
+            const base = if (strings.has_suffix(@as(str, p.factory.source_file(file).file_name), "/jsconfig.json")) "jsconfig.json" else "tsconfig.json"
+            p.error_at_node(a, file, root_expression, dg.THE_ROOT_VALUE_OF_A_0_FILE_MUST_BE_AN_OBJECT, [_]str{ base }[0..])
+            return p.store.new_object(a, [_]str{ "" }[0..0], [_]values.ValueId{ values.VALUE_ID_NONE }[0..0])
+        }
+        if (root_expression == ast.NODE_ID_NONE) {
+            return p.store.new_object(a, [_]str{ "" }[0..0], [_]values.ValueId{ values.VALUE_ID_NONE }[0..0])
+        }
+        return p.convert_property_value_to_json(a, fs, file, root_expression, if (notify) root_options() else no_option(), notify, &own)
+    }
+
+    // parseConfig.
+    fn parse_config(inout p: ConfigParser, a: Allocator, fs: vfs.MemFS, file: ast.NodeId, base_path: str, config_file_name: str, resolution_stack: []Buf(u8)) ParsedTsconfig {
+        const resolved_path = fs.canonical_key(a, if (@len(config_file_name) != 0) config_file_name else base_path)
+        for (resolution_stack) |entry| {
+            if (strings.compare(entry[0..], resolved_path[0..]) == 0) {
+                a.free(resolved_path)
+                p.compiler_error(a, dg.CIRCULARITY_DETECTED_WHILE_RESOLVING_CONFIGURATION_COLON_0, [_]str{ "" }[0..0])
+                var unused = OwnConfigState{
+                    .fs_case = fs.case_sensitivity, .base_path = base_path, .config_dir = "",
+                    .options = values.new_option_map(), .extended_config_paths = .empty, .root_compiler_option = ast.NODE_ID_NONE,
+                }
+                const raw = p.convert_config_file_to_object(a, fs, file, false, &unused)
+                unused.options.free(a)
+                a.free(unused.extended_config_paths)
+                return ParsedTsconfig{ .raw = raw, .options = values.new_option_map(), .paths_base_path = "", .extended_config_paths = .empty, .source_file = file }
+            }
+        }
+        var own_config = p.parse_own_config_of_json_source_file(a, fs, file, base_path, config_file_name)
+        if (own_config.options.get("paths") != values.VALUE_ID_NONE) {
+            // If we end up needing to resolve relative paths from 'paths' relative to
+            // the config file location, we'll need to know where that config file was.
+            // Since 'paths' can be inherited from an extended config in another directory,
+            // we wouldn't know which directory to use unless we store it here.
+            own_config.paths_base_path = base_path
+        }
+        if (@len(own_config.extended_config_paths) == 0) {
+            a.free(resolved_path)
+            return own_config
+        }
+        // copy the resolution stack so it is never reused between branches in potential diamond-problem scenarios.
+        var stack: Buf(Buf(u8)) = .empty
+        defer a.free(stack)
+        for (resolution_stack) |entry| {
+            a.push(&stack, a.concat(entry[0..], ""))
+        }
+        a.push(&stack, resolved_path)
+        var result_options = values.new_option_map()
+        var result_paths_base_path = ""
+        var include = values.VALUE_ID_NONE
+        var exclude = values.VALUE_ID_NONE
+        var files = values.VALUE_ID_NONE
+        var compile_on_save = false
+        var extended_paths: Buf(Buf(u8)) = .empty
+        defer a.free(extended_paths)
+        for (own_config.extended_config_paths) |path| {
+            a.push(&extended_paths, a.concat(path[0..], ""))
+        }
+        for (extended_paths) |extended_config_path| {
+            const extended = p.parse_extended_config(a, fs, extended_config_path[0..], stack[0..])
+            if (extended.source_file != ast.NODE_ID_NONE) {
+                const extends_raw = extended.raw
+                var relative_difference = ""
+                for ([_]str{ "include", "exclude", "files" }) |property_name| {
+                    if (p.store.object_get(own_config.raw, property_name) != values.VALUE_ID_NONE) {
+                        continue
+                    }
+                    const list = p.store.object_get(extends_raw, property_name)
+                    if (list == values.VALUE_ID_NONE or p.store.kind(list) != values.VALUE_KIND_LIST) {
+                        continue
+                    }
+                    var mapped: Buf(values.ValueId) = .empty
+                    defer a.free(mapped)
+                    var list_items: Buf(values.ValueId) = .empty
+                    defer a.free(list_items)
+                    for (p.store.items_of(list)) |it| {
+                        a.push(&list_items, it)
+                    }
+                    for (list_items) |item| {
+                        if (p.store.kind(item) != values.VALUE_KIND_STRING) {
+                            a.push(&mapped, item)
+                            continue
+                        }
+                        const path_str = p.store.get(item).string
+                        if (starts_with_config_dir_template(path_str) or tspath.is_rooted_disk_path(path_str)) {
+                            a.push(&mapped, item)
+                            continue
+                        }
+                        if (@len(relative_difference) == 0) {
+                            const extended_dir = directory_of(a, extended_config_path[0..])
+                            const rel = tspath.convert_to_relative_path(a, extended_dir, @as(rp.RootedDirectoryPath, base_path), fs.case_sensitivity)
+                            defer a.free(rel)
+                            relative_difference = a.leak(rel)
+                        }
+                        const combined = tspath.combine_paths(a, relative_difference, [_][]u8{ path_str }[0..])
+                        defer a.free(combined)
+                        a.push(&mapped, p.store.new_string(a, a.leak(combined)))
+                    }
+                    const value = p.store.new_list(a, mapped[0..])
+                    if (property_name == "include") {
+                        include = value
+                    } else if (property_name == "exclude") {
+                        exclude = value
+                    } else {
+                        files = value
+                    }
+                }
+                const cos = p.store.object_get(extends_raw, "compileOnSave")
+                if (cos != values.VALUE_ID_NONE and p.store.kind(cos) == values.VALUE_KIND_BOOLEAN) {
+                    compile_on_save = p.store.get(cos).boolean
+                }
+                merge_option_maps(a, &result_options, extended.options)
+                if (@len(extended.paths_base_path) != 0) {
+                    result_paths_base_path = extended.paths_base_path
+                }
+            }
+            extended.free(a)
+        }
+        if (include != values.VALUE_ID_NONE) {
+            own_config.raw = object_with(a, &p.store, own_config.raw, "include", include)
+        }
+        if (exclude != values.VALUE_ID_NONE) {
+            own_config.raw = object_with(a, &p.store, own_config.raw, "exclude", exclude)
+        }
+        if (files != values.VALUE_ID_NONE) {
+            own_config.raw = object_with(a, &p.store, own_config.raw, "files", files)
+        }
+        if (compile_on_save and p.store.object_get(own_config.raw, "compileOnSave") == values.VALUE_ID_NONE) {
+            const true_value = p.store.new_boolean(a, true)
+            own_config.raw = object_with(a, &p.store, own_config.raw, "compileOnSave", true_value)
+        }
+        merge_option_maps(a, &result_options, own_config.options)
+        if (@len(own_config.paths_base_path) != 0) {
+            result_paths_base_path = own_config.paths_base_path
+        }
+        const own_options = @replace(&own_config.options, result_options)
+        own_options.free(a)
+        own_config.paths_base_path = result_paths_base_path
+        return own_config
+    }
+
+    // ParseExtendedConfig: reads, parses and parses the config of an extended config file.
+    fn parse_extended_config(inout p: ConfigParser, a: Allocator, fs: vfs.MemFS, file_name_in: []u8, resolution_stack: []Buf(u8)) ParsedTsconfig {
+        const file_name = leak_copy(a, file_name_in)
+        const read = fs.read_file_path(a, file_name)
+        if (!read.ok or @len(read.contents) == 0) {
+            p.compiler_error(a, dg.CANNOT_READ_FILE_0, [_]str{ file_name }[0..])
+            return empty_parsed_tsconfig()
+        }
+        const file = p.parse_json_file(a, file_name, read.contents)
+        const parse_errors = p.parse_diagnostics(a, file)
+        if (@len(parse_errors) > 0) {
+            for (parse_errors) |e| {
+                a.push(&p.errors, e)
+            }
+            a.free(parse_errors)
+            return empty_parsed_tsconfig()
+        }
+        a.free(parse_errors)
+        return p.parse_config(a, fs, file, directory_of(a, file_name), file_name, resolution_stack)
+    }
+}
+
+// The state parseOwnConfigOfJsonSourceFile's closure keeps.
+const OwnConfigState = struct {
+    fs_case: tspath.CaseSensitivity
+    base_path: str
+    config_dir: str
+    options: values.OptionMap
+    extended_config_paths: Buf(Buf(u8))
+    root_compiler_option: ast.NodeId // the first compiler option set outside compilerOptions
+}
+
+fn empty_parsed_tsconfig() ParsedTsconfig {
+    return ParsedTsconfig{ .raw = values.VALUE_ID_NONE, .options = values.new_option_map(), .paths_base_path = "", .extended_config_paths = .empty, .source_file = ast.NODE_ID_NONE }
+}
+
+fn is_null(store: values.ValueStore, v: values.ValueId) bool {
+    return v == values.VALUE_ID_NONE or store.kind(v) == values.VALUE_KIND_NULL
+}
+
+// Go's `v != nil && v != false && v != 0 && v != ""` negated.
+fn is_falsy(store: values.ValueStore, v: values.ValueId) bool {
+    if (is_null(store, v)) {
+        return true
+    }
+    const x = store.get(v)
+    switch (x.kind) {
+        values.VALUE_KIND_BOOLEAN => { return !x.boolean }
+        values.VALUE_KIND_NUMBER => { return x.number == 0.0 }
+        values.VALUE_KIND_STRING => { return @len(x.string) == 0 }
+        else => { return false }
+    }
+}
+
+// isCompilerOptionsValue.
+fn is_compiler_options_value(store: values.ValueStore, option: clo.CommandLineOption, value: values.ValueId) bool {
+    if (is_null(store, value)) {
+        return !option.disallow_null_or_undefined()
+    }
+    const k = store.kind(value)
+    switch (option.kind) {
+        clo.COMMAND_LINE_OPTION_TYPE_LIST => { return k == values.VALUE_KIND_LIST }
+        clo.COMMAND_LINE_OPTION_TYPE_LIST_OR_ELEMENT => {
+            if (k == values.VALUE_KIND_LIST) {
+                return true
+            }
+            return is_compiler_options_value(store, option.elements(), value)
+        }
+        clo.COMMAND_LINE_OPTION_TYPE_STRING => { return k == values.VALUE_KIND_STRING }
+        clo.COMMAND_LINE_OPTION_TYPE_BOOLEAN => { return k == values.VALUE_KIND_BOOLEAN }
+        clo.COMMAND_LINE_OPTION_TYPE_NUMBER => { return k == values.VALUE_KIND_NUMBER }
+        clo.COMMAND_LINE_OPTION_TYPE_OBJECT => { return k == values.VALUE_KIND_OBJECT }
+        else => { return k == values.VALUE_KIND_STRING }
+    }
+}
+
+fn set_key(a: Allocator, inout keys: Buf(str), inout items: Buf(values.ValueId), key: str, value: values.ValueId) void {
+    var i: i64 = 0
+    while (i < @len(keys)) {
+        if (keys[i] == key) {
+            items[i] = value
+            return
+        }
+        i = i + 1
+    }
+    a.push(&keys, key)
+    a.push(&items, value)
+}
+
+// A copy of object with key set to value.
+fn object_with(a: Allocator, inout store: values.ValueStore, object: values.ValueId, key: str, value: values.ValueId) values.ValueId {
+    var keys: Buf(str) = .empty
+    defer a.free(keys)
+    var items: Buf(values.ValueId) = .empty
+    defer a.free(items)
+    for (store.keys_of(object)) |k| {
+        a.push(&keys, k)
+    }
+    for (store.items_of(object)) |v| {
+        a.push(&items, v)
+    }
+    set_key(a, &keys, &items, key, value)
+    return store.new_object(a, keys[0..], items[0..])
+}
+
+// mergeCompilerOptions, as option values: source's values (nulls included) over target's.
+fn merge_option_maps(a: Allocator, inout target: values.OptionMap, source: values.OptionMap) void {
+    var i: i64 = 0
+    while (i < @len(source.keys)) {
+        target.set(a, source.keys[i], source.values[i])
+        i = i + 1
+    }
+}
+
+fn property_name_text(f: ast.AstStore, name: ast.NodeId) str {
+    switch (f.kind(name)) {
+        kind_gen.KIND_IDENTIFIER => { return f.identifier(name).text }
+        kind_gen.KIND_STRING_LITERAL => { return f.string_literal(name).text }
+        kind_gen.KIND_NO_SUBSTITUTION_TEMPLATE_LITERAL => { return f.no_substitution_template_literal(name).text }
+        kind_gen.KIND_NUMERIC_LITERAL => { return f.numeric_literal(name).text }
+        else => { return "" }
+    }
+}
+
+fn starts_with_config_dir_template(value: []u8) bool {
+    if (@len(value) < @len(CONFIG_DIR_TEMPLATE)) {
+        return false
+    }
+    return namemap.ascii_equal_fold(value[0..@len(CONFIG_DIR_TEMPLATE)], CONFIG_DIR_TEMPLATE)
+}
+
+// getSubstitutedPathWithConfigDirTemplate.
+fn get_substituted_path_with_config_dir_template(a: Allocator, value: []u8, base_path: str) str {
+    var replaced: Buf(u8) = .empty
+    defer a.free(replaced)
+    var i: i64 = 0
+    var done = false
+    while (i < @len(value)) {
+        if (!done and i + @len(CONFIG_DIR_TEMPLATE) <= @len(value) and strings.compare(value[i..i + @len(CONFIG_DIR_TEMPLATE)], CONFIG_DIR_TEMPLATE) == 0) {
+            a.append_str(&replaced, "./")
+            i = i + @len(CONFIG_DIR_TEMPLATE)
+            done = true
+            continue
+        }
+        a.push(&replaced, value[i])
+        i = i + 1
+    }
+    const path = tspath.get_normalized_absolute_path(a, replaced[0..], @as(rp.RootedDirectoryPath, base_path))
+    defer a.free(path)
+    return leak_copy(a, path[0..])
+}
+
+fn leak_copy(a: Allocator, s: []u8) str {
+    const b = a.concat(s, "")
+    defer a.free(b)
+    return a.leak(b)
+}
+
+fn directory_of(a: Allocator, file_name: []u8) str {
+    const dir = tspath.get_directory_path(a, file_name)
+    defer a.free(dir)
+    return leak_copy(a, dir[0..])
+}
+
+fn is_jsconfig(config_file_name: str) bool {
+    return config_file_name == "jsconfig.json" or strings.has_suffix(config_file_name, "/jsconfig.json")
+}
+
+// handleOptionConfigDirTemplateSubstitution, as option values: the path
+// options (and paths' substitutions) that begin with ${configDir}.
+fn substitute_config_dir_templates(a: Allocator, inout m: values.OptionMap, inout store: values.ValueStore, base_path: str) void {
+    var i: i64 = 0
+    while (i < @len(m.keys)) {
+        const v = m.values[i]
+        const oi = namemap.compiler_option_index(m.keys[i])
+        if (oi >= 0 and !is_null(store, v)) {
+            const option = namemap.compiler_option(oi)
+            if (m.keys[i] == "paths" and store.kind(v) == values.VALUE_KIND_OBJECT) {
+                m.values[i] = substitute_paths(a, &store, v, base_path)
+            } else {
+                var path_kind = option.path_kind
+                if (option.kind == clo.COMMAND_LINE_OPTION_TYPE_LIST and option.has_elements()) {
+                    path_kind = option.elements().path_kind
+                }
+                if (clo.path_kind_is_rooted(path_kind)) {
+                    if (store.kind(v) == values.VALUE_KIND_STRING and starts_with_config_dir_template(store.get(v).string)) {
+                        m.values[i] = store.new_string(a, get_substituted_path_with_config_dir_template(a, store.get(v).string, base_path))
+                    } else if (store.kind(v) == values.VALUE_KIND_LIST) {
+                        m.values[i] = substitute_list(a, &store, v, base_path)
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+}
+
+fn substitute_list(a: Allocator, inout store: values.ValueStore, list: values.ValueId, base_path: str) values.ValueId {
+    var items: Buf(values.ValueId) = .empty
+    defer a.free(items)
+    var changed = false
+    for (store.items_of(list)) |it| {
+        a.push(&items, it)
+    }
+    var j: i64 = 0
+    while (j < @len(items)) {
+        if (store.kind(items[j]) == values.VALUE_KIND_STRING and starts_with_config_dir_template(store.get(items[j]).string)) {
+            items[j] = store.new_string(a, get_substituted_path_with_config_dir_template(a, store.get(items[j]).string, base_path))
+            changed = true
+        }
+        j = j + 1
+    }
+    if (!changed) {
+        return list
+    }
+    return store.new_list(a, items[0..])
+}
+
+fn substitute_paths(a: Allocator, inout store: values.ValueStore, object: values.ValueId, base_path: str) values.ValueId {
+    var keys: Buf(str) = .empty
+    defer a.free(keys)
+    var items: Buf(values.ValueId) = .empty
+    defer a.free(items)
+    for (store.keys_of(object)) |k| {
+        a.push(&keys, k)
+    }
+    for (store.items_of(object)) |v| {
+        a.push(&items, v)
+    }
+    var j: i64 = 0
+    while (j < @len(items)) {
+        if (store.kind(items[j]) == values.VALUE_KIND_LIST) {
+            items[j] = substitute_list(a, &store, items[j], base_path)
+        }
+        j = j + 1
+    }
+    return store.new_object(a, keys[0..], items[0..])
+}
+
+// The value of prop in raw when it is a list (Go: getPropFromRaw with a source file); NONE otherwise.
+fn get_list_from_raw(store: values.ValueStore, raw: values.ValueId, prop: str) values.ValueId {
+    if (raw == values.VALUE_ID_NONE or store.kind(raw) != values.VALUE_KIND_OBJECT) {
+        return values.VALUE_ID_NONE
+    }
+    const v = store.object_get(raw, prop)
+    if (v == values.VALUE_ID_NONE or store.kind(v) != values.VALUE_KIND_LIST) {
+        return values.VALUE_ID_NONE
+    }
+    return v
+}
+
+fn invalid_trailing_recursion(spec: []u8) bool {
+    // Matches **, /**, **/, and /**/, but not a**b.
+    const n = if (@len(spec) > 0 and spec[@len(spec) - 1] == '/') @len(spec) - 1 else @len(spec)
+    const s = spec[0..n]
+    return strings.compare(s, "**") == 0 or strings.has_suffix(s, "/**")
+}
+
+fn index_of(s: []u8, sub: []u8) i64 {
+    var i: i64 = 0
+    while (i + @len(sub) <= @len(s)) {
+        if (strings.compare(s[i..i + @len(sub)], sub) == 0) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn last_index_of(s: []u8, sub: []u8) i64 {
+    var i: i64 = @len(s) - @len(sub)
+    while (i >= 0) {
+        if (strings.compare(s[i..i + @len(sub)], sub) == 0) {
+            return i
+        }
+        i = i - 1
+    }
+    return -1
+}
+
+fn invalid_dot_dot_after_recursive_wildcard(s: []u8) bool {
+    const wildcard_index = if (strings.has_prefix(s, "**/")) 0 else index_of(s, "/**/")
+    if (wildcard_index == -1) {
+        return false
+    }
+    const last_dot_index = if (strings.has_suffix(s, "/..")) @len(s) else last_index_of(s, "/../")
+    return last_dot_index > wildcard_index
+}
+
+// specToDiagnostic; 0 if the spec is valid.
+fn spec_to_diagnostic(a: Allocator, spec: str, disallow_trailing_recursion: bool, base_path: str) diagnostics.Message {
+    // `?` is a wildcard in specs, so only UNC and device roots can name a
+    // network path; a `/??/` spec matches local directories.
+    const abs = tspath.get_normalized_absolute_path(a, spec, @as(rp.RootedDirectoryPath, base_path))
+    defer a.free(abs)
+    if (strings.has_prefix(abs[0..], "//")) {
+        return dg.NETWORK_PATH_0_IS_NOT_SUPPORTED
+    }
+    if (disallow_trailing_recursion and invalid_trailing_recursion(spec)) {
+        return dg.FILE_SPECIFICATION_CANNOT_END_IN_A_RECURSIVE_DIRECTORY_WILDCARD_ASTERISK_ASTERISK_COLON_0
+    }
+    if (invalid_dot_dot_after_recursive_wildcard(spec)) {
+        return dg.FILE_SPECIFICATION_CANNOT_CONTAIN_A_PARENT_DIRECTORY_THAT_APPEARS_AFTER_A_RECURSIVE_DIRECTORY_WILDCARD_ASTERISK_ASTERISK_COLON_0
+    }
+    return 0
+}
+
+// The property of the config's root object named key (Go: ForEachTsConfigPropArray), or NODE_ID_NONE.
+fn find_root_property(p: ConfigParser, file: ast.NodeId, key: str) ast.NodeId {
+    if (file == ast.NODE_ID_NONE) {
+        return ast.NODE_ID_NONE
+    }
+    const root = p.root_expression(file)
+    if (root == ast.NODE_ID_NONE or p.factory.kind(root) != kind_gen.KIND_OBJECT_LITERAL_EXPRESSION) {
+        return ast.NODE_ID_NONE
+    }
+    return find_property(p.factory, root, key)
+}
+
+fn find_property(f: ast.AstStore, object: ast.NodeId, key: str) ast.NodeId {
+    for (f.node_list_nodes(f.object_literal_expression(object).properties)) |property| {
+        if (f.kind(property) != kind_gen.KIND_PROPERTY_ASSIGNMENT) {
+            continue
+        }
+        if (property_name_text(f, f.property_assignment(property).name) == key) {
+            return property
+        }
+    }
+    return ast.NODE_ID_NONE
+}
+
+// GetTsConfigPropArrayElementValue: the string literal spec in the root's key array.
+fn find_spec_node(p: ConfigParser, file: ast.NodeId, key: str, spec: str) ast.NodeId {
+    const property = find_root_property(p, file, key)
+    if (property == ast.NODE_ID_NONE) {
+        return ast.NODE_ID_NONE
+    }
+    const init = p.factory.property_assignment(property).initializer
+    if (p.factory.kind(init) != kind_gen.KIND_ARRAY_LITERAL_EXPRESSION) {
+        return ast.NODE_ID_NONE
+    }
+    for (p.factory.node_list_nodes(p.factory.array_literal_expression(init).elements)) |element| {
+        if (p.factory.kind(element) == kind_gen.KIND_STRING_LITERAL and p.factory.string_literal(element).text == spec) {
+            return element
+        }
+    }
+    return ast.NODE_ID_NONE
+}
+
+// createDiagnosticAtProjectReferenceProperty.
+fn reference_property_node(p: ConfigParser, file: ast.NodeId, index: i64, property_name: str) ast.NodeId {
+    const property = find_root_property(p, file, "references")
+    if (property == ast.NODE_ID_NONE) {
+        return ast.NODE_ID_NONE
+    }
+    const init = p.factory.property_assignment(property).initializer
+    if (p.factory.kind(init) != kind_gen.KIND_ARRAY_LITERAL_EXPRESSION) {
+        return ast.NODE_ID_NONE
+    }
+    const elements = p.factory.node_list_nodes(p.factory.array_literal_expression(init).elements)
+    if (index >= @len(elements) or p.factory.kind(elements[index]) != kind_gen.KIND_OBJECT_LITERAL_EXPRESSION) {
+        return ast.NODE_ID_NONE
+    }
+    const named = find_property(p.factory, elements[index], property_name)
+    if (named != ast.NODE_ID_NONE) {
+        return p.factory.property_assignment(named).initializer
+    }
+    return elements[index]
+}
+
+// validateSpecs: the valid string specs, reporting the others.
+fn validate_specs(inout p: ConfigParser, a: Allocator, specs: values.ValueId, disallow_trailing_recursion: bool, base_path: str, file: ast.NodeId, spec_key: str) Buf(str) {
+    var out: Buf(str) = .empty
+    var items: Buf(values.ValueId) = .empty
+    defer a.free(items)
+    for (p.store.items_of(specs)) |it| {
+        a.push(&items, it)
+    }
+    for (items) |v| {
+        if (p.store.kind(v) != values.VALUE_KIND_STRING) {
+            continue
+        }
+        const spec = p.store.get(v).string
+        const message = spec_to_diagnostic(a, spec, disallow_trailing_recursion, base_path)
+        if (message != 0) {
+            p.error_at_node(a, file, find_spec_node(p, file, spec_key, spec), message, [_]str{ spec }[0..])
+        } else {
+            a.push(&out, spec)
+        }
+    }
+    return out
+}
+
+fn substitute_specs(a: Allocator, inout specs: Buf(str), base_path: str) void {
+    var i: i64 = 0
+    while (i < @len(specs)) {
+        if (starts_with_config_dir_template(specs[i])) {
+            specs[i] = get_substituted_path_with_config_dir_template(a, specs[i], base_path)
+        }
+        i = i + 1
+    }
+}
+
+// The extension of file among exts, case-sensitively (Go: RootedFilePath.ExtensionIs).
+fn extension_is(file: []u8, e: str) bool {
+    return strings.has_suffix(file, e)
+}
+
+fn change_extension(a: Allocator, file: []u8, e: str) Buf(u8) {
+    return ext.change_extension(a, file, e)
+}
+
+// Removes items[i], keeping the order.
+fn remove_at(a: Allocator, inout items: Buf(Buf(u8)), i: i64) void {
+    var j = i
+    while (j + 1 < @len(items)) {
+        @swap(&items, j, j + 1)
+        j = j + 1
+    }
+    if (a.pop(&items)) |last| {
+        a.free(last)
+    }
+}
+
+// hasFileWithHigherPriorityExtension.
+fn has_file_with_higher_priority_extension(a: Allocator, fs: vfs.MemFS, file: []u8, groups: []Buf(str), literal_keys: []Buf(u8), wildcard_keys: []Buf(u8)) bool {
+    var extension_group: Buf(str) = .empty
+    defer a.free(extension_group)
+    for (groups) |group| {
+        if (ext.file_extension_is_one_of(file, group[0..])) {
+            for (group) |e| {
+                a.push(&extension_group, e)
+            }
+        }
+    }
+    var it_1202: i64 = 0
+    while (it_1202 < @len(extension_group)) {
+        const e = extension_group[it_1202]
+        it_1202 = it_1202 + 1
+        // d.ts files match with .ts extension and with case sensitive sorting the file order for same files with ts tsx and dts extension is
+        // d.ts, .ts, .tsx in that order so we need to handle tsx and dts of same same name case here and in remove files with same extensions
+        // So dont match .d.ts files with .ts extension
+        if (extension_is(file, e) and (e != ext.EXTENSION_TS or !extension_is(file, ext.EXTENSION_DTS))) {
+            return false
+        }
+        const changed = change_extension(a, file, e)
+        defer a.free(changed)
+        const key = fs.canonical_key(a, changed[0..])
+        defer a.free(key)
+        if (contains_key(literal_keys, key[0..]) or contains_key(wildcard_keys, key[0..])) {
+            if (e == ext.EXTENSION_DTS and (extension_is(file, ext.EXTENSION_JS) or extension_is(file, ext.EXTENSION_JSX))) {
+                // LEGACY BEHAVIOR: An off-by-one bug somewhere in the extension priority system for wildcard module loading allowed declaration
+                // files to be loaded alongside their js(x) counterparts. We regard this as generally undesirable, but retain the behavior to
+                // prevent breakage.
+                continue
+            }
+            return true
+        }
+    }
+    return false
+}
+
+fn contains_key(keys: []Buf(u8), key: []u8) bool {
+    for (keys) |k| {
+        if (strings.compare(k[0..], key) == 0) {
+            return true
+        }
+    }
+    return false
+}
+
+fn index_of_key(keys: []Buf(u8), key: []u8) i64 {
+    var i: i64 = 0
+    while (i < @len(keys)) {
+        if (strings.compare(keys[i][0..], key) == 0) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+// getFileNamesFromConfigSpecs: the literal files, then the wildcard files,
+// then the wildcard json files; literal_len is the number of literal ones.
+const FileNames = struct {
+    files: Buf(Buf(u8))
+    literal_len: i64
+}
+
+fn get_file_names_from_config_specs(a: Allocator, fs: vfs.MemFS, validated_file_names: []Buf(u8), include_specs: []str, exclude_specs: []str, base_path: str, options: co.CompilerOptions) FileNames {
+    var literal_keys: Buf(Buf(u8)) = .empty
+    defer a.free(literal_keys)
+    var literal_files: Buf(Buf(u8)) = .empty
+    defer a.free(literal_files)
+    var wildcard_keys: Buf(Buf(u8)) = .empty
+    defer a.free(wildcard_keys)
+    var wildcard_files: Buf(Buf(u8)) = .empty
+    defer a.free(wildcard_files)
+    var json_keys: Buf(Buf(u8)) = .empty
+    defer a.free(json_keys)
+    var json_files: Buf(Buf(u8)) = .empty
+    defer a.free(json_files)
+    // Literal files are always included verbatim. An "include" or "exclude" specification cannot
+    // remove a literal file.
+    for (validated_file_names) |f| {
+        const key = fs.canonical_key(a, f[0..])
+        const at = index_of_key(literal_keys[0..], key[0..])
+        if (at >= 0) {
+            a.free(key)
+            a.free(@replace(&literal_files[at], a.concat(f[0..], "")))
+        } else {
+            a.push(&literal_keys, key)
+            a.push(&literal_files, a.concat(f[0..], ""))
+        }
+    }
+    // Rather than re-query this for each file and filespec, we query the supported extensions
+    // once and store it on the expansion context.
+    const allow_js = options.get_allow_js()
+    const with_json = options.get_resolve_json_module()
+    if (@len(include_specs) > 0) {
+        var flat: Buf(str) = .empty
+        defer a.free(flat)
+        const groups = supported_groups(a, allow_js, with_json)
+        defer a.free(groups)
+        for (groups) |group| {
+            for (group) |e| {
+                a.push(&flat, e)
+            }
+        }
+        const files = vfsmatch.read_directory(a, fs, base_path, flat[0..], exclude_specs, include_specs, vfsmatch.UNLIMITED_DEPTH)
+        defer a.free(files)
+        var json_includes: Buf(str) = .empty
+        defer a.free(json_includes)
+        for (include_specs) |inc| {
+            if (strings.has_suffix(inc, ext.EXTENSION_JSON)) {
+                a.push(&json_includes, inc)
+            }
+        }
+        const json_matcher = vfsmatch.new_spec_matcher(a, json_includes[0..], base_path, vfsmatch.USAGE_FILES, fs.case_sensitivity)
+        defer json_matcher.free(a)
+        const ext_groups = supported_groups(a, allow_js, false)
+        defer a.free(ext_groups)
+        for (files) |file| {
+            if (extension_is(file[0..], ext.EXTENSION_JSON)) {
+                if (json_matcher.match_index(a, file[0..]) != -1) {
+                    const key = fs.canonical_key(a, file[0..])
+                    if (!contains_key(literal_keys[0..], key[0..]) and !contains_key(json_keys[0..], key[0..])) {
+                        a.push(&json_keys, key)
+                        a.push(&json_files, a.concat(file[0..], ""))
+                    } else {
+                        a.free(key)
+                    }
+                }
+                continue
+            }
+            // If we have already included a literal or wildcard path with a
+            // higher priority extension, we should skip this file.
+            //
+            // This handles cases where we may encounter both <file>.ts and
+            // <file>.d.ts (or <file>.js if "allowJs" is enabled) in the same
+            // directory when they are compilation outputs.
+            if (has_file_with_higher_priority_extension(a, fs, file[0..], ext_groups[0..], literal_keys[0..], wildcard_keys[0..])) {
+                continue
+            }
+            // We may have included a wildcard path with a lower priority
+            // extension due to the user-defined order of entries in the
+            // "include" array. If there is a lower priority extension in the
+            // same directory, we should remove it.
+            remove_wildcard_files_with_lower_priority_extension(a, fs, file[0..], ext_groups[0..], &wildcard_keys, &wildcard_files)
+            const key = fs.canonical_key(a, file[0..])
+            if (!contains_key(literal_keys[0..], key[0..]) and !contains_key(wildcard_keys[0..], key[0..])) {
+                a.push(&wildcard_keys, key)
+                a.push(&wildcard_files, a.concat(file[0..], ""))
+            } else {
+                a.free(key)
+            }
+        }
+    }
+    var out: Buf(Buf(u8)) = .empty
+    for (literal_files) |f| {
+        a.push(&out, a.concat(f[0..], ""))
+    }
+    for (wildcard_files) |f| {
+        a.push(&out, a.concat(f[0..], ""))
+    }
+    for (json_files) |f| {
+        a.push(&out, a.concat(f[0..], ""))
+    }
+    return FileNames{ .files = out, .literal_len = @len(literal_files) }
+}
+
+// GetSupportedExtensions and GetSupportedExtensionsWithJsonIfResolveJsonModule, copied.
+fn supported_groups(a: Allocator, allow_js: bool, with_json: bool) Buf(Buf(str)) {
+    var out: Buf(Buf(str)) = .empty
+    if (allow_js) {
+        if (with_json) {
+            copy_groups(a, &out, ext.ALL_SUPPORTED_EXTENSIONS_WITH_JSON[0..])
+        } else {
+            copy_groups(a, &out, ext.ALL_SUPPORTED_EXTENSIONS[0..])
+        }
+    } else if (with_json) {
+        copy_groups(a, &out, ext.SUPPORTED_TS_EXTENSIONS_WITH_JSON[0..])
+    } else {
+        copy_groups(a, &out, ext.SUPPORTED_TS_EXTENSIONS[0..])
+    }
+    return out
+}
+
+fn copy_groups(a: Allocator, inout out: Buf(Buf(str)), groups: []Buf(str)) void {
+    for (groups) |group| {
+        var g: Buf(str) = .empty
+        for (group) |e| {
+            a.push(&g, e)
+        }
+        a.push(&out, g)
+    }
+}
+
+// removeWildcardFilesWithLowerPriorityExtension.
+fn remove_wildcard_files_with_lower_priority_extension(a: Allocator, fs: vfs.MemFS, file: []u8, groups: []Buf(str), inout wildcard_keys: Buf(Buf(u8)), inout wildcard_files: Buf(Buf(u8))) void {
+    var extension_group: Buf(str) = .empty
+    defer a.free(extension_group)
+    for (groups) |group| {
+        if (ext.file_extension_is_one_of(file, group[0..])) {
+            for (group) |e| {
+                a.push(&extension_group, e)
+            }
+        }
+    }
+    var i: i64 = @len(extension_group) - 1
+    while (i >= 0) {
+        const e = extension_group[i]
+        if (extension_is(file, e)) {
+            return
+        }
+        const changed = change_extension(a, file, e)
+        defer a.free(changed)
+        const key = fs.canonical_key(a, changed[0..])
+        defer a.free(key)
+        const at = index_of_key(wildcard_keys[0..], key[0..])
+        if (at >= 0) {
+            remove_at(a, &wildcard_keys, at)
+            remove_at(a, &wildcard_files, at)
+        }
+        i = i - 1
+    }
+}
+
+// core.StringifyJson of a []any of strings, compactly.
+fn stringify_specs(a: Allocator, store: values.ValueStore, list: values.ValueId) str {
+    var out: Buf(u8) = .empty
+    defer a.free(out)
+    a.push(&out, '[')
+    if (list != values.VALUE_ID_NONE) {
+        var first = true
+        for (store.items_of(list)) |it| {
+            if (!first) {
+                a.push(&out, ',')
+            }
+            first = false
+            append_json(a, &out, store, it)
+        }
+    }
+    a.push(&out, ']')
+    return leak_copy(a, out[0..])
+}
+
+fn append_json(a: Allocator, inout out: Buf(u8), store: values.ValueStore, v: values.ValueId) void {
+    const x = store.get(v)
+    switch (x.kind) {
+        values.VALUE_KIND_STRING => {
+            a.push(&out, '"')
+            for (x.string) |c| {
+                if (c == '"' or c == '\\') {
+                    a.push(&out, '\\')
+                    a.push(&out, c)
+                } else if (c < 0x20) {
+                    a.append_str(&out, "\\u00")
+                    a.push(&out, "0123456789abcdef"[@as(i64, c >> 4)])
+                    a.push(&out, "0123456789abcdef"[@as(i64, c & 15)])
+                } else {
+                    a.push(&out, c)
+                }
+            }
+            a.push(&out, '"')
+        }
+        values.VALUE_KIND_BOOLEAN => { a.append_str(&out, if (x.boolean) "true" else "false") }
+        values.VALUE_KIND_NULL => { a.append_str(&out, "null") }
+        values.VALUE_KIND_NUMBER => {
+            const s = jsnum_str.to_string(a, @as(jsnum.Number, x.number))
+            defer a.free(s)
+            a.append_str(&out, s[0..])
+        }
+        else => { a.append_str(&out, "null") }
+    }
+}
+
+// GetParsedCommandLineOfConfigFile: reads and parses config_file_name, with
+// the command line's options (command_line, a converted OptionMap in its
+// store; may be empty) over the config's.
+fn get_parsed_command_line_of_config_file(a: Allocator, config_file_name: str, fs: vfs.MemFS, command_line: values.OptionMap, command_line_store: values.ValueStore) ParsedConfig {
+    var p = ConfigParser{
+        .factory = ast.new_ast_store(a),
+        .diags = diag.new_diagnostic_store(a),
+        .store = values.new_value_store(a),
+        .errors = .empty,
+        .case_sensitivity = fs.case_sensitivity,
+    }
+    const read = fs.read_file_path(a, config_file_name)
+    if (!read.ok) {
+        // these are unrecoverable errors--exit to report them as diagnostics
+        p.compiler_error(a, dg.CANNOT_READ_FILE_0, [_]str{ config_file_name }[0..])
+        return ParsedConfig{
+            .options = co.empty_compiler_options(),
+            .path_options = co.empty_compiler_path_options(),
+            .file_names = .empty,
+            .literal_file_names_len = 0,
+            .project_references = .empty,
+            .raw = values.VALUE_ID_NONE,
+            .store = p.store,
+            .factory = p.factory,
+            .diags = p.diags,
+            .errors = p.errors,
+            .config_file = ast.NODE_ID_NONE,
+            .compile_on_save = false,
+        }
+    }
+    const file = p.parse_json_file(a, config_file_name, read.contents)
+    const base_path = directory_of(a, config_file_name)
+    const result = parse_json_config_file_content_worker(a, &p, fs, file, base_path, command_line, command_line_store, config_file_name)
+    p.free(a)
+    return result
+}
+
+// parseJsonConfigFileContentWorker, for a config file.
+fn parse_json_config_file_content_worker(a: Allocator, inout p: ConfigParser, fs: vfs.MemFS, file: ast.NodeId, base_path: str, existing: values.OptionMap, existing_store: values.ValueStore, config_file_name: str) ParsedConfig {
+    const base_path_for_file_names = if (@len(config_file_name) != 0) directory_of(a, config_file_name) else base_path
+    const no_stack: Buf(Buf(u8)) = .empty
+    defer a.free(no_stack)
+    var parsed = p.parse_config(a, fs, file, base_path, config_file_name, no_stack[0..])
+
+    // The command line's options over the config's (their values move into this store).
+    var i: i64 = 0
+    while (i < @len(existing.keys)) {
+        parsed.options.set(a, existing.keys[i], copy_value(a, &p.store, existing_store, existing.values[i]))
+        i = i + 1
+    }
+    substitute_config_dir_templates(a, &parsed.options, &p.store, base_path_for_file_names)
+    var options = co.empty_compiler_options()
+    var path_options = co.empty_compiler_path_options()
+    ph.convert_map_to_compiler_options(a, parsed.options, p.store, &options, &path_options)
+    if (@len(parsed.paths_base_path) != 0 and @len(path_options.paths) > 0) {
+        options.paths_base_path = parsed.paths_base_path
+    }
+    if (@len(config_file_name) != 0) {
+        options.config_file_path = config_file_name
+    }
+
+    const raw = parsed.raw
+    const references_of_raw = get_list_from_raw(p.store, raw, "references")
+    const file_specs = get_list_from_raw(p.store, raw, "files")
+    if (file_specs != values.VALUE_ID_NONE) {
+        const has_zero_or_no_references = references_of_raw == values.VALUE_ID_NONE or @len(p.store.items_of(references_of_raw)) == 0
+        const extends_value = if (raw != values.VALUE_ID_NONE) p.store.object_get(raw, "extends") else values.VALUE_ID_NONE
+        if (@len(p.store.items_of(file_specs)) == 0 and has_zero_or_no_references and is_null(p.store, extends_value)) {
+            const file_name = if (@len(config_file_name) != 0) config_file_name else "tsconfig.json"
+            const property = find_root_property(p, file, "files")
+            const node_value = if (property != ast.NODE_ID_NONE) p.factory.property_assignment(property).initializer else ast.NODE_ID_NONE
+            p.error_at_node(a, file, node_value, dg.THE_FILES_LIST_IN_CONFIG_FILE_0_IS_EMPTY, [_]str{ file_name }[0..])
+        }
+    }
+    var include_specs = get_list_from_raw(p.store, raw, "include")
+    var exclude_specs = get_list_from_raw(p.store, raw, "exclude")
+    const exclude_present = raw != values.VALUE_ID_NONE and p.store.object_get(raw, "exclude") != values.VALUE_ID_NONE and !is_null(p.store, p.store.object_get(raw, "exclude"))
+    if (!exclude_present) {
+        var defaults: Buf(values.ValueId) = .empty
+        defer a.free(defaults)
+        if (@len(options.out_dir) != 0) {
+            a.push(&defaults, p.store.new_string(a, options.out_dir))
+        }
+        if (@len(options.declaration_dir) != 0) {
+            a.push(&defaults, p.store.new_string(a, options.declaration_dir))
+        }
+        if (@len(defaults) > 0) {
+            exclude_specs = p.store.new_list(a, defaults[0..])
+        }
+    }
+    if (file_specs == values.VALUE_ID_NONE and include_specs == values.VALUE_ID_NONE) {
+        include_specs = p.store.new_list(a, [_]values.ValueId{ p.store.new_string(a, DEFAULT_INCLUDE_SPEC) }[0..])
+    }
+    var validated_include_specs: Buf(str) = .empty
+    defer a.free(validated_include_specs)
+    if (include_specs != values.VALUE_ID_NONE) {
+        const v = validate_specs(&p, a, include_specs, true, base_path_for_file_names, file, "include")
+        a.free(@replace(&validated_include_specs, v))
+        substitute_specs(a, &validated_include_specs, base_path_for_file_names)
+    }
+    var validated_exclude_specs: Buf(str) = .empty
+    defer a.free(validated_exclude_specs)
+    if (exclude_specs != values.VALUE_ID_NONE) {
+        const v = validate_specs(&p, a, exclude_specs, false, base_path_for_file_names, file, "exclude")
+        a.free(@replace(&validated_exclude_specs, v))
+        substitute_specs(a, &validated_exclude_specs, base_path_for_file_names)
+    }
+    var validated_file_names: Buf(Buf(u8)) = .empty
+    defer a.free(validated_file_names)
+    if (file_specs != values.VALUE_ID_NONE) {
+        var spec_values: Buf(values.ValueId) = .empty
+        defer a.free(spec_values)
+        for (p.store.items_of(file_specs)) |it| {
+            a.push(&spec_values, it)
+        }
+        for (spec_values) |v| {
+            if (p.store.kind(v) != values.VALUE_KIND_STRING) {
+                continue
+            }
+            const spec = p.store.get(v).string
+            if (clp.is_network_path_value(a, spec, base_path_for_file_names)) {
+                p.error_at_node(a, file, find_spec_node(p, file, "files", spec), dg.NETWORK_PATH_0_IS_NOT_SUPPORTED, [_]str{ spec }[0..])
+                continue
+            }
+            const substituted = if (starts_with_config_dir_template(spec)) get_substituted_path_with_config_dir_template(a, spec, base_path_for_file_names) else spec
+            if (@len(substituted) == 0) {
+                a.push(&validated_file_names, a.concat(base_path_for_file_names, ""))
+            } else {
+                a.push(&validated_file_names, tspath.get_normalized_absolute_path(a, substituted, @as(rp.RootedDirectoryPath, base_path_for_file_names)))
+            }
+        }
+    }
+
+    const names = get_file_names_from_config_specs(a, fs, validated_file_names[0..], validated_include_specs[0..], validated_exclude_specs[0..], base_path_for_file_names, options)
+    const can_report_no_input_files = raw == values.VALUE_ID_NONE or (p.store.object_get(raw, "files") == values.VALUE_ID_NONE and p.store.object_get(raw, "references") == values.VALUE_ID_NONE)
+    if (@len(names.files) == 0 and can_report_no_input_files) {
+        const includes_json = stringify_specs(a, p.store, include_specs)
+        const excludes_json = stringify_specs(a, p.store, exclude_specs)
+        p.compiler_error(a, dg.NO_INPUTS_WERE_FOUND_IN_CONFIG_FILE_0_SPECIFIED_INCLUDE_PATHS_WERE_1_AND_EXCLUDE_PATHS_WERE_2, [_]str{ config_file_name, includes_json, excludes_json }[0..])
+    }
+
+    // getProjectReferences
+    var project_references: Buf(Buf(u8)) = .empty
+    if (references_of_raw != values.VALUE_ID_NONE) {
+        var refs: Buf(values.ValueId) = .empty
+        defer a.free(refs)
+        for (p.store.items_of(references_of_raw)) |it| {
+            a.push(&refs, it)
+        }
+        var index: i64 = 0
+        while (index < @len(refs)) {
+            const reference = refs[index]
+            if (p.store.kind(reference) == values.VALUE_KIND_OBJECT) {
+                const path_value = p.store.object_get(reference, "path")
+                const circular = p.store.object_get(reference, "circular")
+                if (path_value == values.VALUE_ID_NONE or p.store.kind(path_value) != values.VALUE_KIND_STRING) {
+                    p.error_at_node(a, file, reference_property_node(p, file, index, "path"), dg.COMPILER_OPTION_0_REQUIRES_A_VALUE_OF_TYPE_1, [_]str{ "reference.path", "string" }[0..])
+                } else if (@len(p.store.get(path_value).string) == 0) {
+                    p.error_at_node(a, file, reference_property_node(p, file, index, "path"), dg.COMPILER_OPTION_0_CANNOT_BE_GIVEN_AN_EMPTY_STRING, [_]str{ "reference.path" }[0..])
+                } else if (clp.is_network_path_value(a, p.store.get(path_value).string, base_path_for_file_names)) {
+                    p.error_at_node(a, file, reference_property_node(p, file, index, "path"), dg.NETWORK_PATH_0_IS_NOT_SUPPORTED, [_]str{ p.store.get(path_value).string }[0..])
+                } else {
+                    if (circular != values.VALUE_ID_NONE and p.store.kind(circular) != values.VALUE_KIND_BOOLEAN) {
+                        p.error_at_node(a, file, reference_property_node(p, file, index, "circular"), dg.COMPILER_OPTION_0_REQUIRES_A_VALUE_OF_TYPE_1, [_]str{ "reference.circular", "boolean" }[0..])
+                    }
+                    a.push(&project_references, tspath.get_normalized_absolute_path(a, p.store.get(path_value).string, @as(rp.RootedDirectoryPath, base_path_for_file_names)))
+                }
+            }
+            index = index + 1
+        }
+    }
+
+    var compile_on_save = false
+    if (raw != values.VALUE_ID_NONE) {
+        const cos = p.store.object_get(raw, "compileOnSave")
+        if (cos != values.VALUE_ID_NONE and p.store.kind(cos) == values.VALUE_KIND_BOOLEAN) {
+            compile_on_save = p.store.get(cos).boolean
+        }
+    }
+    parsed.free(a)
+    return ParsedConfig{
+        .options = options,
+        .path_options = path_options,
+        .file_names = names.files,
+        .literal_file_names_len = names.literal_len,
+        .project_references = project_references,
+        .raw = raw,
+        .store = @replace(&p.store, values.new_value_store(a)),
+        .factory = @replace(&p.factory, ast.new_ast_store(a)),
+        .diags = @replace(&p.diags, diag.new_diagnostic_store(a)),
+        .errors = @replace(&p.errors, .empty),
+        .config_file = file,
+        .compile_on_save = compile_on_save,
+    }
+}
+
+// A copy of value from another store in store.
+fn copy_value(a: Allocator, inout store: values.ValueStore, from: values.ValueStore, value: values.ValueId) values.ValueId {
+    const v = from.get(value)
+    switch (v.kind) {
+        values.VALUE_KIND_LIST => {
+            var items: Buf(values.ValueId) = .empty
+            defer a.free(items)
+            for (from.items_of(value)) |it| {
+                a.push(&items, copy_value(a, &store, from, it))
+            }
+            return store.new_list(a, items[0..])
+        }
+        values.VALUE_KIND_OBJECT => {
+            var keys: Buf(str) = .empty
+            defer a.free(keys)
+            var items: Buf(values.ValueId) = .empty
+            defer a.free(items)
+            for (from.keys_of(value)) |k| {
+                a.push(&keys, k)
+            }
+            for (from.items_of(value)) |it| {
+                a.push(&items, copy_value(a, &store, from, it))
+            }
+            return store.new_object(a, keys[0..], items[0..])
+        }
+        else => {
+            return store.add(a, v)
+        }
+    }
+}

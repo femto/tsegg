@@ -6,6 +6,7 @@ uses alloc
 
 const map = @import("std/map")
 const strings = @import("../go/strings.egg")
+const stringutil = @import("../stringutil/util.egg")
 const tspath = @import("../tspath/path.egg")
 const dynamic = @import("../tspath/dynamic.egg")
 const vfs = @import("vfs.egg")
@@ -388,47 +389,15 @@ fn next_path_part(s: []u8, offset_in: i64) PathPart {
     return PathPart{ .start = offset, .end = end, .next_offset = end, .ok = true }
 }
 
-// The byte length of the UTF-8 rune starting at s[i] (1 for an invalid byte, as Go's DecodeRuneInString).
+// The byte length of the UTF-8 rune starting at s[i]: Go's
+// utf8.DecodeRuneInString, which is 1 for an invalid encoding.
 fn rune_size(s: []u8, i: i64) i64 {
-    const c = s[i]
-    var n: i64 = 1
-    if (c >= 0xf0 and c < 0xf8) {
-        n = 4
-    } else if (c >= 0xe0) {
-        n = 3
-    } else if (c >= 0xc0) {
-        n = 2
-    }
-    if (n == 1 or i + n > @len(s)) {
-        return 1
-    }
-    var k: i64 = 1
-    while (k < n) {
-        if (s[i + k] < 0x80 or s[i + k] >= 0xc0) {
-            return 1
-        }
-        k = k + 1
-    }
-    return n
+    return stringutil.decode_rune(s[i..]).size
 }
 
-fn lower_ascii(c: u8) u8 {
-    return if (c >= 'A' and c <= 'Z') c + 32 else c
-}
-
-// strings.EqualFold for the ASCII paths and names glob matching compares.
+// strings.EqualFold: equal under simple Unicode case folding.
 fn equal_fold(x: []u8, y: []u8) bool {
-    if (@len(x) != @len(y)) {
-        return false
-    }
-    var i: i64 = 0
-    while (i < @len(x)) {
-        if (lower_ascii(x[i]) != lower_ascii(y[i])) {
-            return false
-        }
-        i = i + 1
-    }
-    return true
+    return strings.equal_fold(x, y)
 }
 
 fn contains(s: []u8, sub: []u8) bool {

@@ -66,6 +66,34 @@ const TypeBinding = struct {
     alias_tps_len: i64
 }
 
+// A module specifier of a file and the file it resolves to (NODE_ID_NONE if unresolved).
+const ModuleLink = struct {
+    file: ast.NodeId
+    name: str
+    target: ast.NodeId
+}
+
+// What a module exports under a name: a value, a type, or both.
+const ExportEntry = struct {
+    name: str
+    value_type: types.TypeId // TYPE_ID_NONE if no value
+    type_id: types.TypeId // TYPE_ID_NONE if no type
+}
+
+// A checked module's exports: export_entries[start..start+len].
+const FileExports = struct {
+    file: ast.NodeId
+    start: i64
+    len: i64
+}
+
+// `import * as name`: qualified type names `name.T` look in target's exports.
+const NamespaceBinding = struct {
+    name: str
+    target: ast.NodeId
+    depth: i64
+}
+
 const CheckResult = struct {
     diags: diag.DiagnosticStore
     diag_ids: Buf(diag.DiagnosticId)
@@ -122,6 +150,12 @@ const Checker = struct {
     // Return expression types of the function bodies being checked without a return type annotation.
     inferred_returns: Buf(types.TypeId)
     instantiation_depth: i64
+    // Cross-file: the program's module resolutions, each checked module's
+    // exports, and namespace imports (for qualified type names).
+    module_links: Buf(ModuleLink)
+    file_exports: Buf(FileExports)
+    export_entries: Buf(ExportEntry)
+    namespace_bindings: Buf(NamespaceBinding)
 
     fn free(sink self: Checker, a: Allocator) void {
         self.ts.free(a)
@@ -140,6 +174,10 @@ const Checker = struct {
         a.free(self.tp_pool)
         a.free(self.infer_type_params)
         a.free(self.inferred_returns)
+        a.free(self.module_links)
+        a.free(self.file_exports)
+        a.free(self.export_entries)
+        a.free(self.namespace_bindings)
     }
 
     fn push_scope(inout self: Checker) void {
@@ -152,6 +190,9 @@ const Checker = struct {
         }
         while (@len(self.type_bindings) > 0 and self.type_bindings[@len(self.type_bindings) - 1].scope_depth == self.scope_depth) {
             _ = a.pop(&self.type_bindings)
+        }
+        while (@len(self.namespace_bindings) > 0 and self.namespace_bindings[@len(self.namespace_bindings) - 1].depth == self.scope_depth) {
+            _ = a.pop(&self.namespace_bindings)
         }
         self.scope_depth = self.scope_depth - 1
     }
@@ -1172,6 +1213,352 @@ const Checker = struct {
         return self.ts.any_type
     }
 
+    // `ns.T` where ns is a namespace import: T among the module's exported types.
+    fn get_type_from_qualified_name(inout self: Checker, a: Allocator, f: ast.AstStore, name: ast.NodeId) types.TypeId {
+        const qn = f.qualified_name(name)
+        if (f.kind(qn.left) != kind_gen.KIND_IDENTIFIER or f.kind(qn.right) != kind_gen.KIND_IDENTIFIER) {
+            return self.ts.any_type
+        }
+        const ns_name = f.identifier(qn.left).text
+        var i: i64 = @len(self.namespace_bindings) - 1
+        while (i >= 0) {
+            if (self.namespace_bindings[i].name == ns_name) {
+                const e = self.find_export(self.namespace_bindings[i].target, f.identifier(qn.right).text)
+                if (e >= 0 and self.export_entries[e].type_id != types.TYPE_ID_NONE) {
+                    return self.export_entries[e].type_id
+                }
+                return self.ts.any_type
+            }
+            i = i - 1
+        }
+        return self.ts.any_type
+    }
+
+    // The file name resolves to from file: found is false when the program has no such import.
+    fn module_target(self: Checker, file: ast.NodeId, name: str) ast.NodeId {
+        for (self.module_links) |ml| {
+            if (ml.file == file and ml.name == name) {
+                return ml.target
+            }
+        }
+        return ast.NODE_ID_NONE
+    }
+
+    fn exports_index(self: Checker, file: ast.NodeId) i64 {
+        var i: i64 = 0
+        while (i < @len(self.file_exports)) {
+            if (self.file_exports[i].file == file) {
+                return i
+            }
+            i = i + 1
+        }
+        return -1
+    }
+
+    // The index in export_entries of target's export name, or -1.
+    fn find_export(self: Checker, target: ast.NodeId, name: str) i64 {
+        const fi = self.exports_index(target)
+        if (fi < 0) {
+            return -1
+        }
+        const fe = self.file_exports[fi]
+        var i = fe.start
+        while (i < fe.start + fe.len) {
+            if (self.export_entries[i].name == name) {
+                return i
+            }
+            i = i + 1
+        }
+        return -1
+    }
+
+    // The resolved module of a module specifier, reporting TS2307 when there is none.
+    // known is false for a module not checked yet (an import cycle), whose names are any.
+    fn resolve_module_specifier(inout self: Checker, a: Allocator, f: ast.AstStore, specifier: ast.NodeId) ast.NodeId {
+        if (specifier == ast.NODE_ID_NONE or f.kind(specifier) != kind_gen.KIND_STRING_LITERAL) {
+            return ast.NODE_ID_NONE
+        }
+        const name = f.string_literal(specifier).text
+        const target = self.module_target(self.sf_id, name)
+        if (target == ast.NODE_ID_NONE) {
+            self.error_at_node(a, f, specifier, dg.CANNOT_FIND_MODULE_0_OR_ITS_CORRESPONDING_TYPE_DECLARATIONS, [_]str{ name }[0..])
+        }
+        return target
+    }
+
+    fn quoted_module_name(self: Checker, a: Allocator, f: ast.AstStore, specifier: ast.NodeId) str {
+        const q = a.concat("\"", f.string_literal(specifier).text)
+        defer a.free(q)
+        const q2 = a.concat(q[0..], "\"")
+        defer a.free(q2)
+        return a.leak(q2)
+    }
+
+    // Defines local as what target exports under name (any for an unchecked module),
+    // reporting TS2305 at error_node when the module has no such export.
+    fn bind_imported_name(inout self: Checker, a: Allocator, f: ast.AstStore, specifier: ast.NodeId, target: ast.NodeId, name: str, local: str, error_node: ast.NodeId) void {
+        var value_t = self.ts.any_type
+        var type_t = self.ts.any_type
+        if (target != ast.NODE_ID_NONE and self.exports_index(target) >= 0) {
+            const e = self.find_export(target, name)
+            if (e < 0) {
+                const module_name = self.quoted_module_name(a, f, specifier)
+                self.error_at_node(a, f, error_node, dg.MODULE_0_HAS_NO_EXPORTED_MEMBER_1, [_]str{ module_name, name }[0..])
+            } else {
+                value_t = self.export_entries[e].value_type
+                type_t = self.export_entries[e].type_id
+            }
+        }
+        if (value_t != types.TYPE_ID_NONE) {
+            self.define_value(a, local, value_t, true)
+        }
+        if (type_t != types.TYPE_ID_NONE) {
+            self.define_type(a, local, type_t)
+        }
+    }
+
+    // The import declarations of a module, bound before its declarations are hoisted.
+    fn bind_imports(inout self: Checker, a: Allocator, f: ast.AstStore, stmts: []ast.NodeId) void {
+        for (stmts) |s| {
+            if (f.kind(s) != kind_gen.KIND_IMPORT_DECLARATION) {
+                continue
+            }
+            const id = f.import_declaration(s)
+            const target = self.resolve_module_specifier(a, f, id.module_specifier)
+            if (id.import_clause == ast.NODE_ID_NONE) {
+                continue
+            }
+            const clause = f.import_clause(id.import_clause)
+            if (clause.name != ast.NODE_ID_NONE) {
+                self.bind_imported_name(a, f, id.module_specifier, target, "default", f.identifier(clause.name).text, clause.name)
+            }
+            if (clause.named_bindings == ast.NODE_ID_NONE) {
+                continue
+            }
+            if (f.kind(clause.named_bindings) == kind_gen.KIND_NAMESPACE_IMPORT) {
+                const local = f.identifier(f.namespace_import(clause.named_bindings).name).text
+                self.define_value(a, local, self.namespace_object_type(a, target), true)
+                a.push(&self.namespace_bindings, NamespaceBinding{ .name = local, .target = target, .depth = self.scope_depth })
+                continue
+            }
+            for (f.node_list_nodes(f.named_imports(clause.named_bindings).elements)) |el| {
+                const sp = f.import_specifier(el)
+                const local = f.identifier(sp.name).text
+                const imported_node = if (sp.property_name != ast.NODE_ID_NONE) sp.property_name else sp.name
+                const imported = module_export_name_text(f, imported_node)
+                self.bind_imported_name(a, f, id.module_specifier, target, imported, local, imported_node)
+            }
+        }
+    }
+
+    // The value of `import * as ns`: an object with the module's exported values.
+    fn namespace_object_type(inout self: Checker, a: Allocator, target: ast.NodeId) types.TypeId {
+        const fi = self.exports_index(target)
+        if (fi < 0) {
+            return self.ts.any_type
+        }
+        var props: Buf(types.PropertyInfo) = .empty
+        defer a.free(props)
+        const fe = self.file_exports[fi]
+        var i = fe.start
+        while (i < fe.start + fe.len) {
+            const e = self.export_entries[i]
+            if (e.value_type != types.TYPE_ID_NONE and e.name != "default") {
+                a.push(&props, types.PropertyInfo{ .name = e.name, .type_id = e.value_type, .is_optional = false, .is_readonly = true })
+            }
+            i = i + 1
+        }
+        return self.ts.new_object_type(
+            a,
+            tf.OBJECT_FLAGS_ANONYMOUS,
+            "",
+            [_]types.TypeId{ types.TYPE_ID_NONE }[0..0],
+            [_]types.TypeId{ types.TYPE_ID_NONE }[0..0],
+            props[0..],
+            [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0],
+            [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0],
+            [_]types.IndexInfo{ types.IndexInfo{ .param_name = "", .key_type = types.TYPE_ID_NONE, .value_type = types.TYPE_ID_NONE, .is_readonly = false } }[0..0],
+        )
+    }
+
+    // The local value and type named name in the module's scope, as an export.
+    fn export_local(inout self: Checker, a: Allocator, f: ast.AstStore, inout entries: Buf(ExportEntry), local: str, exported: str) void {
+        const vi = self.lookup_value(local)
+        const value_t = if (vi >= 0) self.values[vi].type_id else types.TYPE_ID_NONE
+        const type_t = self.lookup_type(a, f, local)
+        if (value_t != types.TYPE_ID_NONE or type_t != types.TYPE_ID_NONE) {
+            add_export(a, &entries, exported, value_t, type_t)
+        }
+    }
+
+    // A checked module's exports, recorded for the modules that import it.
+    fn collect_exports(inout self: Checker, a: Allocator, f: ast.AstStore, file: ast.NodeId, stmts: []ast.NodeId) void {
+        var entries: Buf(ExportEntry) = .empty
+        defer a.free(entries)
+        for (stmts) |s| {
+            const k = f.kind(s)
+            if (k == kind_gen.KIND_EXPORT_DECLARATION) {
+                const ed = f.export_declaration(s)
+                var target = ast.NODE_ID_NONE
+                if (ed.module_specifier != ast.NODE_ID_NONE) {
+                    target = self.resolve_module_specifier(a, f, ed.module_specifier)
+                }
+                if (ed.export_clause == ast.NODE_ID_NONE) {
+                    // export * from "m": its exports but default
+                    const fi = self.exports_index(target)
+                    if (fi >= 0) {
+                        const fe = self.file_exports[fi]
+                        var i = fe.start
+                        while (i < fe.start + fe.len) {
+                            const e = self.export_entries[i]
+                            if (e.name != "default") {
+                                add_export(a, &entries, e.name, e.value_type, e.type_id)
+                            }
+                            i = i + 1
+                        }
+                    }
+                    continue
+                }
+                if (f.kind(ed.export_clause) == kind_gen.KIND_NAMESPACE_EXPORT) {
+                    const nm = module_export_name_text(f, f.namespace_export(ed.export_clause).name)
+                    add_export(a, &entries, nm, self.namespace_object_type(a, target), types.TYPE_ID_NONE)
+                    continue
+                }
+                for (f.node_list_nodes(f.named_exports(ed.export_clause).elements)) |el| {
+                    const sp = f.export_specifier(el)
+                    const exported = module_export_name_text(f, sp.name)
+                    const local_node = if (sp.property_name != ast.NODE_ID_NONE) sp.property_name else sp.name
+                    const local = module_export_name_text(f, local_node)
+                    if (ed.module_specifier != ast.NODE_ID_NONE) {
+                        if (target != ast.NODE_ID_NONE and self.exports_index(target) >= 0) {
+                            const e = self.find_export(target, local)
+                            if (e < 0) {
+                                const module_name = self.quoted_module_name(a, f, ed.module_specifier)
+                                self.error_at_node(a, f, local_node, dg.MODULE_0_HAS_NO_EXPORTED_MEMBER_1, [_]str{ module_name, local }[0..])
+                            } else {
+                                add_export(a, &entries, exported, self.export_entries[e].value_type, self.export_entries[e].type_id)
+                            }
+                        }
+                    } else {
+                        self.export_local(a, f, &entries, local, exported)
+                    }
+                }
+                continue
+            }
+            if (k == kind_gen.KIND_EXPORT_ASSIGNMENT) {
+                const ea = f.export_assignment(s)
+                if (!ea.is_export_equals) {
+                    var t = self.ts.any_type
+                    if (self.node_types.get(ea.expression)) |cached| {
+                        t = cached
+                    }
+                    add_export(a, &entries, "default", t, types.TYPE_ID_NONE)
+                }
+                continue
+            }
+            if (!te.has_any_modifier(f, statement_modifiers(f, s), mf.MODIFIER_FLAGS_EXPORT)) {
+                continue
+            }
+            const is_default = te.has_any_modifier(f, statement_modifiers(f, s), mf.MODIFIER_FLAGS_DEFAULT)
+            const name_node = declaration_name(f, s)
+            if (k == kind_gen.KIND_VARIABLE_STATEMENT) {
+                const dl = f.variable_statement(s).declaration_list
+                for (f.node_list_nodes(f.variable_declaration_list(dl).declarations)) |d| {
+                    const vd = f.variable_declaration(d)
+                    if (vd.name != ast.NODE_ID_NONE and f.kind(vd.name) == kind_gen.KIND_IDENTIFIER) {
+                        const nm = f.identifier(vd.name).text
+                        self.export_local(a, f, &entries, nm, nm)
+                    }
+                }
+            } else if (name_node != ast.NODE_ID_NONE and f.kind(name_node) == kind_gen.KIND_IDENTIFIER) {
+                const nm = f.identifier(name_node).text
+                self.export_local(a, f, &entries, nm, if (is_default) "default" else nm)
+            }
+        }
+        const start = @len(self.export_entries)
+        for (entries) |e| {
+            a.push(&self.export_entries, e)
+        }
+        a.push(&self.file_exports, FileExports{ .file = file, .start = start, .len = @len(entries) })
+    }
+
+    // Script files share one global scope: their declarations are hoisted
+    // into it before any file is checked, so each file sees the others'.
+    fn hoist_globals(inout self: Checker, a: Allocator, f: ast.AstStore, files: []ast.NodeId) void {
+        for (files) |file| {
+            if (!ast_util.is_external_or_common_js_module(f, file)) {
+                self.sf_id = file
+                self.predeclare_types(a, f, f.node_list_nodes(f.source_file(file).statements))
+            }
+        }
+        for (files) |file| {
+            if (!ast_util.is_external_or_common_js_module(f, file)) {
+                self.sf_id = file
+                const stmts = f.node_list_nodes(f.source_file(file).statements)
+                self.resolve_predeclared_types(a, f, stmts)
+                self.hoist_values(a, f, stmts)
+            }
+        }
+        // `let` and `const` at the top of a script are globals too: their
+        // declared (or, without an annotation, initializer) types, ahead of
+        // their declarations.
+        self.suppress_diags = self.suppress_diags + 1
+        for (files) |file| {
+            if (!ast_util.is_external_or_common_js_module(f, file)) {
+                self.sf_id = file
+                self.resolver.globals = f.locals(file)
+                for (f.node_list_nodes(f.source_file(file).statements)) |s| {
+                    if (f.kind(s) != kind_gen.KIND_VARIABLE_STATEMENT) {
+                        continue
+                    }
+                    const dl = f.variable_statement(s).declaration_list
+                    const dfl = @as(u32, f.flags(dl))
+                    if ((dfl & (@as(u32, nf.NODE_FLAGS_LET) | @as(u32, nf.NODE_FLAGS_CONST))) == 0) {
+                        continue
+                    }
+                    const is_const = (dfl & @as(u32, nf.NODE_FLAGS_CONST)) != 0
+                    for (f.node_list_nodes(f.variable_declaration_list(dl).declarations)) |d| {
+                        const vd = f.variable_declaration(d)
+                        if (vd.name == ast.NODE_ID_NONE or f.kind(vd.name) != kind_gen.KIND_IDENTIFIER) {
+                            continue
+                        }
+                        var vt = self.ts.any_type
+                        if (vd.type_ != ast.NODE_ID_NONE) {
+                            vt = self.get_type_from_type_node(a, f, vd.type_)
+                        } else if (vd.initializer != ast.NODE_ID_NONE) {
+                            const init_t = self.check_expression_worker(a, f, vd.initializer)
+                            vt = if (is_const) init_t else self.widen_literal_type(init_t)
+                        }
+                        self.update_or_define_value(a, f.identifier(vd.name).text, vt, is_const, d)
+                    }
+                }
+            }
+        }
+        self.suppress_diags = self.suppress_diags - 1
+    }
+
+    // Checks one file of a program: a script in the global scope, a module
+    // in its own scope with its imports bound first and its exports recorded.
+    fn check_program_file(inout self: Checker, a: Allocator, f: ast.AstStore, file: ast.NodeId) void {
+        self.sf_id = file
+        const stmts = f.node_list_nodes(f.source_file(file).statements)
+        if (!ast_util.is_external_or_common_js_module(f, file)) {
+            self.resolver.globals = f.locals(file)
+            for (stmts) |s| {
+                self.check_statement(a, f, s)
+            }
+            return
+        }
+        self.push_scope()
+        self.bind_imports(a, f, stmts)
+        self.hoist_declarations(a, f, stmts)
+        for (stmts) |s| {
+            self.check_statement(a, f, s)
+        }
+        self.collect_exports(a, f, file, stmts)
+        self.pop_scope(a)
+    }
+
     fn check_source_file(inout self: Checker, a: Allocator, f: ast.AstStore, sf_id: ast.NodeId) void {
         self.sf_id = sf_id
         if (!ast_util.is_external_or_common_js_module(f, sf_id)) {
@@ -1188,6 +1575,12 @@ const Checker = struct {
     }
 
     fn hoist_declarations(inout self: Checker, a: Allocator, f: ast.AstStore, stmts: []ast.NodeId) void {
+        self.predeclare_types(a, f, stmts)
+        self.resolve_predeclared_types(a, f, stmts)
+        self.hoist_values(a, f, stmts)
+    }
+
+    fn predeclare_types(inout self: Checker, a: Allocator, f: ast.AstStore, stmts: []ast.NodeId) void {
         // Pass 1a: predeclare all type names so forward references like `type A = B; type B = string` resolve
         var i: i64 = 0
         while (i < @len(stmts)) {
@@ -1212,8 +1605,11 @@ const Checker = struct {
             }
             i = i + 1
         }
+    }
+
+    fn resolve_predeclared_types(inout self: Checker, a: Allocator, f: ast.AstStore, stmts: []ast.NodeId) void {
         // Pass 1b: resolve all predeclared type declarations
-        i = 0
+        var i: i64 = 0
         while (i < @len(stmts)) {
             const s = stmts[i]
             switch (f.kind(s)) {
@@ -1236,8 +1632,11 @@ const Checker = struct {
             }
             i = i + 1
         }
+    }
+
+    fn hoist_values(inout self: Checker, a: Allocator, f: ast.AstStore, stmts: []ast.NodeId) void {
         // Pass 2: hoist function declarations and `var` bindings
-        i = 0
+        var i: i64 = 0
         while (i < @len(stmts)) {
             const s = stmts[i]
             if (f.kind(s) == kind_gen.KIND_FUNCTION_DECLARATION) {
@@ -1915,6 +2314,9 @@ const Checker = struct {
                     self.error_at_node(a, f, tr.type_name, dg.CANNOT_FIND_NAME_0, [_]str{ nm }[0..])
                     return self.ts.error_type
                 }
+                if (tr.type_name != ast.NODE_ID_NONE and f.kind(tr.type_name) == kind_gen.KIND_QUALIFIED_NAME) {
+                    return self.get_type_from_qualified_name(a, f, tr.type_name)
+                }
                 return self.ts.any_type
             }
             else => {
@@ -2191,6 +2593,9 @@ const Checker = struct {
             kind_gen.KIND_THROW_STATEMENT => {
                 _ = self.check_expression(a, f, f.throw_statement(n).expression)
             }
+            kind_gen.KIND_EXPORT_ASSIGNMENT => {
+                _ = self.check_expression(a, f, f.export_assignment(n).expression)
+            }
             kind_gen.KIND_TRY_STATEMENT => {
                 const ts = f.try_statement(n)
                 self.check_statement(a, f, ts.try_block)
@@ -2325,6 +2730,9 @@ const Checker = struct {
         while (expr != ast.NODE_ID_NONE and f.kind(expr) == kind_gen.KIND_PARENTHESIZED_EXPRESSION) {
             expr = f.parenthesized_expression(expr).expression
         }
+        if (contextual_type != types.TYPE_ID_NONE and expr != ast.NODE_ID_NONE and f.kind(expr) == kind_gen.KIND_OBJECT_LITERAL_EXPRESSION) {
+            return self.check_object_literal_with_contextual_type(a, f, n, expr, contextual_type)
+        }
         if (contextual_type == types.TYPE_ID_NONE or expr == ast.NODE_ID_NONE or f.kind(expr) != kind_gen.KIND_ARRAY_LITERAL_EXPRESSION or
             self.ts.kind(contextual_type) != types.TYPE_KIND_TUPLE) {
             return self.check_expression(a, f, n)
@@ -2349,6 +2757,57 @@ const Checker = struct {
         }
         const t = self.ts.new_tuple_type(a, ets[0..], efs[0..], false)
         self.node_types.put(a, n, t)
+        return t
+    }
+
+    // An object literal checked against a contextual type keeps the literal
+    // types of the properties whose contextual types have literals (Go:
+    // getWidenedLiteralLikeTypeForContextualType); the others widen as usual.
+    fn check_object_literal_with_contextual_type(inout self: Checker, a: Allocator, f: ast.AstStore, n: ast.NodeId, expr: ast.NodeId, contextual_type: types.TypeId) types.TypeId {
+        var props: Buf(types.PropertyInfo) = .empty
+        defer a.free(props)
+        for (f.node_list_nodes(f.object_literal_expression(expr).properties)) |p| {
+            if (f.kind(p) == kind_gen.KIND_PROPERTY_ASSIGNMENT) {
+                const pa = f.property_assignment(p)
+                if (pa.name == ast.NODE_ID_NONE or f.kind(pa.name) != kind_gen.KIND_IDENTIFIER) {
+                    _ = self.check_expression(a, f, pa.initializer)
+                    continue
+                }
+                const name = f.identifier(pa.name).text
+                const ctx_prop = self.get_property_type(a, contextual_type, name)
+                const raw_val = self.check_expression_with_contextual_type(a, f, pa.initializer, ctx_prop)
+                const keep_literal = ctx_prop != types.TYPE_ID_NONE and flow.some_type_has_flags(&self, a, ctx_prop, tf.TYPE_FLAGS_LITERAL)
+                a.push(&props, types.PropertyInfo{
+                    .name = name,
+                    .type_id = if (keep_literal) raw_val else self.widen_literal_type(raw_val),
+                    .is_optional = false,
+                    .is_readonly = false,
+                })
+            } else if (f.kind(p) == kind_gen.KIND_SHORTHAND_PROPERTY_ASSIGNMENT) {
+                const spa = f.shorthand_property_assignment(p)
+                const raw_val = self.check_expression(a, f, spa.name)
+                a.push(&props, types.PropertyInfo{
+                    .name = f.identifier(spa.name).text,
+                    .type_id = self.widen_literal_type(raw_val),
+                    .is_optional = false,
+                    .is_readonly = false,
+                })
+            }
+        }
+        const t = self.ts.new_object_type(
+            a,
+            tf.OBJECT_FLAGS_ANONYMOUS | tf.OBJECT_FLAGS_OBJECT_LITERAL,
+            "",
+            [_]types.TypeId{ types.TYPE_ID_NONE }[0..0],
+            [_]types.TypeId{ types.TYPE_ID_NONE }[0..0],
+            props[0..],
+            [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0],
+            [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0],
+            [_]types.IndexInfo{ types.IndexInfo{ .param_name = "", .key_type = types.TYPE_ID_NONE, .value_type = types.TYPE_ID_NONE, .is_readonly = false } }[0..0],
+        )
+        if (self.suppress_diags == 0) {
+            self.node_types.put(a, n, t)
+        }
         return t
     }
 
@@ -3183,6 +3642,57 @@ const Checker = struct {
     }
 }
 
+fn add_export(a: Allocator, inout entries: Buf(ExportEntry), name: str, value_type: types.TypeId, type_id: types.TypeId) void {
+    var i: i64 = 0
+    while (i < @len(entries)) {
+        if (entries[i].name == name) {
+            if (value_type != types.TYPE_ID_NONE) {
+                entries[i].value_type = value_type
+            }
+            if (type_id != types.TYPE_ID_NONE) {
+                entries[i].type_id = type_id
+            }
+            return
+        }
+        i = i + 1
+    }
+    a.push(&entries, ExportEntry{ .name = name, .value_type = value_type, .type_id = type_id })
+}
+
+
+// The modifiers of a declaration statement.
+fn statement_modifiers(f: ast.AstStore, s: ast.NodeId) ast.NodeListId {
+    switch (f.kind(s)) {
+        kind_gen.KIND_VARIABLE_STATEMENT => { return f.variable_statement(s).modifiers }
+        kind_gen.KIND_FUNCTION_DECLARATION => { return f.function_declaration(s).modifiers }
+        kind_gen.KIND_CLASS_DECLARATION => { return f.class_declaration(s).modifiers }
+        kind_gen.KIND_INTERFACE_DECLARATION => { return f.interface_declaration(s).modifiers }
+        kind_gen.KIND_TYPE_ALIAS_DECLARATION => { return f.type_alias_declaration(s).modifiers }
+        kind_gen.KIND_ENUM_DECLARATION => { return f.enum_declaration(s).modifiers }
+        else => { return ast.NODE_LIST_ID_NONE }
+    }
+}
+
+// The name of a declaration statement (NODE_ID_NONE if it has none).
+fn declaration_name(f: ast.AstStore, s: ast.NodeId) ast.NodeId {
+    switch (f.kind(s)) {
+        kind_gen.KIND_FUNCTION_DECLARATION => { return f.function_declaration(s).name }
+        kind_gen.KIND_CLASS_DECLARATION => { return f.class_declaration(s).name }
+        kind_gen.KIND_INTERFACE_DECLARATION => { return f.interface_declaration(s).name }
+        kind_gen.KIND_TYPE_ALIAS_DECLARATION => { return f.type_alias_declaration(s).name }
+        kind_gen.KIND_ENUM_DECLARATION => { return f.enum_declaration(s).name }
+        else => { return ast.NODE_ID_NONE }
+    }
+}
+
+// The text of an import or export name: an identifier or a string literal.
+fn module_export_name_text(f: ast.AstStore, n: ast.NodeId) str {
+    if (f.kind(n) == kind_gen.KIND_STRING_LITERAL) {
+        return f.string_literal(n).text
+    }
+    return f.identifier(n).text
+}
+
 fn sort_diagnostics_by_loc(a: Allocator, diags: diag.DiagnosticStore, inout ids: []diag.DiagnosticId) void {
     const n = @len(ids)
     if (n <= 1) {
@@ -3253,7 +3763,7 @@ fn is_aliasable_type_node(f: ast.AstStore, n: ast.NodeId) bool {
 
 // Checks a bound source file: binder.bind_source_file gives the symbols and
 // flow graph, which the result hands back.
-fn check_source_file(a: Allocator, f: ast.AstStore, sink symbols: sym.SymbolStore, sink flows: flw.FlowStore, sf_id: ast.NodeId, opts: CheckerOptions) CheckResult {
+fn check_program(a: Allocator, f: ast.AstStore, sink symbols: sym.SymbolStore, sink flows: flw.FlowStore, files: []ast.NodeId, links: []ModuleLink, opts: CheckerOptions) CheckResult {
     var c = Checker{
         .opts = opts,
         .ts = types.new_type_store(a),
@@ -3263,7 +3773,7 @@ fn check_source_file(a: Allocator, f: ast.AstStore, sink symbols: sym.SymbolStor
         }),
         .diags = diag.new_diagnostic_store(a),
         .diag_ids = .empty,
-        .sf_id = sf_id,
+        .sf_id = if (@len(files) > 0) files[0] else ast.NODE_ID_NONE,
         .values = .empty,
         .type_bindings = .empty,
         .scope_depth = 0,
@@ -3286,8 +3796,18 @@ fn check_source_file(a: Allocator, f: ast.AstStore, sink symbols: sym.SymbolStor
         .infer_type_params = .empty,
         .inferred_returns = .empty,
         .instantiation_depth = 0,
+        .module_links = .empty,
+        .file_exports = .empty,
+        .export_entries = .empty,
+        .namespace_bindings = .empty,
     }
-    c.check_source_file(a, f, sf_id)
+    for (links) |ml| {
+        a.push(&c.module_links, ml)
+    }
+    c.hoist_globals(a, f, files)
+    for (files) |file| {
+        c.check_program_file(a, f, file)
+    }
     sort_diagnostics_by_loc(a, c.diags, &c.diag_ids[0..])
     const out_diags = c.diags
     const out_ids = c.diag_ids
@@ -3305,10 +3825,19 @@ fn check_source_file(a: Allocator, f: ast.AstStore, sink symbols: sym.SymbolStor
     a.free(c.tp_pool)
     a.free(c.infer_type_params)
     a.free(c.inferred_returns)
+    a.free(c.module_links)
+    a.free(c.file_exports)
+    a.free(c.export_entries)
+    a.free(c.namespace_bindings)
     return CheckResult{
         .diags = out_diags,
         .diag_ids = out_ids,
         .symbols = out_symbols,
         .flows = out_flows,
     }
+}
+
+// Checks a single bound source file (a program of one file).
+fn check_source_file(a: Allocator, f: ast.AstStore, sink symbols: sym.SymbolStore, sink flows: flw.FlowStore, sf_id: ast.NodeId, opts: CheckerOptions) CheckResult {
+    return check_program(a, f, symbols, flows, [_]ast.NodeId{ sf_id }[0..], [_]ModuleLink{ ModuleLink{ .file = ast.NODE_ID_NONE, .name = "", .target = ast.NODE_ID_NONE } }[0..0], opts)
 }

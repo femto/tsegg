@@ -47,6 +47,12 @@ const Program = struct {
     // cannot be used) and ones at a `/// <reference>` of a file.
     program_diagnostics: Buf(diag.DiagnosticId)
     file_processing_diagnostics: Buf(diag.DiagnosticId)
+    // Each import's resolution: the importing file, the specifier and the resolved file name ("" if none).
+    pending_links: Buf(PendingLink)
+    // The whole program's semantic diagnostics, made on first use.
+    checked: bool
+    check_diags: diag.DiagnosticStore
+    check_ids: Buf(diag.DiagnosticId)
 
     fn free(sink self: Program, a: Allocator) void {
         self.resolver.free(a)
@@ -58,6 +64,9 @@ const Program = struct {
         a.free(self.file_keys)
         a.free(self.program_diagnostics)
         a.free(self.file_processing_diagnostics)
+        a.free(self.pending_links)
+        self.check_diags.free(a)
+        a.free(self.check_ids)
     }
 
     fn file_name(self: Program, file: ast.NodeId) str {
@@ -87,30 +96,68 @@ const Program = struct {
         return out
     }
 
-    // GetSemanticDiagnostics: checks file. The result holds its own
-    // diagnostics; the program's symbols and flow graph are lent to the
-    // checker and taken back.
-    fn get_semantic_diagnostics(inout self: Program, a: Allocator, file: ast.NodeId) checker.CheckResult {
+    // Checks the whole program once (the checker needs every module's exports),
+    // with each file's include-processor diagnostics among its semantic ones.
+    fn check(inout self: Program, a: Allocator) void {
+        if (self.checked) {
+            return
+        }
+        self.checked = true
+        var links: Buf(checker.ModuleLink) = .empty
+        defer a.free(links)
+        for (self.pending_links) |pl| {
+            var target = ast.NODE_ID_NONE
+            if (@len(pl.resolved) != 0) {
+                const key = self.resolver.fs.canonical_key(a, pl.resolved)
+                defer a.free(key)
+                for (self.files) |f| {
+                    const fkey = self.resolver.fs.canonical_key(a, self.file_name(f))
+                    defer a.free(fkey)
+                    if (strings.compare(fkey[0..], key[0..]) == 0) {
+                        target = f
+                    }
+                }
+            }
+            a.push(&links, checker.ModuleLink{ .file = pl.file, .name = pl.name, .target = target })
+        }
         const symbols = @replace(&self.symbols, sym.new_symbol_store(a))
         const flows = @replace(&self.flows, fl.new_flow_store(a))
         const opts = checker.CheckerOptions{
             .strict_null_checks = self.options.get_strict_option_value(self.options.strict_null_checks),
             .strict_function_types = self.options.get_strict_option_value(self.options.strict_function_types),
         }
-        var result = checker.check_source_file(a, self.factory, symbols, flows, file, opts)
-        // Go's semantic diagnostics include the file's include-processor diagnostics.
+        var files: Buf(ast.NodeId) = .empty
+        defer a.free(files)
+        for (self.files) |f| {
+            a.push(&files, f)
+        }
+        var result = checker.check_program(a, self.factory, symbols, flows, files[0..], links[0..], opts)
         for (self.file_processing_diagnostics) |d| {
-            if (self.diags.file(d) == file) {
-                const data = self.diags.get(d)
-                a.push(&result.diag_ids, diag.new_diagnostic(&result.diags, a, file, data.loc, data.message, self.diags.message_args(d)))
-            }
+            const data = self.diags.get(d)
+            a.push(&result.diag_ids, diag.new_diagnostic(&result.diags, a, self.diags.file(d), data.loc, data.message, self.diags.message_args(d)))
         }
         checker.sort_diagnostics_by_loc(a, result.diags, &result.diag_ids[0..])
-        const empty_symbols = @replace(&self.symbols, @replace(&result.symbols, sym.new_symbol_store(a)))
-        empty_symbols.free(a)
-        const empty_flows = @replace(&self.flows, @replace(&result.flows, fl.new_flow_store(a)))
-        empty_flows.free(a)
-        return result
+        const s0 = @replace(&self.symbols, @replace(&result.symbols, sym.new_symbol_store(a)))
+        s0.free(a)
+        const f0 = @replace(&self.flows, @replace(&result.flows, fl.new_flow_store(a)))
+        f0.free(a)
+        const d0 = @replace(&self.check_diags, @replace(&result.diags, diag.new_diagnostic_store(a)))
+        d0.free(a)
+        const i0 = @replace(&self.check_ids, @replace(&result.diag_ids, .empty))
+        a.free(i0)
+        result.free(a)
+    }
+
+    // GetSemanticDiagnostics: file's diagnostics from the program's check, in check_diags.
+    fn get_semantic_diagnostics(inout self: Program, a: Allocator, file: ast.NodeId) Buf(diag.DiagnosticId) {
+        self.check(a)
+        var out: Buf(diag.DiagnosticId) = .empty
+        for (self.check_ids) |d| {
+            if (self.check_diags.file(d) == file) {
+                a.push(&out, d)
+            }
+        }
+        return out
     }
 
     // GetProgramDiagnostics: the global include-processor diagnostics, sorted
@@ -336,6 +383,8 @@ const Program = struct {
                     continue
                 }
                 const res = self.resolver.resolve_module_name(a, module_name, file_name, mk.RESOLUTION_MODE_NONE)
+                const link_target = if (res.resolved.is_resolved()) leak_copy(a, res.resolved.resolved_file_name[0..]) else ""
+                a.push(&self.pending_links, PendingLink{ .file = file, .name = module_name, .resolved = link_target })
                 if (res.resolved.is_resolved()) {
                     const resolved_name = leak_copy(a, res.resolved.resolved_file_name[0..])
                     const is_js = !res.resolved.resolved_using_extra_extensions and
@@ -351,6 +400,12 @@ const Program = struct {
         }
         a.push(&self.files, file)
     }
+}
+
+const PendingLink = struct {
+    file: ast.NodeId
+    name: str
+    resolved: str
 }
 
 fn key_of(p: Program, a: Allocator, file_name: str) str {
@@ -410,6 +465,10 @@ fn new_program(a: Allocator, sink fs: vfs.MemFS, config: tsconfig.ParsedConfig, 
         .file_keys = .empty,
         .program_diagnostics = .empty,
         .file_processing_diagnostics = .empty,
+        .pending_links = .empty,
+        .checked = false,
+        .check_diags = diag.new_diagnostic_store(a),
+        .check_ids = .empty,
     }
     const no_reference = hand.FileReference{ .loc = config_text_range(), .file_name = "", .resolution_mode = mk.RESOLUTION_MODE_NONE, .preserve = false }
     for (config.file_names) |root| {

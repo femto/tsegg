@@ -455,6 +455,28 @@ const CompilerPathOptions = struct {
         a.free(self.plugins)
     }
 
+    fn clone(self: CompilerPathOptions, a: Allocator) CompilerPathOptions {
+        var paths: Buf(PathMappingEntry) = .empty
+        for (self.paths) |e| {
+            a.push(&paths, PathMappingEntry{ .pattern = a.concat(e.pattern[0..], ""), .substitutions = clone_texts(a, e.substitutions[0..]) })
+        }
+        return CompilerPathOptions{
+            .has_type_roots = self.has_type_roots,
+            .type_roots = clone_texts(a, self.type_roots[0..]),
+            .has_types = self.has_types,
+            .types = clone_texts(a, self.types[0..]),
+            .root_dirs = clone_texts(a, self.root_dirs[0..]),
+            .has_custom_conditions = self.has_custom_conditions,
+            .custom_conditions = clone_texts(a, self.custom_conditions[0..]),
+            .has_module_suffixes = self.has_module_suffixes,
+            .module_suffixes = clone_texts(a, self.module_suffixes[0..]),
+            .paths = paths,
+            .has_lib = self.has_lib,
+            .lib = clone_texts(a, self.lib[0..]),
+            .plugins = clone_texts(a, self.plugins[0..]),
+        }
+    }
+
     fn uses_wildcard_types(self: CompilerPathOptions) bool {
         var i: i64 = 0
         while (i < @len(self.types)) {
@@ -511,6 +533,14 @@ const CompilerPathOptions = struct {
         }
         return EffectiveTypeRoots{ .roots = type_roots, .from_config = false }
     }
+}
+
+fn clone_texts(a: Allocator, texts: []Buf(u8)) Buf(Buf(u8)) {
+    var out: Buf(Buf(u8)) = .empty
+    for (texts) |t| {
+        a.push(&out, a.concat(t[0..], ""))
+    }
+    return out
 }
 
 fn empty_compiler_path_options() CompilerPathOptions {

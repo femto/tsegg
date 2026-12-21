@@ -30,3 +30,9 @@ file /d/types.ts
 file /e/j.js
 file /e/node_modules/pkg/index.d.ts
 file /e/m.ts
+=== /f/tsconfig.json
+file /f/lib/l.ts
+file /f/main.ts
+=== /g/tsconfig.json
+file /g/a.tsx
+file /g/b.tsx

@@ -154,6 +154,7 @@ const Checker = struct {
     suppressed_count: i64 // diagnostics dropped while suppress_diags > 0
     script_globals: sym.SymbolTableId // every script's top-level declarations
     pending_globals: Buf(str) // script globals whose initializers are not typed yet
+    redeclared: Buf(ast.NodeId) // declarations already reported as redeclared across files
     // Control flow analysis state (flow.egg).
     flow_depth: i64
     flow_analysis_disabled: bool
@@ -192,6 +193,7 @@ const Checker = struct {
         a.free(self.flow_loop_types)
         a.free(self.tp_pool)
         a.free(self.pending_globals)
+        a.free(self.redeclared)
         a.free(self.infer_type_params)
         a.free(self.inferred_returns)
         a.free(self.module_links)
@@ -1655,8 +1657,16 @@ const Checker = struct {
                 }
                 var ki: i64 = 0
                 while (ki < @len(keys)) {
-                    if (self.symbols.table_get(self.script_globals, keys[ki][0..]) == sym.SYMBOL_ID_NONE) {
+                    const existing = self.symbols.table_get(self.script_globals, keys[ki][0..])
+                    if (existing == sym.SYMBOL_ID_NONE) {
                         self.symbols.table_set(a, self.script_globals, keys[ki][0..], ids[ki])
+                    } else if (existing != ids[ki] and
+                        ((self.symbols.flags(existing) | self.symbols.flags(ids[ki])) & symf.SYMBOL_FLAGS_BLOCK_SCOPED_VARIABLE) != 0) {
+                        // mergeSymbol: a block-scoped variable declared in
+                        // another file too is an error at each declaration.
+                        const name = a.leak(keys[ki])
+                        self.report_global_redeclaration(a, f, existing, name)
+                        self.report_global_redeclaration(a, f, ids[ki], name)
                     }
                     ki = ki + 1
                 }
@@ -1733,6 +1743,26 @@ const Checker = struct {
         self.suppress_diags = self.suppress_diags - 1
         const done_pending = @replace(&self.pending_globals, .empty)
         a.free(done_pending)
+    }
+
+    // TS2451 at each of symbol's declarations (once each), in its own file.
+    fn report_global_redeclaration(inout self: Checker, a: Allocator, f: ast.AstStore, symbol: ast.SymbolId, name: str) void {
+        var decls: Buf(ast.NodeId) = .empty
+        defer a.free(decls)
+        for (self.symbols.declarations(symbol)) |d| {
+            a.push(&decls, d)
+        }
+        for (decls) |d| {
+            if (contains_node(self.redeclared[0..], d)) {
+                continue
+            }
+            a.push(&self.redeclared, d)
+            const name_node = ast_util.get_name_of_declaration(f, a, d)
+            const saved = self.sf_id
+            self.sf_id = ast_util.get_source_file_of_node(f, d)
+            self.error_at_node(a, f, if (name_node != ast.NODE_ID_NONE) name_node else d, dg.CANNOT_REDECLARE_BLOCK_SCOPED_VARIABLE_0, [_]str{ name }[0..])
+            self.sf_id = saved
+        }
     }
 
     // Checks one file of a program: a script in the global scope, a module
@@ -4070,6 +4100,7 @@ fn check_program(a: Allocator, f: ast.AstStore, sink symbols: sym.SymbolStore, s
         .suppressed_count = 0,
         .script_globals = sym.SYMBOL_TABLE_ID_NONE,
         .pending_globals = .empty,
+        .redeclared = .empty,
         .flow_depth = 0,
         .flow_analysis_disabled = false,
         .reduce_labels = .empty,
@@ -4124,6 +4155,7 @@ fn check_program(a: Allocator, f: ast.AstStore, sink symbols: sym.SymbolStore, s
     a.free(c.export_entries)
     a.free(c.namespace_bindings)
     a.free(c.pending_globals)
+    a.free(c.redeclared)
     return CheckResult{
         .diags = out_diags,
         .diag_ids = out_ids,

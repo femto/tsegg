@@ -332,13 +332,21 @@ const Program = struct {
     }
 
     fn parse_options_for(self: Program, file_name: str) po.SourceFileParseOptions {
+        // GetExternalModuleIndicatorOptions
         var indicator = po.ExternalModuleIndicatorOptions{ .jsx = false, .force = false }
         if (!is_declaration_file_name(file_name)) {
-            if (self.options.module_detection == co.MODULE_DETECTION_KIND_FORCE) {
+            var detection = self.options.module_detection
+            if (detection == co.MODULE_DETECTION_KIND_NONE) {
+                const module_kind = self.options.get_emit_module_kind()
+                detection = if (mk.MODULE_KIND_NODE16 <= module_kind and module_kind <= mk.MODULE_KIND_NODE_NEXT) co.MODULE_DETECTION_KIND_FORCE else co.MODULE_DETECTION_KIND_AUTO
+            }
+            if (detection == co.MODULE_DETECTION_KIND_FORCE) {
                 indicator.force = true
-            } else if (self.options.module_detection != co.MODULE_DETECTION_KIND_LEGACY and
-                (self.options.jsx == co.JSX_EMIT_REACT_JSX or self.options.jsx == co.JSX_EMIT_REACT_JSX_DEV)) {
-                indicator.jsx = true
+            } else if (detection == co.MODULE_DETECTION_KIND_AUTO) {
+                indicator.jsx = self.options.jsx == co.JSX_EMIT_REACT_JSX or self.options.jsx == co.JSX_EMIT_REACT_JSX_DEV
+                // isFileForcedToBeModuleByFormat, by extension (an implied
+                // ESM format from package.json "type" is not read yet)
+                indicator.force = ext.file_extension_is_one_of(file_name, [_]str{ ".cjs", ".cts", ".mjs", ".mts" }[0..])
             }
         }
         return po.SourceFileParseOptions{

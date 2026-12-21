@@ -131,6 +131,18 @@ fn make_fs(a: Allocator) vfs.MemFS {
     fs.add_file(a, "/r22/b.ts", "const first = second;\n")
     fs.add_file(a, "/r22/c.ts", "const second = third;\n")
     fs.add_file(a, "/r22/d.ts", "const third = \"s\";\n")
+    fs.add_file(a, "/r23/tsconfig.json", "{ \"compilerOptions\": { \"noLib\": true, \"strict\": true, \"noEmit\": true }, \"files\": [\"a.ts\"] }")
+    fs.add_file(a, "/r23/a.ts", "import \"./b\";\nexport const num = 1;\n")
+    fs.add_file(a, "/r23/b.ts", "import { num } from \"./a\";\nconst x: string = num;\nexport {};\n")
+    fs.add_file(a, "/r24/tsconfig.json", "{ \"compilerOptions\": { \"noLib\": true, \"strict\": true, \"noEmit\": true }, \"files\": [\"a.ts\", \"b.ts\"] }")
+    fs.add_file(a, "/r24/a.ts", "let shared = 1;\n")
+    fs.add_file(a, "/r24/b.ts", "let shared = 2;\n")
+    fs.add_file(a, "/r25/tsconfig.json", "{ \"compilerOptions\": { \"noLib\": true, \"strict\": true, \"noEmit\": true }, \"files\": [\"a.ts\", \"b.ts\"] }")
+    fs.add_file(a, "/r25/a.ts", "let mixed = 1;\n")
+    fs.add_file(a, "/r25/b.ts", "var mixed = 2;\n")
+    fs.add_file(a, "/r26/tsconfig.json", "{ \"compilerOptions\": { \"noLib\": true, \"strict\": true, \"noEmit\": true }, \"files\": [\"a.mts\", \"b.mts\"] }")
+    fs.add_file(a, "/r26/a.mts", "const hidden = 1;\n")
+    fs.add_file(a, "/r26/b.mts", "const v = hidden;\n")
     return fs
 }
 
@@ -204,4 +216,8 @@ fn main(a: Allocator, io: Io) void {
     run(a, io, "/r20/tsconfig.json")
     run(a, io, "/r21/tsconfig.json")
     run(a, io, "/r22/tsconfig.json")
+    run(a, io, "/r23/tsconfig.json")
+    run(a, io, "/r24/tsconfig.json")
+    run(a, io, "/r25/tsconfig.json")
+    run(a, io, "/r26/tsconfig.json")
 }

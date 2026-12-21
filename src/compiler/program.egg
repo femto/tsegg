@@ -1,0 +1,459 @@
+// The file loading of tsc/internal/compiler (program.go, fileloader.go,
+// filesparser.go): a Program over a parsed config's root files and the
+// files they reference (`/// <reference path>`) and import, in Go's order
+// (each file after the files it reaches), with each file's syntactic,
+// bind and semantic diagnostics. Go loads files concurrently and orders
+// them afterwards; the port loads them in that order. Lib files, automatic
+// type directives, type reference directives and project references are
+// not loaded yet (programs here are noLib).
+uses alloc
+
+const ast = @import("../ast/ast_generated.egg")
+const hand = @import("../ast/ast.egg")
+const ast_util = @import("../ast/utilities.egg")
+const diag = @import("../ast/diagnostic.egg")
+const fl = @import("../ast/flow.egg")
+const po = @import("../ast/parseoptions.egg")
+const sym = @import("../ast/symbol.egg")
+const binder = @import("../binder/binder.egg")
+const checker = @import("../checker/checker.egg")
+const co = @import("../core/compileroptions.egg")
+const core_text = @import("../core/text.egg")
+const tristate = @import("../core/tristate.egg")
+const core = @import("../core/core.egg")
+const sk = @import("../core/scriptkind.egg")
+const diagnostics = @import("../diagnostics/diagnostics.egg")
+const dg = @import("../diagnostics/diagnostics_generated.egg")
+const mk = @import("../core/modulekind.egg")
+const resolver_mod = @import("../module/resolver.egg")
+const parser = @import("../parser/parser.egg")
+const strings = @import("../go/strings.egg")
+const ext = @import("../tspath/extension.egg")
+const tspath = @import("../tspath/path.egg")
+const rp = @import("../tspath/rooted_path.egg")
+const vfs = @import("../vfs/vfs.egg")
+const tsconfig = @import("../tsoptions/tsconfigparsing.egg")
+
+const Program = struct {
+    options: co.CompilerOptions
+    resolver: resolver_mod.DefaultResolver // owns the file system
+    factory: ast.AstStore
+    diags: diag.DiagnosticStore
+    symbols: sym.SymbolStore
+    flows: fl.FlowStore
+    files: Buf(ast.NodeId) // GetSourceFiles, in program order
+    file_keys: Buf(Buf(u8)) // canonical paths of the files loaded or looked up
+    // The include processor's diagnostics: global ones (a root file that
+    // cannot be used) and ones at a `/// <reference>` of a file.
+    program_diagnostics: Buf(diag.DiagnosticId)
+    file_processing_diagnostics: Buf(diag.DiagnosticId)
+
+    fn free(sink self: Program, a: Allocator) void {
+        self.resolver.free(a)
+        self.factory.free(a)
+        self.diags.free(a)
+        self.symbols.free(a)
+        self.flows.free(a)
+        a.free(self.files)
+        a.free(self.file_keys)
+        a.free(self.program_diagnostics)
+        a.free(self.file_processing_diagnostics)
+    }
+
+    fn file_name(self: Program, file: ast.NodeId) str {
+        return @as(str, self.factory.source_file(file).file_name)
+    }
+
+    // GetSyntacticDiagnostics: the file's parse diagnostics.
+    fn get_syntactic_diagnostics(self: Program, a: Allocator, file: ast.NodeId) Buf(diag.DiagnosticId) {
+        var out: Buf(diag.DiagnosticId) = .empty
+        const span = self.factory.source_file(file).diagnostics
+        var i = @as(i64, span.start)
+        while (i < @as(i64, span.start + span.count)) {
+            a.push(&out, self.diags.ids[i])
+            i = i + 1
+        }
+        return out
+    }
+
+    // GetIncludeProcessorDiagnostics: the processing diagnostics located in file.
+    fn get_include_processor_diagnostics(self: Program, a: Allocator, file: ast.NodeId) Buf(diag.DiagnosticId) {
+        var out: Buf(diag.DiagnosticId) = .empty
+        for (self.file_processing_diagnostics) |d| {
+            if (self.diags.file(d) == file) {
+                a.push(&out, d)
+            }
+        }
+        return out
+    }
+
+    // GetBindDiagnostics: the binder's diagnostics for file.
+    fn get_bind_diagnostics(self: Program, a: Allocator, file: ast.NodeId) Buf(diag.DiagnosticId) {
+        var out: Buf(diag.DiagnosticId) = .empty
+        const span = self.factory.source_file(file).bind_diagnostics
+        var i = @as(i64, span.start)
+        while (i < @as(i64, span.start + span.count)) {
+            a.push(&out, self.diags.ids[i])
+            i = i + 1
+        }
+        return out
+    }
+
+    // GetSemanticDiagnostics: checks file. The result holds its own
+    // diagnostics; the program's symbols and flow graph are lent to the
+    // checker and taken back.
+    fn get_semantic_diagnostics(inout self: Program, a: Allocator, file: ast.NodeId) checker.CheckResult {
+        const symbols = @replace(&self.symbols, sym.new_symbol_store(a))
+        const flows = @replace(&self.flows, fl.new_flow_store(a))
+        const opts = checker.CheckerOptions{
+            .strict_null_checks = self.options.get_strict_option_value(self.options.strict_null_checks),
+            .strict_function_types = self.options.get_strict_option_value(self.options.strict_function_types),
+        }
+        var result = checker.check_source_file(a, self.factory, symbols, flows, file, opts)
+        // Go's semantic diagnostics include the file's include-processor diagnostics.
+        for (self.file_processing_diagnostics) |d| {
+            if (self.diags.file(d) == file) {
+                const data = self.diags.get(d)
+                a.push(&result.diag_ids, diag.new_diagnostic(&result.diags, a, file, data.loc, data.message, self.diags.message_args(d)))
+            }
+        }
+        checker.sort_diagnostics_by_loc(a, result.diags, &result.diag_ids[0..])
+        const empty_symbols = @replace(&self.symbols, @replace(&result.symbols, sym.new_symbol_store(a)))
+        empty_symbols.free(a)
+        const empty_flows = @replace(&self.flows, @replace(&result.flows, fl.new_flow_store(a)))
+        empty_flows.free(a)
+        return result
+    }
+
+    // GetProgramDiagnostics: the global include-processor diagnostics, sorted
+    // as SortAndDeduplicateDiagnostics sorts diagnostics without a file (by code, then message).
+    fn get_program_diagnostics(self: Program, a: Allocator) Buf(diag.DiagnosticId) {
+        var out: Buf(diag.DiagnosticId) = .empty
+        for (self.program_diagnostics) |d| {
+            a.push(&out, d)
+        }
+        var k: i64 = 1
+        while (k < @len(out)) {
+            var m = k
+            while (m > 0 and self.compare_compiler_diagnostics(a, out[m - 1], out[m]) > 0) {
+                @swap(&out, m - 1, m)
+                m = m - 1
+            }
+            k = k + 1
+        }
+        return out
+    }
+
+    fn compare_compiler_diagnostics(self: Program, a: Allocator, x: diag.DiagnosticId, y: diag.DiagnosticId) i64 {
+        const cx = self.diags.code(x)
+        const cy = self.diags.code(y)
+        if (cx != cy) {
+            return if (cx < cy) -1 else 1
+        }
+        const mx = self.diags.get(x).message.localize(a, self.diags.message_args(x))
+        defer a.free(mx)
+        const my = self.diags.get(y).message.localize(a, self.diags.message_args(y))
+        defer a.free(my)
+        return strings.compare(mx[0..], my[0..])
+    }
+
+    fn has_key(self: Program, key: []u8) bool {
+        for (self.file_keys) |k| {
+            if (strings.compare(k[0..], key) == 0) {
+                return true
+            }
+        }
+        return false
+    }
+
+    fn global_error(inout self: Program, a: Allocator, message: diagnostics.Message, args: []str) void {
+        a.push(&self.program_diagnostics, diag.new_compiler_diagnostic(&self.diags, a, message, args))
+    }
+
+    fn reference_error(inout self: Program, a: Allocator, file: ast.NodeId, reference: hand.FileReference, message: diagnostics.Message, args: []str) void {
+        a.push(&self.file_processing_diagnostics, diag.new_diagnostic(&self.diags, a, file, reference.loc, message, args))
+    }
+
+    // getSourceFileFromReference: the file a root file name or a `/// <reference path>`
+    // names, or "" after reporting why there is none.
+    fn get_source_file_from_reference(inout self: Program, a: Allocator, file_name: []u8, reference_text: str, error_file: ast.NodeId, reference: hand.FileReference) str {
+        const diagnostic_file_name = leak_copy(a, reference_text)
+        if (is_network_path(file_name)) {
+            self.report(a, error_file, reference, dg.NETWORK_PATH_0_IS_NOT_SUPPORTED, [_]str{ diagnostic_file_name }[0..])
+            return ""
+        }
+        if (has_extension(file_name)) {
+            if (!self.is_supported_extension(a, file_name)) {
+                if (ext.has_js_file_extension(file_name)) {
+                    self.report(a, error_file, reference, dg.FILE_0_IS_A_JAVASCRIPT_FILE_DID_YOU_MEAN_TO_ENABLE_THE_ALLOWJS_OPTION, [_]str{ diagnostic_file_name }[0..])
+                } else {
+                    self.report(a, error_file, reference, dg.FILE_0_HAS_AN_UNSUPPORTED_EXTENSION_THE_ONLY_SUPPORTED_EXTENSIONS_ARE_1, [_]str{ diagnostic_file_name, self.supported_extensions_text(a) }[0..])
+                }
+                return ""
+            }
+            if (!self.resolver.fs.file_exists_path(a, file_name)) {
+                self.report(a, error_file, reference, dg.FILE_0_NOT_FOUND, [_]str{ diagnostic_file_name }[0..])
+                return ""
+            }
+            return leak_copy(a, file_name)
+        }
+        const allow_js = self.options.get_allow_js()
+        for (ext.SUPPORTED_TS_EXTENSIONS[0]) |e| {
+            const candidate = a.concat(file_name, e)
+            defer a.free(candidate)
+            if (self.resolver.fs.file_exists_path(a, candidate[0..])) {
+                return leak_copy(a, candidate[0..])
+            }
+        }
+        if (allow_js) {
+            for (ext.ALL_SUPPORTED_EXTENSIONS[0]) |e| {
+                const candidate = a.concat(file_name, e)
+                defer a.free(candidate)
+                if (self.resolver.fs.file_exists_path(a, candidate[0..])) {
+                    return leak_copy(a, candidate[0..])
+                }
+            }
+        }
+        self.report(a, error_file, reference, dg.COULD_NOT_RESOLVE_THE_PATH_0_WITH_THE_EXTENSIONS_COLON_1, [_]str{ diagnostic_file_name, self.supported_extensions_text(a) }[0..])
+        return ""
+    }
+
+    fn report(inout self: Program, a: Allocator, error_file: ast.NodeId, reference: hand.FileReference, message: diagnostics.Message, args: []str) void {
+        if (error_file == ast.NODE_ID_NONE) {
+            self.global_error(a, message, args)
+        } else {
+            self.reference_error(a, error_file, reference, message, args)
+        }
+    }
+
+    fn supported_groups_flat(self: Program, a: Allocator) Buf(str) {
+        var out: Buf(str) = .empty
+        if (self.options.get_allow_js()) {
+            for (ext.ALL_SUPPORTED_EXTENSIONS) |g| {
+                for (g) |e| {
+                    a.push(&out, e)
+                }
+            }
+        } else {
+            for (ext.SUPPORTED_TS_EXTENSIONS) |g| {
+                for (g) |e| {
+                    a.push(&out, e)
+                }
+            }
+        }
+        return out
+    }
+
+    fn is_supported_extension(self: Program, a: Allocator, file_name: []u8) bool {
+        const exts = self.supported_groups_flat(a)
+        defer a.free(exts)
+        return ext.file_extension_is_one_of(file_name, exts[0..])
+    }
+
+    fn supported_extensions_text(self: Program, a: Allocator) str {
+        const exts = self.supported_groups_flat(a)
+        defer a.free(exts)
+        var out: Buf(u8) = .empty
+        defer a.free(out)
+        a.push(&out, '\'')
+        var i: i64 = 0
+        while (i < @len(exts)) {
+            if (i > 0) {
+                a.append_str(&out, "', '")
+            }
+            a.append_str(&out, exts[i])
+            i = i + 1
+        }
+        a.push(&out, '\'')
+        return leak_copy(a, out[0..])
+    }
+
+    fn parse_options_for(self: Program, file_name: str) po.SourceFileParseOptions {
+        var indicator = po.ExternalModuleIndicatorOptions{ .jsx = false, .force = false }
+        if (!is_declaration_file_name(file_name)) {
+            if (self.options.module_detection == co.MODULE_DETECTION_KIND_FORCE) {
+                indicator.force = true
+            } else if (self.options.module_detection != co.MODULE_DETECTION_KIND_LEGACY and
+                (self.options.jsx == co.JSX_EMIT_REACT_JSX or self.options.jsx == co.JSX_EMIT_REACT_JSX_DEV)) {
+                indicator.jsx = true
+            }
+        }
+        return po.SourceFileParseOptions{
+            .file_name = @as(rp.RootedFilePath, file_name),
+            .path_key = "",
+            .external_module_indicator_options = indicator,
+        }
+    }
+
+    // A parse task: parses file_name (once), loads what it references and
+    // imports, then adds it to the program after them.
+    fn process_file(inout self: Program, a: Allocator, file_name: str) void {
+        const key = self.resolver.fs.canonical_key(a, file_name)
+        if (self.has_key(key[0..])) {
+            a.free(key)
+            return
+        }
+        a.push(&self.file_keys, key)
+        const read = self.resolver.fs.read_file_path(a, file_name)
+        if (!read.ok) {
+            return
+        }
+        const script_kind = core.ensure_script_kind_from_file_name(a, @as(rp.RootedFilePath, file_name))
+        const factory = @replace(&self.factory, ast.new_ast_store(a))
+        const diags = @replace(&self.diags, diag.new_diagnostic_store(a))
+        const pr = parser.parse_source_file(a, factory, diags, self.parse_options_for(file_name), read.contents, script_kind)
+        const empty_factory = @replace(&self.factory, pr.factory)
+        empty_factory.free(a)
+        const empty_diags = @replace(&self.diags, pr.diags)
+        empty_diags.free(a)
+        const file = pr.file
+
+        if (self.options.no_resolve != tristate.TS_TRUE) {
+            // `/// <reference path="..." />`
+            var references: Buf(hand.FileReference) = .empty
+            defer a.free(references)
+            const span = self.factory.source_file(file).referenced_files
+            var i = @as(i64, span.start)
+            while (i < @as(i64, span.start + span.count)) {
+                a.push(&references, self.factory.file_references[i])
+                i = i + 1
+            }
+            const dir = directory_of(a, file_name)
+            for (references) |ref| {
+                const normalized = tspath.get_normalized_absolute_path(a, ref.file_name, @as(rp.RootedDirectoryPath, dir))
+                defer a.free(normalized)
+                const slashes = tspath.normalize_slashes(a, ref.file_name)
+                defer a.free(slashes)
+                const resolved = self.get_source_file_from_reference(a, normalized[0..], leak_copy(a, slashes[0..]), file, ref)
+                if (@len(resolved) == 0) {
+                    continue
+                }
+                const resolved_key = self.resolver.fs.canonical_key(a, resolved)
+                defer a.free(resolved_key)
+                if (strings.compare(resolved_key[0..], key_of(self, a, file_name)) == 0) {
+                    self.reference_error(a, file, ref, dg.A_FILE_CANNOT_HAVE_A_REFERENCE_TO_ITSELF, [_]str{ "" }[0..0])
+                    continue
+                }
+                self.process_file(a, resolved)
+            }
+            // imports and module augmentations
+            var imports: Buf(ast.NodeId) = .empty
+            defer a.free(imports)
+            for (self.factory.node_list_nodes(self.factory.source_file(file).imports)) |imp| {
+                a.push(&imports, imp)
+            }
+            for (imports) |imp| {
+                const module_name = hand.text(self.factory, a, imp)
+                if (@len(module_name) == 0) {
+                    continue
+                }
+                const res = self.resolver.resolve_module_name(a, module_name, file_name, mk.RESOLUTION_MODE_NONE)
+                if (res.resolved.is_resolved()) {
+                    const resolved_name = leak_copy(a, res.resolved.resolved_file_name[0..])
+                    const is_js = !res.resolved.resolved_using_extra_extensions and
+                        !ext.file_extension_is_one_of(resolved_name, ext.SUPPORTED_TS_EXTENSIONS_WITH_JSON_FLAT[0..])
+                    if (!(is_js and !self.options.get_allow_js()) and @len(res.resolved.resolution_diagnostics) == 0) {
+                        res.free(a)
+                        self.process_file(a, resolved_name)
+                        continue
+                    }
+                }
+                res.free(a)
+            }
+        }
+        a.push(&self.files, file)
+    }
+}
+
+fn key_of(p: Program, a: Allocator, file_name: str) str {
+    const k = p.resolver.fs.canonical_key(a, file_name)
+    defer a.free(k)
+    return leak_copy(a, k[0..])
+}
+
+fn leak_copy(a: Allocator, s: []u8) str {
+    const b = a.concat(s, "")
+    defer a.free(b)
+    return a.leak(b)
+}
+
+fn directory_of(a: Allocator, file_name: []u8) str {
+    const dir = tspath.get_directory_path(a, file_name)
+    defer a.free(dir)
+    return leak_copy(a, dir[0..])
+}
+
+fn has_extension(file_name: []u8) bool {
+    var i: i64 = @len(file_name) - 1
+    while (i >= 0 and file_name[i] != '/') {
+        if (file_name[i] == '.') {
+            return true
+        }
+        i = i - 1
+    }
+    return false
+}
+
+fn is_declaration_file_name(file_name: str) bool {
+    return strings.has_suffix(file_name, ".d.ts") or strings.has_suffix(file_name, ".d.mts") or strings.has_suffix(file_name, ".d.cts")
+}
+
+fn is_network_path(path: []u8) bool {
+    if (@len(path) < 2 or (path[0] != '/' and path[0] != '\\')) {
+        return false
+    }
+    if (path[1] == '/' or path[1] == '\\') {
+        return true
+    }
+    return @len(path) >= 3 and path[1] == '?' and path[2] == '?' and (@len(path) == 3 or path[3] == '/' or path[3] == '\\')
+}
+
+// NewProgram over a parsed config: loads its root files, then binds every file.
+fn new_program(a: Allocator, sink fs: vfs.MemFS, config: tsconfig.ParsedConfig, current_directory: str) Program {
+    const path_options = config.path_options.clone(a)
+    var p = Program{
+        .options = config.options,
+        .resolver = resolver_mod.new_resolver(a, fs, current_directory, config.options, path_options, "", "", [_]str{ "" }[0..0]),
+        .factory = ast.new_ast_store(a),
+        .diags = diag.new_diagnostic_store(a),
+        .symbols = sym.new_symbol_store(a),
+        .flows = fl.new_flow_store(a),
+        .files = .empty,
+        .file_keys = .empty,
+        .program_diagnostics = .empty,
+        .file_processing_diagnostics = .empty,
+    }
+    const no_reference = hand.FileReference{ .loc = config_text_range(), .file_name = "", .resolution_mode = mk.RESOLUTION_MODE_NONE, .preserve = false }
+    for (config.file_names) |root| {
+        const resolved = p.get_source_file_from_reference(a, root[0..], leak_copy(a, root[0..]), ast.NODE_ID_NONE, no_reference)
+        if (@len(resolved) != 0) {
+            p.process_file(a, resolved)
+        }
+    }
+    // BindSourceFiles
+    var files: Buf(ast.NodeId) = .empty
+    defer a.free(files)
+    for (p.files) |f| {
+        a.push(&files, f)
+    }
+    for (files) |f| {
+        const factory = @replace(&p.factory, ast.new_ast_store(a))
+        const symbols = @replace(&p.symbols, sym.new_symbol_store(a))
+        const flows = @replace(&p.flows, fl.new_flow_store(a))
+        const diags = @replace(&p.diags, diag.new_diagnostic_store(a))
+        const br = binder.bind_source_file(a, factory, symbols, flows, diags, f)
+        const f0 = @replace(&p.factory, br.factory)
+        f0.free(a)
+        const s0 = @replace(&p.symbols, br.symbols)
+        s0.free(a)
+        const fl0 = @replace(&p.flows, br.flows)
+        fl0.free(a)
+        const d0 = @replace(&p.diags, br.diags)
+        d0.free(a)
+    }
+    return p
+}
+
+fn config_text_range() core_text.TextRange {
+    return core_text.new_text_range(-1, -1)
+}

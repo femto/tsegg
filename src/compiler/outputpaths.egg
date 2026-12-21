@@ -1,0 +1,87 @@
+// Port of tsc/internal/outputpaths (outputpaths.go): where a source
+// file's JavaScript goes (outDir, the common source directory, the output
+// extension). Declaration and source map paths are not ported yet.
+uses alloc
+
+const co = @import("../core/compileroptions.egg")
+const strings = @import("../go/strings.egg")
+const ext = @import("../tspath/extension.egg")
+const tspath = @import("../tspath/path.egg")
+
+// GetOutputExtension (without jsx: preserve).
+fn get_output_extension(file_name: []u8) str {
+    if (tspath.file_extension_is(file_name, ".json")) {
+        return ".json"
+    }
+    if (ext.file_extension_is_one_of(file_name, [_]str{ ".mts", ".mjs" }[0..])) {
+        return ".mjs"
+    }
+    if (ext.file_extension_is_one_of(file_name, [_]str{ ".cts", ".cjs" }[0..])) {
+        return ".cjs"
+    }
+    return ".js"
+}
+
+// getOwnEmitOutputFilePathForFileName: the file moved under outDir, with
+// its output extension.
+fn get_own_emit_output_file_path(a: Allocator, file_name: str, o: co.CompilerOptions, common_source_directory: str, cs: tspath.CaseSensitivity) str {
+    const moved = if (@len(o.out_dir) != 0) get_source_file_name_in_new_dir(a, file_name, o.out_dir, common_source_directory, cs) else file_name
+    const without = ext.remove_file_extension(moved)
+    const out = a.concat(without, get_output_extension(file_name))
+    defer a.free(out)
+    return a.leak(out)
+}
+
+// GetSourceFileNameInNewDir: file_name's path below the common source
+// directory, below new_dir instead; file_name if it is not below it.
+fn get_source_file_name_in_new_dir(a: Allocator, file_name: str, new_dir: str, common_source_directory: str, cs: tspath.CaseSensitivity) str {
+    if (file_name == common_source_directory) {
+        return file_name
+    }
+    const relative = trim_contained_path(a, common_source_directory, file_name, cs)
+    if (relative) |r| {
+        const joined = tspath.combine_paths(a, new_dir, [_][]u8{ r }[0..])
+        defer a.free(joined)
+        const normalized = tspath.normalize_path(a, joined[0..])
+        defer a.free(normalized)
+        return a.leak(normalized)
+    }
+    return file_name
+}
+
+// CaseSensitivity.trimContainedPath: child's path below parent (without a
+// leading separator), or null when child is not inside parent.
+fn trim_contained_path(a: Allocator, parent: str, child: str, cs: tspath.CaseSensitivity) ?str {
+    if (@len(parent) == 0 or @len(child) == 0) {
+        return null
+    }
+    const parent_root = tspath.get_root_length(parent)
+    const child_root = tspath.get_root_length(child)
+    if (!same_text(a, parent[0..parent_root], child[0..child_root], tspath.CASE_INSENSITIVE)) {
+        return null
+    }
+    const p = parent[parent_root..]
+    const c = child[child_root..]
+    if (@len(c) < @len(p) or !same_text(a, c[0..@len(p)], p, cs)) {
+        return null
+    }
+    var relative = c[@len(p)..]
+    if (@len(relative) != 0 and !tspath.has_trailing_directory_separator(parent) and @len(parent) != parent_root and relative[0] != '/') {
+        return null
+    }
+    if (@len(relative) != 0 and relative[0] == '/') {
+        relative = relative[1..]
+    }
+    return a.leak(relative)
+}
+
+fn same_text(a: Allocator, x: []u8, y: []u8, cs: tspath.CaseSensitivity) bool {
+    if (cs == tspath.CASE_SENSITIVE) {
+        return strings.compare(x, y) == 0
+    }
+    const lx = tspath.to_file_name_lower_case(a, x)
+    defer a.free(lx)
+    const ly = tspath.to_file_name_lower_case(a, y)
+    defer a.free(ly)
+    return strings.compare(lx[0..], ly[0..]) == 0
+}

@@ -28,9 +28,19 @@ fn default_printer_options() PrinterOptions {
 const Printer = struct {
     options: PrinterOptions
     writer: tw.TextWriter
+    // AddSyntheticTrailingComment: a /* text */ written after the node
+    trailing_comment_nodes: Buf(ast.NodeId)
+    trailing_comment_texts: Buf(str)
 
     fn free(sink self: Printer, a: Allocator) void {
         self.writer.free(a)
+        a.free(self.trailing_comment_nodes)
+        a.free(self.trailing_comment_texts)
+    }
+
+    fn add_synthetic_trailing_comment(inout self: Printer, a: Allocator, n: ast.NodeId, text: str) void {
+        a.push(&self.trailing_comment_nodes, n)
+        a.push(&self.trailing_comment_texts, text)
     }
 
     fn emit_source_file(inout self: Printer, a: Allocator, f: ast.AstStore, sf_id: ast.NodeId) Buf(u8) {
@@ -76,6 +86,20 @@ const Printer = struct {
     }
 
     fn emit(inout self: Printer, a: Allocator, f: ast.AstStore, n: ast.NodeId) void {
+        self.emit_without_comments(a, f, n)
+        var i: i64 = 0
+        while (i < @len(self.trailing_comment_nodes)) {
+            if (self.trailing_comment_nodes[i] == n) {
+                self.writer.write_space(a, " ")
+                self.writer.write_comment(a, "/*")
+                self.writer.write_comment(a, self.trailing_comment_texts[i])
+                self.writer.write_comment(a, "*/")
+            }
+            i = i + 1
+        }
+    }
+
+    fn emit_without_comments(inout self: Printer, a: Allocator, f: ast.AstStore, n: ast.NodeId) void {
         if (n == ast.NODE_ID_NONE) {
             return
         }
@@ -1330,5 +1354,7 @@ fn new_printer(options: PrinterOptions) Printer {
     return Printer{
         .options = options,
         .writer = tw.new_text_writer(options.new_line, options.indent_size),
+        .trailing_comment_nodes = .empty,
+        .trailing_comment_texts = .empty,
     }
 }

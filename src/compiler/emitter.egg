@@ -1,0 +1,165 @@
+// The JavaScript emit of tsc/internal/compiler (emitter.go, Program.Emit)
+// and the output paths of tsc/internal/outputpaths: each file that may be
+// emitted goes through the script transformers and the printer, to the
+// path outDir and the common source directory give it. Not yet ported:
+// declaration files, source maps, import elision (imports are kept as
+// written), and the transformers that change module syntax (CommonJS) and
+// downlevel to older targets; JSON files are not emitted.
+uses alloc
+
+const ast = @import("../ast/ast_generated.egg")
+const hand = @import("../ast/ast.egg")
+const ast_util = @import("../ast/utilities.egg")
+const kind_gen = @import("../ast/kind_generated.egg")
+const tf = @import("../ast/tokenflags.egg")
+const co = @import("../core/compileroptions.egg")
+const mk = @import("../core/modulekind.egg")
+const tristate = @import("../core/tristate.egg")
+const strings = @import("../go/strings.egg")
+const printer = @import("../printer/printer.egg")
+const runtimesyntax = @import("../transformers/runtimesyntax.egg")
+const typeeraser = @import("../transformers/typeeraser.egg")
+const ext = @import("../tspath/extension.egg")
+const tspath = @import("../tspath/path.egg")
+const program = @import("program.egg")
+const outputpaths = @import("outputpaths.egg")
+const constenums = @import("constenums.egg")
+
+const EmittedFile = struct {
+    file_name: str
+    text: Buf(u8)
+}
+
+const EmitResult = struct {
+    emit_skipped: bool
+    files: Buf(EmittedFile) // what WriteFile was given, in emit order
+
+    fn free(sink self: EmitResult, a: Allocator) void {
+        a.free(self.files)
+    }
+}
+
+// Program.Emit after HandleNoEmitOptions: every file that may be emitted,
+// in program order.
+fn emit(a: Allocator, inout p: program.Program) EmitResult {
+    var result = EmitResult{ .emit_skipped = false, .files = .empty }
+    const common = p.common_source_directory(a)
+    var files: Buf(ast.NodeId) = .empty
+    defer a.free(files)
+    for (p.files) |f| {
+        if (p.source_file_may_be_emitted(a, f)) {
+            a.push(&files, f)
+        }
+    }
+    for (files) |f| {
+        const js = outputpaths.get_own_emit_output_file_path(a, p.file_name(f), p.options, common, p.resolver.fs.case_sensitivity)
+        if (p.options.emit_declaration_only == tristate.TS_TRUE) {
+            continue
+        }
+        if (p.options.no_emit == tristate.TS_TRUE or p.is_emit_blocked(a, js)) {
+            result.emit_skipped = true
+            continue
+        }
+        const text = emit_js_file(a, &p, f)
+        a.push(&result.files, EmittedFile{ .file_name = js, .text = text })
+    }
+    return result
+}
+
+fn emit_js_file(a: Allocator, inout p: program.Program, file: ast.NodeId) Buf(u8) {
+    const o = p.options
+    const preserve_const_enums = o.preserve_const_enums == tristate.TS_TRUE or o.get_isolated_modules()
+    // The const enum inliner runs last in Go, on the transformed tree; here
+    // its replacements are made as the type eraser visits the source.
+    var subs = constenums.Substitutions{ .from = .empty, .to = .empty, .comments = .empty }
+    if (!o.get_isolated_modules()) {
+        const found = constenums.inline_const_enums(a, &p, file, o.remove_comments != tristate.TS_TRUE)
+        const none = @replace(&subs, found)
+        none.free(a)
+    }
+    defer subs.free(a)
+    var sf = typeeraser.transform_type_erasure_with_substitutions(&p.factory, a, file, typeeraser.TypeEraserOptions{
+        .verbatim_module_syntax = o.verbatim_module_syntax == tristate.TS_TRUE,
+        .preserve_const_enums = preserve_const_enums,
+    }, subs.from[0..], subs.to[0..])
+    sf = runtimesyntax.transform_runtime_syntax(&p.factory, a, sf, runtimesyntax.RuntimeSyntaxOptions{
+        .preserve_const_enums = preserve_const_enums,
+    })
+    const file_name = p.file_name(file)
+    sf = use_strict(a, &p.factory, sf, file, o, file_name)
+    var opts = printer.default_printer_options()
+    opts.remove_comments = o.remove_comments == tristate.TS_TRUE
+    opts.new_line = if (o.new_line == co.NEW_LINE_KIND_CRLF) "\r\n" else "\n"
+    var pr = printer.new_printer(opts)
+    defer pr.free(a)
+    var ci: i64 = 0
+    while (ci < @len(subs.to)) {
+        if (@len(subs.comments[ci]) != 0) {
+            pr.add_synthetic_trailing_comment(a, subs.to[ci], subs.comments[ci])
+        }
+        ci = ci + 1
+    }
+    const text = pr.emit_source_file(a, p.factory, sf)
+    if (o.emit_bom == tristate.TS_TRUE) {
+        defer a.free(text)
+        return a.concat("\xEF\xBB\xBF", text)
+    }
+    return text
+}
+
+// The use strict transformer: "use strict" first, unless the file is an
+// ES module emitted as one.
+fn use_strict(a: Allocator, inout f: ast.AstStore, sf: ast.NodeId, original: ast.NodeId, o: co.CompilerOptions, file_name: str) ast.NodeId {
+    if (tspath.file_extension_is(file_name, ".json")) {
+        return sf
+    }
+    const module_kind = o.get_emit_module_kind()
+    const format = get_emit_module_format_of_file(file_name, o)
+    if (ast_util.is_external_module(f, original) and module_kind >= mk.MODULE_KIND_ES2015 and
+        (module_kind == mk.MODULE_KIND_PRESERVE or format >= mk.MODULE_KIND_ES2015)) {
+        return sf
+    }
+    // EnsureUseStrict: unless a prologue directive is "use strict" already.
+    const data = f.source_file(sf)
+    const stmts = f.node_list_nodes(data.statements)
+    var i: i64 = 0
+    while (i < @len(stmts) and runtimesyntax.is_prologue_directive(f, stmts[i])) {
+        const expr = f.expression_statement(stmts[i]).expression
+        if (expr != ast.NODE_ID_NONE and f.kind(expr) == kind_gen.KIND_STRING_LITERAL and f.string_literal(expr).text == "use strict") {
+            return sf
+        }
+        i = i + 1
+    }
+    var with_strict: Buf(ast.NodeId) = .empty
+    defer a.free(with_strict)
+    const lit = f.new_string_literal(a, "use strict", tf.TOKEN_FLAGS_NONE)
+    a.push(&with_strict, f.new_expression_statement(a, lit))
+    var snap: Buf(ast.NodeId) = .empty
+    defer a.free(snap)
+    for (f.node_list_nodes(data.statements)) |s| {
+        a.push(&snap, s)
+    }
+    for (snap) |s| {
+        a.push(&with_strict, s)
+    }
+    const list = f.new_node_list(a, with_strict[0..])
+    return hand.new_source_file(&f, a, data.parse_options, data.text, list, data.end_of_file_token)
+}
+
+// GetEmitModuleFormatOfFile, with a file's implied format from its
+// extension only (package.json "type" is not read yet).
+fn get_emit_module_format_of_file(file_name: str, o: co.CompilerOptions) mk.ModuleKind {
+    const kind = o.get_emit_module_kind()
+    const is_cjs = ext.file_extension_is_one_of(file_name, [_]str{ ".cjs", ".cts" }[0..])
+    const is_esm = ext.file_extension_is_one_of(file_name, [_]str{ ".mjs", ".mts" }[0..])
+    if (mk.MODULE_KIND_NODE16 <= kind and kind <= mk.MODULE_KIND_NODE_NEXT) {
+        return if (is_esm) mk.MODULE_KIND_ES_NEXT else mk.MODULE_KIND_COMMON_JS
+    }
+    if (is_cjs) {
+        return mk.MODULE_KIND_COMMON_JS
+    }
+    if (is_esm) {
+        return mk.MODULE_KIND_ES_NEXT
+    }
+    return kind
+}

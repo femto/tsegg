@@ -33,11 +33,13 @@ const inference = @import("inference.egg")
 const CheckerOptions = struct {
     strict_null_checks: bool
     strict_function_types: bool
+    strict_bind_call_apply: bool
 }
 
 fn default_checker_options() CheckerOptions {
     return CheckerOptions{
         .strict_null_checks = true,
+        .strict_bind_call_apply = true,
         .strict_function_types = true,
     }
 }
@@ -113,12 +115,14 @@ const NamespaceBinding = struct {
 const CheckResult = struct {
     diags: diag.DiagnosticStore
     diag_ids: Buf(diag.DiagnosticId)
+    global_ids: Buf(diag.DiagnosticId) // the checker's global diagnostics (GetGlobalDiagnostics)
     symbols: sym.SymbolStore
     flows: flw.FlowStore
 
     fn free(sink self: CheckResult, a: Allocator) void {
         self.diags.free(a)
         a.free(self.diag_ids)
+        a.free(self.global_ids)
         self.symbols.free(a)
         self.flows.free(a)
     }
@@ -4133,6 +4137,10 @@ fn check_program(a: Allocator, f: ast.AstStore, sink symbols: sym.SymbolStore, s
     for (order) |file| {
         c.check_program_file(a, f, file)
     }
+    // Go reports these when the checker is made; the ones at a declaration
+    // are that file's diagnostics, the others global ones.
+    var global_ids: Buf(diag.DiagnosticId) = .empty
+    check_global_types(a, f, files, opts, &c.diags, &c.diag_ids, &global_ids)
     sort_diagnostics_by_loc(a, c.diags, &c.diag_ids[0..])
     const out_diags = c.diags
     const out_ids = c.diag_ids
@@ -4159,8 +4167,94 @@ fn check_program(a: Allocator, f: ast.AstStore, sink symbols: sym.SymbolStore, s
     return CheckResult{
         .diags = out_diags,
         .diag_ids = out_ids,
+        .global_ids = global_ids,
         .symbols = out_symbols,
         .flows = out_flows,
+    }
+}
+
+// A global type's declarations, from the scripts' top-level statements
+// (Go's getGlobalSymbol(name, SymbolFlagsType)): its first declaration as
+// a type, whether one is a class or an interface, and that one's arity.
+const GlobalTypeLookup = struct {
+    declaration: ast.NodeId
+    file: ast.NodeId
+    class_or_interface: bool
+    arity: i64
+}
+
+fn lookup_global_type(f: ast.AstStore, files: []ast.NodeId, name: str) GlobalTypeLookup {
+    var r = GlobalTypeLookup{ .declaration = ast.NODE_ID_NONE, .file = ast.NODE_ID_NONE, .class_or_interface = false, .arity = 0 }
+    for (files) |file| {
+        if (ast_util.is_external_or_common_js_module(f, file)) {
+            continue
+        }
+        for (f.node_list_nodes(f.source_file(file).statements)) |s| {
+            const k = f.kind(s)
+            var decl_name = ast.NODE_ID_NONE
+            var is_ci = false
+            var arity: i64 = 0
+            if (k == kind_gen.KIND_INTERFACE_DECLARATION) {
+                decl_name = f.interface_declaration(s).name
+                is_ci = true
+                arity = @len(f.node_list_nodes(f.interface_declaration(s).type_parameters))
+            } else if (k == kind_gen.KIND_CLASS_DECLARATION) {
+                decl_name = f.class_declaration(s).name
+                is_ci = true
+                arity = @len(f.node_list_nodes(f.class_declaration(s).type_parameters))
+            } else if (k == kind_gen.KIND_TYPE_ALIAS_DECLARATION) {
+                decl_name = f.type_alias_declaration(s).name
+            } else if (k == kind_gen.KIND_ENUM_DECLARATION) {
+                decl_name = f.enum_declaration(s).name
+            }
+            if (decl_name == ast.NODE_ID_NONE or f.kind(decl_name) != kind_gen.KIND_IDENTIFIER or f.identifier(decl_name).text != name) {
+                continue
+            }
+            if (r.declaration == ast.NODE_ID_NONE) {
+                r.declaration = s
+                r.file = file
+            }
+            if (is_ci and !r.class_or_interface) {
+                r.class_or_interface = true
+                r.arity = arity
+            }
+        }
+    }
+    return r
+}
+
+// initializeChecker's getGlobalType(name, arity, true) for the global types
+// every program needs: Cannot_find_global_type_0 when there is none, or an
+// error at its declaration when it is not a class or interface or has the
+// wrong number of type parameters.
+fn check_global_types(a: Allocator, f: ast.AstStore, files: []ast.NodeId, opts: CheckerOptions, inout diags: diag.DiagnosticStore, inout ids: Buf(diag.DiagnosticId), inout global_ids: Buf(diag.DiagnosticId)) void {
+    check_global_type(a, f, files, "IArguments", 0, &diags, &ids, &global_ids)
+    check_global_type(a, f, files, "Array", 1, &diags, &ids, &global_ids)
+    check_global_type(a, f, files, "Object", 0, &diags, &ids, &global_ids)
+    check_global_type(a, f, files, "Function", 0, &diags, &ids, &global_ids)
+    if (opts.strict_bind_call_apply) {
+        check_global_type(a, f, files, "CallableFunction", 0, &diags, &ids, &global_ids)
+        check_global_type(a, f, files, "NewableFunction", 0, &diags, &ids, &global_ids)
+    }
+    check_global_type(a, f, files, "String", 0, &diags, &ids, &global_ids)
+    check_global_type(a, f, files, "Number", 0, &diags, &ids, &global_ids)
+    check_global_type(a, f, files, "Boolean", 0, &diags, &ids, &global_ids)
+    check_global_type(a, f, files, "RegExp", 0, &diags, &ids, &global_ids)
+}
+
+fn check_global_type(a: Allocator, f: ast.AstStore, files: []ast.NodeId, name: str, arity: i64, inout diags: diag.DiagnosticStore, inout ids: Buf(diag.DiagnosticId), inout global_ids: Buf(diag.DiagnosticId)) void {
+    const r = lookup_global_type(f, files, name)
+    if (r.declaration == ast.NODE_ID_NONE) {
+        a.push(&global_ids, diag.new_compiler_diagnostic(&diags, a, dg.CANNOT_FIND_GLOBAL_TYPE_0, [_]str{ name }[0..]))
+        return
+    }
+    const loc = scanner_util.get_error_range_for_node(f, a, r.file, r.declaration)
+    if (!r.class_or_interface) {
+        a.push(&ids, diag.new_diagnostic(&diags, a, r.file, loc, dg.GLOBAL_TYPE_0_MUST_BE_A_CLASS_OR_INTERFACE_TYPE, [_]str{ name }[0..]))
+    } else if (r.arity != arity) {
+        const n = a.int_str(arity)
+        a.push(&ids, diag.new_diagnostic(&diags, a, r.file, loc, dg.GLOBAL_TYPE_0_MUST_HAVE_1_TYPE_PARAMETER_S, [_]str{ name, a.leak(n) }[0..]))
+        a.free(n)
     }
 }
 

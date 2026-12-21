@@ -1,0 +1,318 @@
+// tsegg: tsc's command line (src/execute/tsc.egg) on the real file system.
+// The compiler reads a MemFS, so the files it may read are copied into one
+// first: the response files (@file) of the arguments; the tree of the
+// project's directory (-p's, or the nearest with a tsconfig.json, or the
+// current one), with node_modules' package.json and declaration files; the
+// JSON files of the directories above it (configs that a config extends);
+// and the directory of each file named on the command line. The files tsc
+// writes are then written out.
+uses alloc
+uses args
+uses fs
+uses io
+
+const vfs = @import("vfs/vfs.egg")
+const tspath = @import("tspath/path.egg")
+const rp = @import("tspath/rooted_path.egg")
+const tsc = @import("execute/tsc.egg")
+const clp = @import("tsoptions/commandlineparser.egg")
+const tristate = @import("core/tristate.egg")
+
+fn has_suffix(s: []u8, suffix: str) bool {
+    return @len(s) >= @len(suffix) and s[@len(s) - @len(suffix)..] == suffix
+}
+
+fn wanted(name: []u8, in_node_modules: bool) bool {
+    if (in_node_modules) {
+        if (name == "package.json") {
+            return true
+        }
+        for ([_]str{ ".d.ts", ".d.mts", ".d.cts" }) |e| {
+            if (has_suffix(name, e)) {
+                return true
+            }
+        }
+        return false
+    }
+    for ([_]str{ ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".json" }) |e| {
+        if (has_suffix(name, e)) {
+            return true
+        }
+    }
+    return false
+}
+
+fn join(a: Allocator, dir: []u8, name: []u8) Buf(u8) {
+    if (@len(dir) > 0 and dir[@len(dir) - 1] == '/') {
+        return a.concat(dir, name)
+    }
+    return a.concat(dir, "/", name)
+}
+
+fn add_file(a: Allocator, files: Fs, inout mem: vfs.MemFS, path: []u8) !void {
+    const text = try files.read(a, path)
+    defer a.free(text)
+    mem.add_file(a, path, text[0..])
+}
+
+fn contains_text(texts: []Buf(u8), t: []u8) bool {
+    for (texts) |x| {
+        if (x[0..] == t) {
+            return true
+        }
+    }
+    return false
+}
+
+// The files below dir that the compiler may read. A directory reached
+// again through a symbolic link is not read twice.
+fn mirror_tree(a: Allocator, files: Fs, inout mem: vfs.MemFS, dir: []u8, in_node_modules: bool, inout visited: Buf(Buf(u8))) !void {
+    const real = files.real_path(a, dir) catch {
+        return
+    }
+    if (contains_text(visited[0..], real[0..])) {
+        a.free(real)
+        return
+    }
+    a.push(&visited, real)
+    const d = try files.open_dir(dir)
+    defer d.close()
+    var names: Buf(Buf(u8)) = .empty
+    defer a.free(names)
+    var name: Buf(u8) = .empty
+    defer a.free(name)
+    while (try d.next(a, &name)) {
+        a.push(&names, a.concat(name[0..], ""))
+    }
+    var k: i64 = 0
+    while (k < @len(names)) {
+        const n = names[k][0..]
+        k = k + 1
+        if (@len(n) == 0 or n == ".git" or n == ".hg" or n == ".svn") {
+            continue
+        }
+        const path = join(a, dir, n)
+        defer a.free(path)
+        const st = files.stat(path[0..]) catch {
+            continue
+        }
+        if (st.kind == .dir) {
+            try mirror_tree(a, files, &mem, path[0..], in_node_modules or n == "node_modules", &visited)
+        } else if (st.kind == .file and wanted(n, in_node_modules)) {
+            try add_file(a, files, &mem, path[0..])
+        }
+    }
+}
+
+// The files of dir itself: its JSON files (tsconfig.json, package.json and
+// the like), or all it may compile.
+fn mirror_dir(a: Allocator, files: Fs, inout mem: vfs.MemFS, dir: []u8, json_only: bool) !void {
+    const d = try files.open_dir(dir)
+    defer d.close()
+    var name: Buf(u8) = .empty
+    defer a.free(name)
+    while (try d.next(a, &name)) {
+        if (if (json_only) !has_suffix(name[0..], ".json") else !wanted(name[0..], false)) {
+            continue
+        }
+        const path = join(a, dir, name[0..])
+        defer a.free(path)
+        const st = files.stat(path[0..]) catch {
+            continue
+        }
+        if (st.kind == .file) {
+            try add_file(a, files, &mem, path[0..])
+        }
+    }
+}
+
+fn file_exists(files: Fs, path: []u8) bool {
+    const st = files.stat(path) catch {
+        return false
+    }
+    return st.kind == .file
+}
+
+fn dir_exists(files: Fs, path: []u8) bool {
+    const st = files.stat(path) catch {
+        return false
+    }
+    return st.kind == .dir
+}
+
+// The directory to read: -p's (or the directory of its file), else the
+// nearest one at or above cwd with a tsconfig.json, else cwd.
+fn project_root(a: Allocator, files: Fs, project: str, cwd: str) Buf(u8) {
+    if (@len(project) != 0) {
+        if (dir_exists(files, project)) {
+            return a.concat(project, "")
+        }
+        return tspath.get_directory_path(a, project)
+    }
+    var dir = a.concat(cwd, "")
+    while (true) {
+        const candidate = join(a, dir[0..], "tsconfig.json")
+        const found = file_exists(files, candidate[0..])
+        a.free(candidate)
+        if (found) {
+            return dir
+        }
+        const parent = tspath.get_directory_path(a, dir[0..])
+        if (parent[0..] == dir[0..]) {
+            a.free(parent)
+            a.free(dir)
+            return a.concat(cwd, "")
+        }
+        const old = @replace(&dir, parent)
+        a.free(old)
+    }
+    a.free(dir)
+    return a.concat(cwd, "")
+}
+
+// The response files the arguments name (@file), and those they name.
+fn load_response_files(a: Allocator, files: Fs, inout mem: vfs.MemFS, args: []str, cwd: str) void {
+    var pending: Buf(Buf(u8)) = .empty
+    defer a.free(pending)
+    for (args) |arg| {
+        if (@len(arg) > 1 and arg[0] == '@') {
+            a.push(&pending, tspath.get_normalized_absolute_path(a, arg[1..], @as(rp.RootedDirectoryPath, cwd)))
+        }
+    }
+    while (a.pop(&pending)) |path| {
+        defer a.free(path)
+        if (mem.file_exists_path(a, path[0..])) {
+            continue
+        }
+        const text = files.read(a, path[0..]) catch {
+            continue
+        }
+        defer a.free(text)
+        mem.add_file(a, path[0..], text[0..])
+        var start: i64 = 0
+        var k: i64 = 0
+        while (k <= @len(text)) {
+            if (k == @len(text) or text[k] == ' ' or text[k] == '\n' or text[k] == '\t' or text[k] == '\r') {
+                if (k - start > 1 and text[start] == '@') {
+                    a.push(&pending, tspath.get_normalized_absolute_path(a, text[start + 1..k], @as(rp.RootedDirectoryPath, cwd)))
+                }
+                start = k + 1
+            }
+            k = k + 1
+        }
+    }
+}
+
+// make_dir for path and each missing directory above it.
+fn make_dirs(a: Allocator, files: Fs, path: []u8) !void {
+    if (dir_exists(files, path)) {
+        return
+    }
+    const parent = tspath.get_directory_path(a, path)
+    defer a.free(parent)
+    if (parent[0..] != path) {
+        try make_dirs(a, files, parent[0..])
+    }
+    files.make_dir(path) catch |e| {
+        if (e != error.AlreadyExists) {
+            return e
+        }
+    }
+}
+
+fn print_text(io: Io, text: []u8) void {
+    if (@len(text) == 0) {
+        return
+    }
+    if (text[@len(text) - 1] == '\n') {
+        io.print(text[0..@len(text) - 1])
+    } else {
+        io.print(text)
+    }
+}
+
+// defaultIsPretty without a terminal check: FORCE_COLOR asks for color.
+fn is_pretty(argv: Args) bool {
+    if (argv.env("FORCE_COLOR")) |v| {
+        return v == "" or v == "1" or v == "2" or v == "3" or v == "true"
+    }
+    return false
+}
+
+// The project's files: root's tree and the JSON files of the directories
+// above it, then the directory of each file named on the command line
+// that is not among them.
+fn load(a: Allocator, files: Fs, inout mem: vfs.MemFS, root: []u8, file_names: []Buf(u8)) !void {
+    var visited: Buf(Buf(u8)) = .empty
+    defer a.free(visited)
+    try mirror_tree(a, files, &mem, root, false, &visited)
+    var dir = tspath.get_directory_path(a, root)
+    defer a.free(dir)
+    var previous = a.concat(root, "")
+    defer a.free(previous)
+    while (dir[0..] != previous[0..]) {
+        mirror_dir(a, files, &mem, dir[0..], true) catch {}
+        const old = @replace(&previous, a.concat(dir[0..], ""))
+        a.free(old)
+        const parent = tspath.get_directory_path(a, dir[0..])
+        const old_dir = @replace(&dir, parent)
+        a.free(old_dir)
+    }
+    for (file_names) |fname| {
+        if (!mem.file_exists_path(a, fname[0..])) {
+            const fdir = tspath.get_directory_path(a, fname[0..])
+            defer a.free(fdir)
+            mirror_dir(a, files, &mem, fdir[0..], false) catch {}
+        }
+    }
+}
+
+fn run(io: Io, files: Fs, argv: Args, a: Allocator) !i64 {
+    const real = try files.real_path(a, ".")
+    defer a.free(real)
+    const cwd = a.leak(real)
+    var args: Buf(str) = .empty
+    defer a.free(args)
+    var i: i64 = 1
+    while (i < argv.len()) {
+        a.push(&args, argv.get(i))
+        i = i + 1
+    }
+
+    var mem = vfs.new_mem_fs(tspath.CASE_SENSITIVE)
+    load_response_files(a, files, &mem, args[0..], cwd)
+    // The command line as tsc parses it: which project, which files, and
+    // whether only the arguments matter (--version, --help, --init).
+    const cl = clp.parse_command_line(a, args[0..], mem, cwd)
+    defer cl.free(a)
+    const o = cl.options
+    const arguments_only = @len(cl.errors) > 0 or o.version == tristate.TS_TRUE or o.help == tristate.TS_TRUE or o.all == tristate.TS_TRUE or o.init == tristate.TS_TRUE
+    if (!arguments_only) {
+        const root = project_root(a, files, o.project, cwd)
+        defer a.free(root)
+        load(a, files, &mem, root[0..], cl.file_names[0..]) catch |e| {
+            mem.free(a)
+            return e
+        }
+    }
+    const result = tsc.command_line(a, mem, args[0..], cwd, is_pretty(argv))
+    defer result.free(a)
+    print_text(io, result.output[0..])
+    var i_file: i64 = 0
+    while (i_file < @len(result.files)) {
+        const name = result.files[i_file].file_name
+        const parent = tspath.get_directory_path(a, name)
+        defer a.free(parent)
+        try make_dirs(a, files, parent[0..])
+        try files.write(name, result.files[i_file].text[0..])
+        i_file = i_file + 1
+    }
+    return result.status
+}
+
+fn main(io: Io, files: Fs, argv: Args, a: Allocator) i64 {
+    return run(io, files, argv, a) catch |e| {
+        io.eprint("tsegg: ", @errorName(e))
+        return 1
+    }
+}

@@ -1,0 +1,222 @@
+=== /p1: tsc 
+error TS2318: Cannot find global type 'Array'.
+error TS2318: Cannot find global type 'Boolean'.
+error TS2318: Cannot find global type 'CallableFunction'.
+error TS2318: Cannot find global type 'Function'.
+error TS2318: Cannot find global type 'IArguments'.
+error TS2318: Cannot find global type 'NewableFunction'.
+error TS2318: Cannot find global type 'Number'.
+error TS2318: Cannot find global type 'Object'.
+error TS2318: Cannot find global type 'RegExp'.
+error TS2318: Cannot find global type 'String'.
+tsconfig.json(1,79): error TS5011: The common source directory of 'tsconfig.json' is './src'. The 'rootDir' setting must be explicitly set to this or another path to adjust your output's file layout.
+  Visit https://aka.ms/ts6 for migration information.
+--- exit 2
+--- /p1/dist/src/a.js
+export var Color;
+(function (Color) {
+    Color[Color["Red"] = 0] = "Red";
+    Color[Color["Green"] = 4] = "Green";
+})(Color || (Color = {}));
+export function len(p) {
+    return p.x;
+}
+--- /p1/dist/src/b.js
+import { Color, len } from "./a";
+const p = { x: 1 };
+export const n = len(p) + Color.Green;
+=== /: tsc -p /p1/tsconfig.json
+error TS2318: Cannot find global type 'Array'.
+error TS2318: Cannot find global type 'Boolean'.
+error TS2318: Cannot find global type 'CallableFunction'.
+error TS2318: Cannot find global type 'Function'.
+error TS2318: Cannot find global type 'IArguments'.
+error TS2318: Cannot find global type 'NewableFunction'.
+error TS2318: Cannot find global type 'Number'.
+error TS2318: Cannot find global type 'Object'.
+error TS2318: Cannot find global type 'RegExp'.
+error TS2318: Cannot find global type 'String'.
+p1/tsconfig.json(1,79): error TS5011: The common source directory of 'tsconfig.json' is './src'. The 'rootDir' setting must be explicitly set to this or another path to adjust your output's file layout.
+  Visit https://aka.ms/ts6 for migration information.
+--- exit 2
+--- /p1/dist/src/a.js
+export var Color;
+(function (Color) {
+    Color[Color["Red"] = 0] = "Red";
+    Color[Color["Green"] = 4] = "Green";
+})(Color || (Color = {}));
+export function len(p) {
+    return p.x;
+}
+--- /p1/dist/src/b.js
+import { Color, len } from "./a";
+const p = { x: 1 };
+export const n = len(p) + Color.Green;
+=== /: tsc -p p1
+error TS2318: Cannot find global type 'Array'.
+error TS2318: Cannot find global type 'Boolean'.
+error TS2318: Cannot find global type 'CallableFunction'.
+error TS2318: Cannot find global type 'Function'.
+error TS2318: Cannot find global type 'IArguments'.
+error TS2318: Cannot find global type 'NewableFunction'.
+error TS2318: Cannot find global type 'Number'.
+error TS2318: Cannot find global type 'Object'.
+error TS2318: Cannot find global type 'RegExp'.
+error TS2318: Cannot find global type 'String'.
+p1/tsconfig.json(1,79): error TS5011: The common source directory of 'tsconfig.json' is './src'. The 'rootDir' setting must be explicitly set to this or another path to adjust your output's file layout.
+  Visit https://aka.ms/ts6 for migration information.
+--- exit 2
+--- /p1/dist/src/a.js
+export var Color;
+(function (Color) {
+    Color[Color["Red"] = 0] = "Red";
+    Color[Color["Green"] = 4] = "Green";
+})(Color || (Color = {}));
+export function len(p) {
+    return p.x;
+}
+--- /p1/dist/src/b.js
+import { Color, len } from "./a";
+const p = { x: 1 };
+export const n = len(p) + Color.Green;
+=== /p2: tsc 
+bad.ts(1,5): error TS2322: Type 'string' is not assignable to type 'number'.
+bad.ts(2,5): error TS2322: Type 'number' is not assignable to type 'string'.
+--- exit 2
+--- /p2/bad.js
+"use strict";
+let x = "s";
+let y = 1;
+--- /p2/ok.js
+"use strict";
+class A {
+    v;
+    constructor(v) {
+        this.v = v;
+    }
+}
+new A(1);
+=== /p3: tsc 
+s.ts(1,13): error TS1109: Expression expected.
+--- exit 1
+=== /p4: tsc --noLib --module esnext --target esnext x.ts
+error TS2318: Cannot find global type 'Array'.
+error TS2318: Cannot find global type 'Boolean'.
+error TS2318: Cannot find global type 'CallableFunction'.
+error TS2318: Cannot find global type 'Function'.
+error TS2318: Cannot find global type 'IArguments'.
+error TS2318: Cannot find global type 'NewableFunction'.
+error TS2318: Cannot find global type 'Number'.
+error TS2318: Cannot find global type 'Object'.
+error TS2318: Cannot find global type 'RegExp'.
+error TS2318: Cannot find global type 'String'.
+--- exit 2
+--- /p4/x.js
+"use strict";
+var N;
+(function (N) {
+    N.k = 1;
+})(N || (N = {}));
+let z = N.k;
+=== /p4: tsc --noLib --module esnext --target esnext --outDir o x.ts
+error TS2318: Cannot find global type 'Array'.
+error TS2318: Cannot find global type 'Boolean'.
+error TS2318: Cannot find global type 'CallableFunction'.
+error TS2318: Cannot find global type 'Function'.
+error TS2318: Cannot find global type 'IArguments'.
+error TS2318: Cannot find global type 'NewableFunction'.
+error TS2318: Cannot find global type 'Number'.
+error TS2318: Cannot find global type 'Object'.
+error TS2318: Cannot find global type 'RegExp'.
+error TS2318: Cannot find global type 'String'.
+--- exit 2
+--- /p4/o/x.js
+"use strict";
+var N;
+(function (N) {
+    N.k = 1;
+})(N || (N = {}));
+let z = N.k;
+=== /p5: tsc 
+e.ts(1,5): error TS2322: Type 'number' is not assignable to type 'string'.
+--- exit 2
+=== /p6: tsc 
+error TS2318: Cannot find global type 'Array'.
+error TS2318: Cannot find global type 'Boolean'.
+error TS2318: Cannot find global type 'CallableFunction'.
+error TS2318: Cannot find global type 'Function'.
+error TS2318: Cannot find global type 'IArguments'.
+error TS2318: Cannot find global type 'NewableFunction'.
+error TS2318: Cannot find global type 'Number'.
+error TS2318: Cannot find global type 'Object'.
+error TS2318: Cannot find global type 'RegExp'.
+error TS2318: Cannot find global type 'String'.
+tsconfig.json(1,39): error TS5023: Unknown compiler option 'bogus'.
+--- exit 2
+--- /p6/f.js
+export const f = 1;
+=== /p7: tsc 
+error TS2318: Cannot find global type 'Array'.
+error TS2318: Cannot find global type 'Boolean'.
+error TS2318: Cannot find global type 'CallableFunction'.
+error TS2318: Cannot find global type 'Function'.
+error TS2318: Cannot find global type 'IArguments'.
+error TS2318: Cannot find global type 'NewableFunction'.
+error TS2318: Cannot find global type 'Number'.
+error TS2318: Cannot find global type 'Object'.
+error TS2318: Cannot find global type 'RegExp'.
+error TS2318: Cannot find global type 'String'.
+--- exit 2
+--- /p7/out/m.mjs
+export const m = 1;
+--- /p7/out/sub/c.js
+"use strict";
+const c = 2;
+=== /p8: tsc 
+r.ts(1,5): error TS2451: Cannot redeclare block-scoped variable 'a'.
+r.ts(2,5): error TS2451: Cannot redeclare block-scoped variable 'a'.
+--- exit 2
+--- /p8/r.js
+let a = 1;
+let a = 2;
+export {};
+=== /p9: tsc 
+tsconfig.json(1,38): error TS1005: ',' expected.
+--- exit 2
+--- /p9/q.js
+export const q = 1;
+=== /p10: tsc 
+error TS5055: Cannot write file '/p10/main.js' because it would overwrite input file.
+--- exit 1
+=== /p11: tsc 
+--- exit 0
+--- /p11/ce.js
+export const value = 1 /* E.A */;
+export const other = "b" /* E["B"] */;
+export const fourth = 4 /* E.D */;
+function local() {
+    return -2 /* L.X */;
+}
+export const neg = local();
+=== /p12: tsc --noLib --target esnext --moduleSuffixes .native, main.ts /lib/lib.d.ts
+--- exit 0
+--- /p12/main.js
+import { u } from "./util";
+export const m = u;
+--- /p12/util.native.js
+export const u = 1;
+=== /p1: tsc src/a.ts
+error TS5112: tsconfig.json is present but will not be loaded if files are specified on commandline. Use '--ignoreConfig' to skip this error.
+--- exit 1
+=== /: tsc -p /nope
+error TS5058: The specified path does not exist: '/nope'.
+--- exit 1
+=== /: tsc -p /p4
+error TS5081: Cannot find a tsconfig.json file at the current directory: /p4/tsconfig.json.
+--- exit 1
+=== /p4: tsc --bogus x.ts
+error TS5023: Unknown compiler option '--bogus'.
+--- exit 1
+=== /p4: tsc -p /p1 x.ts
+error TS5042: Option 'project' cannot be mixed with source files on a command line.
+--- exit 1

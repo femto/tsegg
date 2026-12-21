@@ -218,6 +218,9 @@ fn is_assertion_or_satisfies_unwrapped(f: ast.AstStore, n: ast.NodeId) bool {
 
 const TypeEraser = struct {
     opts: TypeEraserOptions
+    // nodes of the source replaced as they are visited (const enum inlining)
+    subs_from: Buf(ast.NodeId)
+    subs_to: Buf(ast.NodeId)
 
     fn transform_source_file(self: TypeEraser, inout f: ast.AstStore, a: Allocator, sf_id: ast.NodeId) ast.NodeId {
         const sf = f.source_file(sf_id)
@@ -301,6 +304,13 @@ const TypeEraser = struct {
         }
         if (statement_is_ambient(f, n)) {
             return ast.NODE_ID_NONE
+        }
+        var si: i64 = 0
+        while (si < @len(self.subs_from)) {
+            if (self.subs_from[si] == n) {
+                return self.subs_to[si]
+            }
+            si = si + 1
         }
         const k = f.kind(n)
         switch (k) {
@@ -865,6 +875,22 @@ const TypeEraser = struct {
 }
 
 fn transform_type_erasure(inout f: ast.AstStore, a: Allocator, sf_id: ast.NodeId, opts: TypeEraserOptions) ast.NodeId {
-    const te = TypeEraser{ .opts = opts }
-    return te.transform_source_file(&f, a, sf_id)
+    const none: Buf(ast.NodeId) = .empty
+    defer a.free(none)
+    return transform_type_erasure_with_substitutions(&f, a, sf_id, opts, none[0..], none[0..])
+}
+
+// The type eraser, replacing each node in subs_from with the same index of subs_to.
+fn transform_type_erasure_with_substitutions(inout f: ast.AstStore, a: Allocator, sf_id: ast.NodeId, opts: TypeEraserOptions, subs_from: []ast.NodeId, subs_to: []ast.NodeId) ast.NodeId {
+    var te = TypeEraser{ .opts = opts, .subs_from = .empty, .subs_to = .empty }
+    for (subs_from) |n| {
+        a.push(&te.subs_from, n)
+    }
+    for (subs_to) |n| {
+        a.push(&te.subs_to, n)
+    }
+    const result = te.transform_source_file(&f, a, sf_id)
+    a.free(te.subs_from)
+    a.free(te.subs_to)
+    return result
 }

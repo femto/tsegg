@@ -259,6 +259,10 @@ const CompilerOptions = struct {
         return self.check_js == ts.TS_TRUE
     }
 
+    fn get_emit_declarations(self: CompilerOptions) bool {
+        return self.declaration == ts.TS_TRUE or self.composite == ts.TS_TRUE
+    }
+
     fn get_strict_option_value(self: CompilerOptions, value: ts.Tristate) bool {
         if (value != ts.TS_UNKNOWN) {
             return value == ts.TS_TRUE

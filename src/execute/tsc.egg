@@ -1,0 +1,628 @@
+// Port of tsc/internal/execute's tsc command line (tsc.go: CommandLine,
+// tscCompilation, findConfigFile, performCompilation; tsc/emit.go:
+// EmitAndReportStatistics, EmitFilesAndReportErrors, listFiles;
+// tsc/diagnostics.go: the reporters) over a MemFS. What it prints is
+// returned as text, with the exit status and the files written, so that a
+// caller (src/main.egg) does the real I/O. Not yet ported: --build,
+// --watch, --init, --showConfig, incremental builds, --help's text and
+// --diagnostics' statistics.
+uses alloc
+
+const ast = @import("../ast/ast_generated.egg")
+const diag = @import("../ast/diagnostic.egg")
+const tristate = @import("../core/tristate.egg")
+const co = @import("../core/compileroptions.egg")
+const core_version = @import("../core/version.egg")
+const diagnostics = @import("../diagnostics/diagnostics.egg")
+const dg = @import("../diagnostics/diagnostics_generated.egg")
+const dw = @import("../diagnosticwriter/diagnosticwriter.egg")
+const strings = @import("../go/strings.egg")
+const program = @import("../compiler/program.egg")
+const emitter = @import("../compiler/emitter.egg")
+const tspath = @import("../tspath/path.egg")
+const rp = @import("../tspath/rooted_path.egg")
+const vfs = @import("../vfs/vfs.egg")
+const clp = @import("../tsoptions/commandlineparser.egg")
+const ph = @import("../tsoptions/parsinghelpers.egg")
+const values = @import("../tsoptions/values.egg")
+const tsconfig = @import("../tsoptions/tsconfigparsing.egg")
+
+const EXIT_STATUS_SUCCESS: i64 = 0
+const EXIT_STATUS_DIAGNOSTICS_PRESENT_OUTPUTS_SKIPPED: i64 = 1
+const EXIT_STATUS_DIAGNOSTICS_PRESENT_OUTPUTS_GENERATED: i64 = 2
+
+const CommandLineResult = struct {
+    status: i64
+    output: Buf(u8) // what tsc writes to its writer
+    files: Buf(emitter.EmittedFile) // what it writes to the file system, in order
+
+    fn free(sink self: CommandLineResult, a: Allocator) void {
+        a.free(self.output)
+        a.free(self.files)
+    }
+}
+
+// The diagnostics of a compilation, from the stores that made them (the
+// command line's, the config file's, the program's), copied into one store
+// whose files are numbered anew: so they sort and print together.
+const DIAGNOSTIC_SOURCE_COMMAND_LINE: i64 = 0
+const DIAGNOSTIC_SOURCE_CONFIG: i64 = 1
+const DIAGNOSTIC_SOURCE_PROGRAM: i64 = 2
+
+const FileSource = struct {
+    source: i64
+    node: ast.NodeId
+    id: ast.NodeId
+}
+
+const Report = struct {
+    diags: diag.DiagnosticStore
+    files: dw.FileTable
+    file_sources: Buf(FileSource)
+    ids: Buf(diag.DiagnosticId)
+
+    fn free(sink self: Report, a: Allocator) void {
+        self.diags.free(a)
+        self.files.free(a)
+        a.free(self.file_sources)
+        a.free(self.ids)
+    }
+
+    fn register_file(inout self: Report, a: Allocator, source: i64, node: ast.NodeId, file_name: str, text: str) void {
+        if (node == ast.NODE_ID_NONE) {
+            return
+        }
+        const id = @as(ast.NodeId, @as(u32, @len(self.files.files)))
+        _ = self.files.add_file(a, id, file_name, text)
+        a.push(&self.file_sources, FileSource{ .source = source, .node = node, .id = id })
+    }
+
+    fn map_file(self: Report, source: i64, node: ast.NodeId) ast.NodeId {
+        if (node == ast.NODE_ID_NONE) {
+            return ast.NODE_ID_NONE
+        }
+        for (self.file_sources) |fs| {
+            if (fs.source == source and fs.node == node) {
+                return fs.id
+            }
+        }
+        return ast.NODE_ID_NONE
+    }
+
+    fn add(inout self: Report, a: Allocator, source: i64, from: diag.DiagnosticStore, d: diag.DiagnosticId) void {
+        const id = self.copy(a, source, from, d)
+        a.push(&self.ids, id)
+    }
+
+    fn copy(inout self: Report, a: Allocator, source: i64, from: diag.DiagnosticStore, d: diag.DiagnosticId) diag.DiagnosticId {
+        var data = from.get(d)
+        data.file = self.map_file(source, data.file)
+        data.message_args = self.diags.new_texts(a, from.message_args(d))
+        data.message_chain = diag.empty_span()
+        data.related_information = diag.empty_span()
+        const id = self.diags.push(a, data)
+        for (from.message_chain(d)) |c| {
+            const cc = self.copy(a, source, from, c)
+            _ = self.diags.add_message_chain(a, id, cc)
+        }
+        for (from.related_information(d)) |r| {
+            const rc = self.copy(a, source, from, r)
+            _ = self.diags.add_related_info(a, id, rc)
+        }
+        return id
+    }
+
+    fn file_name_of(self: Report, d: diag.DiagnosticId) []u8 from self {
+        const fid = self.files.find_by_node(self.diags.file(d))
+        if (fid == dw.FILE_ID_NONE) {
+            return ""
+        }
+        return self.files.files[@as(i64, @as(u32, fid))].file_name[0..]
+    }
+
+    // ast.CompareDiagnostics.
+    fn compare(self: Report, x: diag.DiagnosticId, y: diag.DiagnosticId) i64 {
+        if (x == y) {
+            return 0
+        }
+        var c = strings.compare(self.file_name_of(x), self.file_name_of(y))
+        if (c != 0) {
+            return c
+        }
+        c = self.diags.pos(x) - self.diags.pos(y)
+        if (c != 0) {
+            return c
+        }
+        c = self.diags.end(x) - self.diags.end(y)
+        if (c != 0) {
+            return c
+        }
+        c = @as(i64, self.diags.code(x)) - @as(i64, self.diags.code(y))
+        if (c != 0) {
+            return c
+        }
+        c = category_rank(self.diags.category(x)) - category_rank(self.diags.category(y))
+        if (c != 0) {
+            return c
+        }
+        c = strings.compare(self.diags.source(x), self.diags.source(y))
+        if (c != 0) {
+            return c
+        }
+        c = strings.compare(self.message_identity(x), self.message_identity(y))
+        if (c != 0) {
+            return c
+        }
+        c = compare_strings(self.diags.message_args(x), self.diags.message_args(y))
+        if (c != 0) {
+            return c
+        }
+        c = self.compare_message_chain_size(self.diags.message_chain(x), self.diags.message_chain(y))
+        if (c != 0) {
+            return c
+        }
+        c = self.compare_message_chain_content(self.diags.message_chain(x), self.diags.message_chain(y))
+        if (c != 0) {
+            return c
+        }
+        const rx = self.diags.related_information(x)
+        const ry = self.diags.related_information(y)
+        c = @len(ry) - @len(rx)
+        if (c != 0) {
+            return c
+        }
+        var i: i64 = 0
+        while (i < @len(rx)) {
+            c = self.compare(rx[i], ry[i])
+            if (c != 0) {
+                return c
+            }
+            i = i + 1
+        }
+        return 0
+    }
+
+    fn message_identity(self: Report, d: diag.DiagnosticId) str {
+        if (@len(self.diags.message_text(d)) != 0) {
+            return self.diags.message_text(d)
+        }
+        return self.diags.message_key(d)
+    }
+
+    fn compare_message_chain_size(self: Report, c1: []diag.DiagnosticId, c2: []diag.DiagnosticId) i64 {
+        const c = @len(c2) - @len(c1)
+        if (c != 0) {
+            return c
+        }
+        var i: i64 = 0
+        while (i < @len(c1)) {
+            const ci = self.compare_message_chain_size(self.diags.message_chain(c1[i]), self.diags.message_chain(c2[i]))
+            if (ci != 0) {
+                return ci
+            }
+            i = i + 1
+        }
+        return 0
+    }
+
+    fn compare_message_chain_content(self: Report, c1: []diag.DiagnosticId, c2: []diag.DiagnosticId) i64 {
+        var i: i64 = 0
+        while (i < @len(c1)) {
+            var c = compare_strings(self.diags.message_args(c1[i]), self.diags.message_args(c2[i]))
+            if (c != 0) {
+                return c
+            }
+            c = self.compare_message_chain_content(self.diags.message_chain(c1[i]), self.diags.message_chain(c2[i]))
+            if (c != 0) {
+                return c
+            }
+            i = i + 1
+        }
+        return 0
+    }
+
+    // ast.EqualDiagnosticsNoRelatedInfo.
+    fn equal_no_related_info(self: Report, x: diag.DiagnosticId, y: diag.DiagnosticId) bool {
+        return strings.compare(self.file_name_of(x), self.file_name_of(y)) == 0 and
+            self.diags.pos(x) == self.diags.pos(y) and self.diags.end(x) == self.diags.end(y) and
+            self.diags.code(x) == self.diags.code(y) and self.diags.category(x) == self.diags.category(y) and
+            strings.compare(self.diags.source(x), self.diags.source(y)) == 0 and
+            strings.compare(self.message_identity(x), self.message_identity(y)) == 0 and
+            compare_strings(self.diags.message_args(x), self.diags.message_args(y)) == 0 and
+            self.equal_message_chains(self.diags.message_chain(x), self.diags.message_chain(y))
+    }
+
+    fn equal_message_chains(self: Report, c1: []diag.DiagnosticId, c2: []diag.DiagnosticId) bool {
+        if (@len(c1) != @len(c2)) {
+            return false
+        }
+        var i: i64 = 0
+        while (i < @len(c1)) {
+            if (self.diags.code(c1[i]) != self.diags.code(c2[i]) or
+                compare_strings(self.diags.message_args(c1[i]), self.diags.message_args(c2[i])) != 0 or
+                !self.equal_message_chains(self.diags.message_chain(c1[i]), self.diags.message_chain(c2[i]))) {
+                return false
+            }
+            i = i + 1
+        }
+        return true
+    }
+
+    // SortAndDeduplicateDiagnostics (duplicates keep the first one's
+    // related information).
+    fn sort_and_deduplicate(inout self: Report, a: Allocator) void {
+        var k: i64 = 1
+        while (k < @len(self.ids)) {
+            var m = k
+            while (m > 0 and self.compare(self.ids[m - 1], self.ids[m]) > 0) {
+                @swap(&self.ids, m - 1, m)
+                m = m - 1
+            }
+            k = k + 1
+        }
+        var out: Buf(diag.DiagnosticId) = .empty
+        for (self.ids) |d| {
+            if (@len(out) > 0 and self.equal_no_related_info(out[@len(out) - 1], d)) {
+                continue
+            }
+            a.push(&out, d)
+        }
+        const old = @replace(&self.ids, out)
+        a.free(old)
+    }
+}
+
+fn new_report(a: Allocator) Report {
+    return Report{
+        .diags = diag.new_diagnostic_store(a),
+        .files = dw.new_file_table(a),
+        .file_sources = .empty,
+        .ids = .empty,
+    }
+}
+
+// A Category's value in Go (Warning, Error, Suggestion, Message).
+fn category_rank(c: diagnostics.Category) i64 {
+    switch (c) {
+        .warning => {
+            return 0
+        }
+        .error_ => {
+            return 1
+        }
+        .suggestion => {
+            return 2
+        }
+        .message => {
+            return 3
+        }
+    }
+}
+
+// slices.Compare on strings.
+fn compare_strings(x: []str, y: []str) i64 {
+    var i: i64 = 0
+    while (i < @len(x) and i < @len(y)) {
+        const c = strings.compare(x[i], y[i])
+        if (c != 0) {
+            return c
+        }
+        i = i + 1
+    }
+    return @len(x) - @len(y)
+}
+
+// How diagnostics are written: CreateDiagnosticReporter's choices.
+const Reporter = struct {
+    quiet: bool
+    pretty: bool
+    format: dw.FormattingOptions
+}
+
+fn new_reporter(options: co.CompilerOptions, is_tty: bool, format: dw.FormattingOptions) Reporter {
+    const pretty = if (options.pretty == tristate.TS_UNKNOWN) is_tty else options.pretty == tristate.TS_TRUE
+    return Reporter{ .quiet = options.quiet == tristate.TS_TRUE, .pretty = pretty, .format = format }
+}
+
+fn report_diagnostic(a: Allocator, inout out: Buf(u8), r: Reporter, diags: diag.DiagnosticStore, files: dw.FileTable, d: diag.DiagnosticId) void {
+    if (r.quiet) {
+        return
+    }
+    if (r.pretty) {
+        dw.format_diagnostic_with_color_and_context(a, &out, diags, files, d, r.format)
+        a.append_str(&out, r.format.new_line)
+        return
+    }
+    dw.write_format_diagnostic(a, &out, diags, files, d, r.format)
+}
+
+// Reports diagnostics that point into no file (the command line's).
+fn report_all(a: Allocator, inout out: Buf(u8), r: Reporter, diags: diag.DiagnosticStore, ids: []diag.DiagnosticId) void {
+    const files = dw.new_file_table(a)
+    defer files.free(a)
+    for (ids) |d| {
+        report_diagnostic(a, &out, r, diags, files, d)
+    }
+}
+
+fn report_compiler_diagnostic(a: Allocator, inout out: Buf(u8), r: Reporter, message: diagnostics.Message, args: []str) void {
+    var diags = diag.new_diagnostic_store(a)
+    defer diags.free(a)
+    const d = diag.new_compiler_diagnostic(&diags, a, message, args)
+    report_all(a, &out, r, diags, [_]diag.DiagnosticId{ d }[0..])
+}
+
+fn print_version(a: Allocator, inout out: Buf(u8)) void {
+    const text = dg.VERSION_0.localize(a, [_]str{ core_version.version() }[0..])
+    defer a.free(text)
+    a.append_str(&out, text)
+    a.append_str(&out, "\n")
+}
+
+fn done(sink output: Buf(u8), status: i64) CommandLineResult {
+    return CommandLineResult{ .status = status, .output = output, .files = .empty }
+}
+
+// execute.CommandLine without --build: tsc over fs with these arguments,
+// from current_directory. is_tty is whether the writer is a terminal
+// (output is --pretty by default then).
+fn command_line(a: Allocator, sink fs: vfs.MemFS, args: []str, current_directory: str, is_tty: bool) CommandLineResult {
+    var out: Buf(u8) = .empty
+    var cl = clp.parse_command_line(a, args, fs, current_directory)
+    defer cl.free(a)
+    var format = dw.default_formatting_options(current_directory)
+    format.case_sensitivity = fs.case_sensitivity
+    const r = new_reporter(cl.options, is_tty, format)
+
+    if (@len(cl.errors) > 0) {
+        report_all(a, &out, r, cl.diags, cl.errors[0..])
+        fs.free(a)
+        return done(out, EXIT_STATUS_DIAGNOSTICS_PRESENT_OUTPUTS_SKIPPED)
+    }
+    if (cl.options.version == tristate.TS_TRUE) {
+        print_version(a, &out)
+        fs.free(a)
+        return done(out, EXIT_STATUS_SUCCESS)
+    }
+    if (cl.options.help == tristate.TS_TRUE or cl.options.all == tristate.TS_TRUE) {
+        // PrintHelp's text is not ported; its first line is the version.
+        print_version(a, &out)
+        fs.free(a)
+        return done(out, EXIT_STATUS_SUCCESS)
+    }
+    if (cl.options.watch == tristate.TS_TRUE and cl.options.list_files_only == tristate.TS_TRUE) {
+        report_compiler_diagnostic(a, &out, r, dg.OPTIONS_0_AND_1_CANNOT_BE_COMBINED, [_]str{ "watch", "listFilesOnly" }[0..])
+        fs.free(a)
+        return done(out, EXIT_STATUS_DIAGNOSTICS_PRESENT_OUTPUTS_SKIPPED)
+    }
+
+    var config_file_name: str = ""
+    if (@len(cl.options.project) != 0) {
+        if (@len(cl.file_names) != 0) {
+            report_compiler_diagnostic(a, &out, r, dg.OPTION_PROJECT_CANNOT_BE_MIXED_WITH_SOURCE_FILES_ON_A_COMMAND_LINE, [_]str{ "" }[0..0])
+            fs.free(a)
+            return done(out, EXIT_STATUS_DIAGNOSTICS_PRESENT_OUTPUTS_SKIPPED)
+        }
+        const file_or_directory = cl.options.project
+        if (fs.directory_exists_path(a, file_or_directory)) {
+            const joined = tspath.combine_paths(a, file_or_directory, [_][]u8{ "tsconfig.json" }[0..])
+            config_file_name = a.leak(joined)
+            a.free(joined)
+            if (!fs.file_exists_path(a, config_file_name)) {
+                report_compiler_diagnostic(a, &out, r, dg.CANNOT_FIND_A_TSCONFIG_JSON_FILE_AT_THE_CURRENT_DIRECTORY_COLON_0, [_]str{ config_file_name }[0..])
+                fs.free(a)
+                return done(out, EXIT_STATUS_DIAGNOSTICS_PRESENT_OUTPUTS_SKIPPED)
+            }
+        } else {
+            config_file_name = file_or_directory
+            if (!fs.file_exists_path(a, config_file_name)) {
+                report_compiler_diagnostic(a, &out, r, dg.THE_SPECIFIED_PATH_DOES_NOT_EXIST_COLON_0, [_]str{ file_or_directory }[0..])
+                fs.free(a)
+                return done(out, EXIT_STATUS_DIAGNOSTICS_PRESENT_OUTPUTS_SKIPPED)
+            }
+        }
+    } else if (cl.options.ignore_config != tristate.TS_TRUE or @len(cl.file_names) == 0) {
+        config_file_name = find_config_file(a, fs, current_directory, "tsconfig.json")
+        if (@len(cl.file_names) != 0) {
+            if (@len(config_file_name) != 0) {
+                report_compiler_diagnostic(a, &out, r, dg.X_TSCONFIG_JSON_IS_PRESENT_BUT_WILL_NOT_BE_LOADED_IF_FILES_ARE_SPECIFIED_ON_COMMANDLINE_USE_IGNORECONFIG_TO_SKIP_THIS_ERROR, [_]str{ "" }[0..0])
+                fs.free(a)
+                return done(out, EXIT_STATUS_DIAGNOSTICS_PRESENT_OUTPUTS_SKIPPED)
+            }
+        } else if (@len(config_file_name) == 0) {
+            if (cl.options.show_config == tristate.TS_TRUE) {
+                report_compiler_diagnostic(a, &out, r, dg.CANNOT_FIND_A_TSCONFIG_JSON_FILE_AT_THE_CURRENT_DIRECTORY_COLON_0, [_]str{ current_directory }[0..])
+            } else {
+                // PrintVersion, then PrintHelp (whose text is not ported).
+                print_version(a, &out)
+            }
+            fs.free(a)
+            return done(out, EXIT_STATUS_DIAGNOSTICS_PRESENT_OUTPUTS_SKIPPED)
+        }
+    }
+
+    if (@len(config_file_name) != 0) {
+        // The command line's options, with absolute paths, over the config's.
+        var converted = values.new_option_map()
+        defer converted.free(a)
+        var i: i64 = 0
+        while (i < @len(cl.raw.keys)) {
+            converted.set(a, cl.raw.keys[i], cl.raw.values[i])
+            i = i + 1
+        }
+        ph.convert_to_options_with_absolute_paths(a, &converted, &cl.store, current_directory)
+        const parsed = tsconfig.get_parsed_command_line_of_config_file(a, config_file_name, fs, converted, cl.store)
+        if (parsed.config_file == ast.NODE_ID_NONE) {
+            // these are unrecoverable errors--exit to report them as diagnostics
+            report_all(a, &out, r, parsed.diags, parsed.errors[0..])
+            parsed.free(a)
+            fs.free(a)
+            return done(out, EXIT_STATUS_DIAGNOSTICS_PRESENT_OUTPUTS_GENERATED)
+        }
+        return perform_compilation(a, out, fs, parsed, current_directory, is_tty, format)
+    }
+    return perform_compilation(a, out, fs, config_from_command_line(a, cl), current_directory, is_tty, format)
+}
+
+// The command line as the program's config (Go compiles the
+// ParsedCommandLine itself).
+fn config_from_command_line(a: Allocator, cl: clp.ParsedCommandLine) tsconfig.ParsedConfig {
+    var file_names: Buf(Buf(u8)) = .empty
+    for (cl.file_names) |f| {
+        a.push(&file_names, a.concat(f[0..], ""))
+    }
+    return tsconfig.ParsedConfig{
+        .options = cl.options,
+        .path_options = co.empty_compiler_path_options(),
+        .file_names = file_names,
+        .literal_file_names_len = @len(cl.file_names),
+        .project_references = .empty,
+        .raw = values.VALUE_ID_NONE,
+        .store = values.new_value_store(a),
+        .factory = ast.new_ast_store(a),
+        .diags = diag.new_diagnostic_store(a),
+        .errors = .empty,
+        .config_file = ast.NODE_ID_NONE,
+        .compile_on_save = false,
+    }
+}
+
+// findConfigFile: config_name in the search path or the nearest of its
+// ancestors that has one, or "".
+fn find_config_file(a: Allocator, fs: vfs.MemFS, search_path: str, config_name: str) str {
+    var dir = a.concat(search_path, "")
+    defer a.free(dir)
+    while (true) {
+        const candidate = tspath.combine_paths(a, dir[0..], [_][]u8{ config_name }[0..])
+        if (fs.file_exists_path(a, candidate[0..])) {
+            const found = a.leak(candidate)
+            a.free(candidate)
+            return found
+        }
+        a.free(candidate)
+        const parent = tspath.get_directory_path(a, dir[0..])
+        if (strings.compare(parent[0..], dir[0..]) == 0) {
+            a.free(parent)
+            return ""
+        }
+        const old = @replace(&dir, parent)
+        a.free(old)
+    }
+    return ""
+}
+
+// performCompilation and EmitFilesAndReportErrors.
+fn perform_compilation(a: Allocator, sink output: Buf(u8), sink fs: vfs.MemFS, sink config: tsconfig.ParsedConfig, current_directory: str, is_tty: bool, format: dw.FormattingOptions) CommandLineResult {
+    var out = output
+    const options = config.options
+    const r = new_reporter(options, is_tty, format)
+    var report = new_report(a)
+    defer report.free(a)
+
+    // GetDiagnosticsOfAnyProgram: the config file's diagnostics, then the
+    // syntactic ones; without those, the program's (options) and the global
+    // ones; without any, the semantic ones.
+    if (config.config_file != ast.NODE_ID_NONE) {
+        const sf = config.factory.source_file(config.config_file)
+        report.register_file(a, DIAGNOSTIC_SOURCE_CONFIG, config.config_file, @as(str, sf.file_name), sf.text)
+    }
+    for (config.errors) |e| {
+        report.add(a, DIAGNOSTIC_SOURCE_CONFIG, config.diags, e)
+    }
+    const config_len = @len(report.ids)
+    var prog = program.new_program(a, fs, config, current_directory)
+    defer prog.free(a)
+    config.free(a)
+    for (prog.files) |f| {
+        report.register_file(a, DIAGNOSTIC_SOURCE_PROGRAM, f, prog.file_name(f), prog.factory.source_file(f).text)
+    }
+    if (prog.config_file != ast.NODE_ID_NONE) {
+        report.register_file(a, DIAGNOSTIC_SOURCE_PROGRAM, prog.config_file, prog.file_name(prog.config_file), prog.factory.source_file(prog.config_file).text)
+    }
+    var files: Buf(ast.NodeId) = .empty
+    defer a.free(files)
+    for (prog.files) |f| {
+        a.push(&files, f)
+    }
+    for (files) |f| {
+        const ids = prog.get_syntactic_diagnostics(a, f)
+        defer a.free(ids)
+        for (ids) |d| {
+            report.add(a, DIAGNOSTIC_SOURCE_PROGRAM, prog.diags, d)
+        }
+    }
+    if (@len(report.ids) == config_len) {
+        const pds = prog.get_program_diagnostics(a)
+        defer a.free(pds)
+        for (pds) |d| {
+            report.add(a, DIAGNOSTIC_SOURCE_PROGRAM, prog.diags, d)
+        }
+        if (options.list_files_only != tristate.TS_TRUE) {
+            const gds = prog.get_global_diagnostics(a)
+            defer a.free(gds)
+            for (gds) |d| {
+                report.add(a, DIAGNOSTIC_SOURCE_PROGRAM, prog.check_diags, d)
+            }
+            if (@len(report.ids) == config_len) {
+                for (files) |f| {
+                    const ids = prog.get_semantic_diagnostics(a, f)
+                    defer a.free(ids)
+                    for (ids) |d| {
+                        report.add(a, DIAGNOSTIC_SOURCE_PROGRAM, prog.check_diags, d)
+                    }
+                }
+            }
+        }
+    }
+
+    // Program.Emit, after HandleNoEmitOptions: noEmit emits nothing (and
+    // skips nothing); noEmitOnError skips the emit when there are
+    // diagnostics (the same ones, so nothing is added).
+    var emit_skipped = true
+    var emitted: Buf(emitter.EmittedFile) = .empty
+    if (options.list_files_only != tristate.TS_TRUE) {
+        if (options.no_emit == tristate.TS_TRUE) {
+            emit_skipped = false
+        } else if (options.no_emit_on_error == tristate.TS_TRUE and @len(report.ids) > 0) {
+            emit_skipped = true
+        } else {
+            const er = emitter.emit(a, &prog)
+            emit_skipped = er.emit_skipped
+            const none = @replace(&emitted, er.files)
+            a.free(none)
+        }
+    }
+
+    report.sort_and_deduplicate(a)
+    for (report.ids) |d| {
+        report_diagnostic(a, &out, r, report.diags, report.files, d)
+    }
+
+    // listFiles
+    if (options.list_emitted_files == tristate.TS_TRUE) {
+        for (emitted) |e| {
+            a.append_str(&out, "TSFILE: ")
+            a.append_str(&out, e.file_name)
+            a.append_str(&out, "\n")
+        }
+    }
+    if (options.list_files == tristate.TS_TRUE or options.list_files_only == tristate.TS_TRUE) {
+        for (prog.files) |f| {
+            a.append_str(&out, prog.file_name(f))
+            a.append_str(&out, "\n")
+        }
+    }
+
+    // CreateReportErrorSummary: only when pretty.
+    if (r.pretty) {
+        dw.write_error_summary_text(a, &out, report.diags, report.files, report.ids[0..], r.format)
+    }
+
+    var status = EXIT_STATUS_SUCCESS
+    if (emit_skipped and @len(report.ids) > 0) {
+        status = EXIT_STATUS_DIAGNOSTICS_PRESENT_OUTPUTS_SKIPPED
+    } else if (@len(report.ids) > 0) {
+        status = EXIT_STATUS_DIAGNOSTICS_PRESENT_OUTPUTS_GENERATED
+    }
+    return CommandLineResult{ .status = status, .output = out, .files = emitted }
+}

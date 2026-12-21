@@ -7,9 +7,24 @@ port of TypeScript 7, the Go implementation of `tsc` in
 same diagnostics and the same output as `tsc`, checked against
 TypeScript's own test baselines.
 
-Nothing works yet: the port starts with the scanner and moves on to the
-parser, the binder, the checker and emit. [PORTING.md](PORTING.md) says how
-Go becomes Egg.
+The port has the scanner, parser, binder, a checker in progress, tsconfig
+parsing, the program and JavaScript emit, behind a `tsc` command line.
+[PORTING.md](PORTING.md) says how Go becomes Egg.
+
+```
+clutch build                     # build/tsegg
+build/tsegg                      # the project of the nearest tsconfig.json
+build/tsegg -p path/to/project   # or of the one named
+build/tsegg --noLib --target esnext file.ts
+```
+
+It prints diagnostics as `tsc` does and exits with its statuses (0, 1 when
+nothing was written, 2 when files were written despite errors). Not there
+yet: the lib files (every program is a `noLib` one, so the global types
+`Array`, `Object`, ... must be declared by the program's own files),
+declaration files, source maps, the CommonJS module transform and
+downleveling to targets before ESNext, import elision, `--build`,
+`--watch` and incremental builds.
 
 ```
 tools/ref.sh      # fetch the TypeScript source being ported into ts-ref/

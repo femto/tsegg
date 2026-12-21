@@ -23,6 +23,8 @@ const tristate = @import("../core/tristate.egg")
 const core = @import("../core/core.egg")
 const sk = @import("../core/scriptkind.egg")
 const diagnostics = @import("../diagnostics/diagnostics.egg")
+const kind_gen = @import("../ast/kind_generated.egg")
+const scanner_util = @import("../scanner/utilities.egg")
 const dg = @import("../diagnostics/diagnostics_generated.egg")
 const mk = @import("../core/modulekind.egg")
 const resolver_mod = @import("../module/resolver.egg")
@@ -36,6 +38,9 @@ const tsconfig = @import("../tsoptions/tsconfigparsing.egg")
 
 const Program = struct {
     options: co.CompilerOptions
+    current_directory: str
+    config_file: ast.NodeId // the tsconfig.json, parsed into factory, or none
+    external_library_keys: Buf(Buf(u8)) // files loaded as external library imports
     resolver: resolver_mod.DefaultResolver // owns the file system
     factory: ast.AstStore
     diags: diag.DiagnosticStore
@@ -53,6 +58,7 @@ const Program = struct {
     checked: bool
     check_diags: diag.DiagnosticStore
     check_ids: Buf(diag.DiagnosticId)
+    global_ids: Buf(diag.DiagnosticId) // GetGlobalDiagnostics, in check_diags
 
     fn free(sink self: Program, a: Allocator) void {
         self.resolver.free(a)
@@ -62,11 +68,13 @@ const Program = struct {
         self.flows.free(a)
         a.free(self.files)
         a.free(self.file_keys)
+        a.free(self.external_library_keys)
         a.free(self.program_diagnostics)
         a.free(self.file_processing_diagnostics)
         a.free(self.pending_links)
         self.check_diags.free(a)
         a.free(self.check_ids)
+        a.free(self.global_ids)
     }
 
     fn file_name(self: Program, file: ast.NodeId) str {
@@ -125,6 +133,7 @@ const Program = struct {
         const opts = checker.CheckerOptions{
             .strict_null_checks = self.options.get_strict_option_value(self.options.strict_null_checks),
             .strict_function_types = self.options.get_strict_option_value(self.options.strict_function_types),
+            .strict_bind_call_apply = self.options.get_strict_option_value(self.options.strict_bind_call_apply),
         }
         var files: Buf(ast.NodeId) = .empty
         defer a.free(files)
@@ -132,6 +141,17 @@ const Program = struct {
             a.push(&files, f)
         }
         var result = checker.check_program(a, self.factory, symbols, flows, files[0..], links[0..], opts)
+        // getBindAndCheckDiagnostics: each file's bind diagnostics come with
+        // the checker's (plain JS files' filtering is not ported).
+        for (files) |file| {
+            const span = self.factory.source_file(file).bind_diagnostics
+            var i = @as(i64, span.start)
+            while (i < @as(i64, span.start + span.count)) {
+                const d = self.diags.ids[i]
+                a.push(&result.diag_ids, self.copy_diagnostic(a, &result.diags, d))
+                i = i + 1
+            }
+        }
         for (self.file_processing_diagnostics) |d| {
             const data = self.diags.get(d)
             a.push(&result.diag_ids, diag.new_diagnostic(&result.diags, a, self.diags.file(d), data.loc, data.message, self.diags.message_args(d)))
@@ -145,7 +165,27 @@ const Program = struct {
         d0.free(a)
         const i0 = @replace(&self.check_ids, @replace(&result.diag_ids, .empty))
         a.free(i0)
+        const g0 = @replace(&self.global_ids, @replace(&result.global_ids, .empty))
+        a.free(g0)
         result.free(a)
+    }
+
+    // d (from diags) in another store, with its message chain.
+    fn copy_diagnostic(self: Program, a: Allocator, inout to: diag.DiagnosticStore, d: diag.DiagnosticId) diag.DiagnosticId {
+        var data = self.diags.get(d)
+        data.message_args = to.new_texts(a, self.diags.message_args(d))
+        data.message_chain = diag.empty_span()
+        data.related_information = diag.empty_span()
+        const id = to.push(a, data)
+        for (self.diags.message_chain(d)) |c| {
+            const cc = self.copy_diagnostic(a, &to, c)
+            _ = to.add_message_chain(a, id, cc)
+        }
+        for (self.diags.related_information(d)) |r| {
+            const rc = self.copy_diagnostic(a, &to, r)
+            _ = to.add_related_info(a, id, rc)
+        }
+        return id
     }
 
     // GetSemanticDiagnostics: file's diagnostics from the program's check, in check_diags.
@@ -190,6 +230,183 @@ const Program = struct {
         const my = self.diags.get(y).message.localize(a, self.diags.message_args(y))
         defer a.free(my)
         return strings.compare(mx[0..], my[0..])
+    }
+
+    // GetGlobalDiagnostics: the checker's diagnostics without a file, in check_diags.
+    fn get_global_diagnostics(inout self: Program, a: Allocator) Buf(diag.DiagnosticId) {
+        self.check(a)
+        var out: Buf(diag.DiagnosticId) = .empty
+        for (self.global_ids) |d| {
+            a.push(&out, d)
+        }
+        return out
+    }
+
+    // The tsconfig.json source file, parsed again into the program's
+    // factory so that option diagnostics can point into it.
+    fn load_config_file(inout self: Program, a: Allocator) void {
+        if (@len(self.options.config_file_path) == 0) {
+            return
+        }
+        const read = self.resolver.fs.read_file_path(a, self.options.config_file_path)
+        if (!read.ok) {
+            return
+        }
+        const opts = po.SourceFileParseOptions{
+            .file_name = @as(rp.RootedFilePath, self.options.config_file_path),
+            .path_key = "",
+            .external_module_indicator_options = po.ExternalModuleIndicatorOptions{ .jsx = false, .force = false },
+        }
+        const factory = @replace(&self.factory, ast.new_ast_store(a))
+        const diags = @replace(&self.diags, diag.new_diagnostic_store(a))
+        const pr = parser.parse_source_file(a, factory, diags, opts, read.contents, sk.SCRIPT_KIND_JSON)
+        const empty_factory = @replace(&self.factory, pr.factory)
+        empty_factory.free(a)
+        const empty_diags = @replace(&self.diags, pr.diags)
+        empty_diags.free(a)
+        self.config_file = pr.file
+    }
+
+    fn base_directory(self: Program, a: Allocator) str {
+        if (@len(self.options.config_file_path) != 0) {
+            return directory_of(a, self.options.config_file_path)
+        }
+        return self.current_directory
+    }
+
+    fn is_source_file_from_external_library(self: Program, a: Allocator, file: ast.NodeId) bool {
+        const key = self.resolver.fs.canonical_key(a, self.file_name(file))
+        defer a.free(key)
+        for (self.external_library_keys) |k| {
+            if (strings.compare(k[0..], key[0..]) == 0) {
+                return true
+            }
+        }
+        return false
+    }
+
+    // sourceFileMayBeEmitted, without project references and content
+    // mappers; JSON files are not emitted yet.
+    fn source_file_may_be_emitted(self: Program, a: Allocator, file: ast.NodeId) bool {
+        const name = self.file_name(file)
+        if (self.options.no_emit_for_js_files == tristate.TS_TRUE and ext.file_extension_is_one_of(name, ext.SUPPORTED_JS_EXTENSIONS_FLAT[0..])) {
+            return false
+        }
+        if (is_declaration_file_name(name)) {
+            return false
+        }
+        if (self.is_source_file_from_external_library(a, file)) {
+            return false
+        }
+        return !tspath.file_extension_is(name, ".json")
+    }
+
+    // The names of the files that are emitted (and not declaration files),
+    // in program order.
+    fn emitted_file_names(self: Program, a: Allocator) Buf(str) {
+        var out: Buf(str) = .empty
+        for (self.files) |f| {
+            if (self.source_file_may_be_emitted(a, f)) {
+                a.push(&out, self.file_name(f))
+            }
+        }
+        return out
+    }
+
+    // CommonSourceDirectory: rootDir, else the config file's directory,
+    // else the directory holding every emitted file.
+    fn common_source_directory(self: Program, a: Allocator) str {
+        if (@len(self.options.root_dir) != 0) {
+            return self.options.root_dir
+        }
+        if (@len(self.options.config_file_path) != 0) {
+            return directory_of(a, self.options.config_file_path)
+        }
+        const files = self.emitted_file_names(a)
+        defer a.free(files)
+        return compute_common_source_directory_of_filenames(a, files[0..], self.current_directory, self.resolver.fs.case_sensitivity)
+    }
+
+    // verifyCompilerOptions; so far only the check that the output layout
+    // would change without an explicit rootDir (TS5011).
+    fn verify_compiler_options(inout self: Program, a: Allocator) void {
+        const o = self.options
+        if (o.no_emit != tristate.TS_TRUE and o.composite != tristate.TS_TRUE and @len(o.root_dir) == 0 and @len(o.config_file_path) != 0 and
+            (@len(o.out_dir) != 0 or (o.get_emit_declarations() and @len(o.declaration_dir) != 0) or @len(o.out_file) != 0)) {
+            const dir = self.common_source_directory(a)
+            const emitted = self.emitted_file_names(a)
+            defer a.free(emitted)
+            const dir59 = compute_common_source_directory_of_filenames(a, emitted[0..], self.base_directory(a), self.resolver.fs.case_sensitivity)
+            if (@len(dir59) != 0 and tspath.compare_paths(a, dir, dir59, self.resolver.fs.case_sensitivity) != 0) {
+                const option1 = if (@len(o.out_file) != 0) "outFile" else if (@len(o.out_dir) != 0) "outDir" else "declarationDir"
+                const option2 = if (@len(o.out_file) == 0 and @len(o.out_dir) != 0) "declarationDir" else ""
+                const config_dir = directory_of(a, o.config_file_path)
+                const rel = tspath.get_relative_path_from_directory(a, config_dir, dir59, self.resolver.fs.case_sensitivity)
+                defer a.free(rel)
+                const spec = tspath.ensure_path_is_non_module_name(a, rel[0..])
+                defer a.free(spec)
+                const base = tspath.get_base_file_name(a, o.config_file_path)
+                defer a.free(base)
+                const args = [_]str{ leak_copy(a, base[0..]), leak_copy(a, spec[0..]) }
+                const d = self.create_diagnostic_for_option(a, true, option1, option2, dg.THE_COMMON_SOURCE_DIRECTORY_OF_0_IS_1_THE_ROOTDIR_SETTING_MUST_BE_EXPLICITLY_SET_TO_THIS_OR_ANOTHER_PATH_TO_ADJUST_YOUR_OUTPUT_S_FILE_LAYOUT, args[0..])
+                const chain = diag.new_compiler_diagnostic(&self.diags, a, dg.VISIT_HTTPS_COLON_SLASH_SLASHAKA_MS_SLASHTS6_FOR_MIGRATION_INFORMATION, [_]str{ "" }[0..0])
+                _ = self.diags.add_message_chain(a, d, chain)
+            }
+        }
+    }
+
+    // createDiagnosticForOption: at the option's key (or value) in the
+    // config file's compilerOptions, else at "compilerOptions", else a
+    // diagnostic without a file.
+    fn create_diagnostic_for_option(inout self: Program, a: Allocator, on_key: bool, option1: str, option2: str, message: diagnostics.Message, args: []str) diag.DiagnosticId {
+        const compiler_options = self.compiler_options_property()
+        if (compiler_options != ast.NODE_ID_NONE) {
+            const init = self.factory.property_assignment(compiler_options).initializer
+            if (init != ast.NODE_ID_NONE and self.factory.kind(init) == kind_gen.KIND_OBJECT_LITERAL_EXPRESSION) {
+                for (self.factory.node_list_nodes(self.factory.object_literal_expression(init).properties)) |property| {
+                    if (self.factory.kind(property) != kind_gen.KIND_PROPERTY_ASSIGNMENT) {
+                        continue
+                    }
+                    const key = property_name_text(self.factory, self.factory.property_assignment(property).name)
+                    if (key == option1 or (@len(option2) != 0 and key == option2)) {
+                        const node = if (on_key) self.factory.property_assignment(property).name else self.factory.property_assignment(property).initializer
+                        return self.config_diagnostic(a, node, message, args)
+                    }
+                }
+            }
+            return self.config_diagnostic(a, self.factory.property_assignment(compiler_options).name, message, args)
+        }
+        const d = diag.new_compiler_diagnostic(&self.diags, a, message, args)
+        a.push(&self.program_diagnostics, d)
+        return d
+    }
+
+    fn config_diagnostic(inout self: Program, a: Allocator, node: ast.NodeId, message: diagnostics.Message, args: []str) diag.DiagnosticId {
+        const loc = scanner_util.get_error_range_for_node(self.factory, a, self.config_file, node)
+        const d = diag.new_diagnostic(&self.diags, a, self.config_file, loc, message, args)
+        a.push(&self.program_diagnostics, d)
+        return d
+    }
+
+    // The root object's "compilerOptions" property (ForEachTsConfigPropArray).
+    fn compiler_options_property(self: Program) ast.NodeId {
+        if (self.config_file == ast.NODE_ID_NONE) {
+            return ast.NODE_ID_NONE
+        }
+        const stmts = self.factory.node_list_nodes(self.factory.source_file(self.config_file).statements)
+        if (@len(stmts) == 0) {
+            return ast.NODE_ID_NONE
+        }
+        const root = self.factory.expression_statement(stmts[0]).expression
+        if (root == ast.NODE_ID_NONE or self.factory.kind(root) != kind_gen.KIND_OBJECT_LITERAL_EXPRESSION) {
+            return ast.NODE_ID_NONE
+        }
+        for (self.factory.node_list_nodes(self.factory.object_literal_expression(root).properties)) |property| {
+            if (self.factory.kind(property) == kind_gen.KIND_PROPERTY_ASSIGNMENT and property_name_text(self.factory, self.factory.property_assignment(property).name) == "compilerOptions") {
+                return property
+            }
+        }
+        return ast.NODE_ID_NONE
     }
 
     fn has_key(self: Program, key: []u8) bool {
@@ -390,6 +607,9 @@ const Program = struct {
                     const is_js = !res.resolved.resolved_using_extra_extensions and
                         !ext.file_extension_is_one_of(resolved_name, ext.SUPPORTED_TS_EXTENSIONS_WITH_JSON_FLAT[0..])
                     if (!(is_js and !self.options.get_allow_js()) and @len(res.resolved.resolution_diagnostics) == 0) {
+                        if (res.resolved.is_external_library_import) {
+                            a.push(&self.external_library_keys, self.resolver.fs.canonical_key(a, resolved_name))
+                        }
                         res.free(a)
                         self.process_file(a, resolved_name)
                         continue
@@ -456,6 +676,9 @@ fn new_program(a: Allocator, sink fs: vfs.MemFS, config: tsconfig.ParsedConfig, 
     const path_options = co.empty_compiler_path_options()
     var p = Program{
         .options = config.options,
+        .current_directory = current_directory,
+        .config_file = ast.NODE_ID_NONE,
+        .external_library_keys = .empty,
         .resolver = resolver_mod.new_resolver(a, fs, current_directory, config.options, path_options, "", "", [_]str{ "" }[0..0]),
         .factory = ast.new_ast_store(a),
         .diags = diag.new_diagnostic_store(a),
@@ -469,6 +692,7 @@ fn new_program(a: Allocator, sink fs: vfs.MemFS, config: tsconfig.ParsedConfig, 
         .checked = false,
         .check_diags = diag.new_diagnostic_store(a),
         .check_ids = .empty,
+        .global_ids = .empty,
     }
     const no_reference = hand.FileReference{ .loc = config_text_range(), .file_name = "", .resolution_mode = mk.RESOLUTION_MODE_NONE, .preserve = false }
     for (config.file_names) |root| {
@@ -498,7 +722,79 @@ fn new_program(a: Allocator, sink fs: vfs.MemFS, config: tsconfig.ParsedConfig, 
         const d0 = @replace(&p.diags, br.diags)
         d0.free(a)
     }
+    p.load_config_file(a)
+    p.verify_compiler_options(a)
     return p
+}
+
+fn property_name_text(f: ast.AstStore, name: ast.NodeId) str {
+    const k = f.kind(name)
+    if (k == kind_gen.KIND_STRING_LITERAL) {
+        return f.string_literal(name).text
+    }
+    if (k == kind_gen.KIND_IDENTIFIER) {
+        return f.identifier(name).text
+    }
+    return ""
+}
+
+// computeCommonSourceDirectoryOfFilenames: the current directory when
+// there are no files, else CaseSensitivity.CommonDirectoryOfFiles (the
+// deepest directory holding every file, spelled as in the first).
+fn compute_common_source_directory_of_filenames(a: Allocator, file_names: []str, current_directory: str, cs: tspath.CaseSensitivity) str {
+    if (@len(file_names) == 0) {
+        return current_directory
+    }
+    var common: Buf(Buf(u8)) = .empty
+    defer a.free(common)
+    var first = true
+    for (file_names) |file_name| {
+        var components = tspath.get_path_components(a, file_name)
+        defer a.free(components)
+        if (a.pop(&components)) |last| {
+            a.free(last)
+        }
+        if (first) {
+            first = false
+            for (components) |c| {
+                a.push(&common, a.concat(c[0..], ""))
+            }
+            continue
+        }
+        const n = if (@len(common) < @len(components)) @len(common) else @len(components)
+        var i: i64 = 0
+        while (i < n) {
+            if (!same_component(a, common[i][0..], components[i][0..], cs)) {
+                if (i == 0) {
+                    return ""
+                }
+                break
+            }
+            i = i + 1
+        }
+        while (@len(common) > i) {
+            if (a.pop(&common)) |c| {
+                a.free(c)
+            }
+        }
+    }
+    if (@len(common) == 0) {
+        return ""
+    }
+    const path = tspath.get_path_from_path_components(a, common[0..])
+    defer a.free(path)
+    return leak_copy(a, path[0..])
+}
+
+fn same_component(a: Allocator, x: []u8, y: []u8, cs: tspath.CaseSensitivity) bool {
+    if (cs == tspath.CASE_SENSITIVE) {
+        return strings.compare(x, y) == 0
+    }
+    const lx = tspath.to_file_name_lower_case(a, x)
+    defer a.free(lx)
+    const ly = tspath.to_file_name_lower_case(a, y)
+    defer a.free(ly)
+    return strings.compare(lx[0..], ly[0..]) == 0
 }
 
 fn config_text_range() core_text.TextRange {

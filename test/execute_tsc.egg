@@ -1,0 +1,104 @@
+// execute.CommandLine (tsc) over an in-memory system: what it prints, its
+// exit status and the files it writes. test/execute_tsc.expected is what
+// the Go code prints for the same runs (tools/goref.sh execute_tsc).
+uses alloc
+uses io
+
+const vfs = @import("tsegg/vfs/vfs")
+const tspath = @import("tsegg/tspath/path")
+const strings = @import("tsegg/go/strings")
+const tsc = @import("tsegg/execute/tsc")
+const emitter = @import("tsegg/compiler/emitter")
+
+fn make_fs(a: Allocator) vfs.MemFS {
+    var fs = vfs.new_mem_fs(tspath.CASE_SENSITIVE)
+    fs.add_file(a, "/p1/tsconfig.json", "{ \"compilerOptions\": { \"noLib\": true, \"module\": \"esnext\", \"target\": \"esnext\", \"outDir\": \"dist\" }, \"include\": [\"src\"] }")
+    fs.add_file(a, "/p1/src/a.ts", "export enum Color {\n    Red,\n    Green = 4,\n}\nexport interface Point {\n    x: number;\n}\nexport function len(p: Point): number {\n    return p.x;\n}\n")
+    fs.add_file(a, "/p1/src/b.ts", "import { Color, len } from \"./a\";\nimport type { Point } from \"./a\";\nconst p: Point = { x: 1 };\nexport const n: number = len(p) + Color.Green;\n")
+    fs.add_file(a, "/p1/src/c.d.ts", "declare const ambient: number;\n")
+    fs.add_file(a, "/p2/tsconfig.json", "{ \"compilerOptions\": { \"noLib\": true, \"module\": \"esnext\", \"target\": \"esnext\" }, \"files\": [\"bad.ts\", \"ok.ts\", \"../lib/lib.d.ts\"] }")
+    fs.add_file(a, "/lib/lib.d.ts", "interface Array<T> {}\ninterface Boolean {}\ninterface CallableFunction {}\ninterface Function {}\ninterface IArguments {}\ninterface NewableFunction {}\ninterface Number {}\ninterface Object {}\ninterface RegExp {}\ninterface String {}\n")
+    fs.add_file(a, "/p2/bad.ts", "let x: number = \"s\";\nlet y: string = 1;\n")
+    fs.add_file(a, "/p2/ok.ts", "class A {\n    constructor(public v: number) {}\n}\nnew A(1);\n")
+    fs.add_file(a, "/p3/tsconfig.json", "{ \"compilerOptions\": { \"noLib\": true, \"noEmitOnError\": true, \"module\": \"esnext\", \"target\": \"esnext\" }, \"files\": [\"s.ts\"] }")
+    fs.add_file(a, "/p3/s.ts", "let y = (1 +;\n")
+    fs.add_file(a, "/p4/x.ts", "namespace N {\n    export const k = 1;\n}\nlet z: number = N.k;\n")
+    fs.add_file(a, "/p5/tsconfig.json", "{ \"compilerOptions\": { \"noLib\": true, \"noEmit\": true, \"module\": \"esnext\" }, \"files\": [\"e.ts\", \"/lib/lib.d.ts\"] }")
+    fs.add_file(a, "/p5/e.ts", "let e: string = 2;\n")
+    fs.add_file(a, "/p6/tsconfig.json", "{ \"compilerOptions\": { \"noLib\": true, \"bogus\": true, \"module\": \"esnext\", \"target\": \"esnext\" }, \"files\": [\"f.ts\"] }")
+    fs.add_file(a, "/p6/f.ts", "export const f = 1;\n")
+    fs.add_file(a, "/p7/tsconfig.json", "{ \"compilerOptions\": { \"noLib\": true, \"module\": \"esnext\", \"target\": \"esnext\", \"rootDir\": \"src\", \"outDir\": \"out\" }, \"files\": [\"src/m.mts\", \"src/sub/c.ts\"] }")
+    fs.add_file(a, "/p7/src/m.mts", "export const m = 1;\n")
+    fs.add_file(a, "/p7/src/sub/c.ts", "const c = 2;\n")
+    fs.add_file(a, "/p8/tsconfig.json", "{ \"compilerOptions\": { \"noLib\": true, \"target\": \"esnext\" }, \"files\": [\"r.ts\", \"/lib/lib.d.ts\"] }")
+    fs.add_file(a, "/p8/r.ts", "let a = 1;\nlet a = 2;\nexport {};\n")
+    return fs
+}
+
+fn print_text(io: Io, text: []u8) void {
+    if (@len(text) == 0) {
+        return
+    }
+    if (text[@len(text) - 1] == '\n') {
+        io.print(text[0..@len(text) - 1])
+    } else {
+        io.print(text)
+    }
+}
+
+fn run(a: Allocator, io: Io, cwd: str, args: []str) void {
+    var header: Buf(u8) = .empty
+    defer a.free(header)
+    a.append_str(&header, "=== ")
+    a.append_str(&header, cwd)
+    a.append_str(&header, ": tsc ")
+    var i: i64 = 0
+    while (i < @len(args)) {
+        if (i > 0) {
+            a.append_str(&header, " ")
+        }
+        a.append_str(&header, args[i])
+        i = i + 1
+    }
+    io.print(header)
+    const result = tsc.command_line(a, make_fs(a), args, cwd, false)
+    defer result.free(a)
+    print_text(io, result.output[0..])
+    io.print("--- exit ", result.status)
+    // Go writes files concurrently: in name order.
+    var order: Buf(i64) = .empty
+    defer a.free(order)
+    var k: i64 = 0
+    while (k < @len(result.files)) {
+        a.push(&order, k)
+        var m = k
+        while (m > 0 and strings.compare(result.files[order[m - 1]].file_name, result.files[order[m]].file_name) > 0) {
+            @swap(&order, m - 1, m)
+            m = m - 1
+        }
+        k = k + 1
+    }
+    for (order) |j| {
+        io.print("--- ", result.files[j].file_name)
+        print_text(io, result.files[j].text[0..])
+    }
+}
+
+fn main(a: Allocator, io: Io) void {
+    run(a, io, "/p1", [_]str{ "" }[0..0])
+    run(a, io, "/", [_]str{ "-p", "/p1/tsconfig.json" }[0..])
+    run(a, io, "/", [_]str{ "-p", "p1" }[0..])
+    run(a, io, "/p2", [_]str{ "" }[0..0])
+    run(a, io, "/p3", [_]str{ "" }[0..0])
+    run(a, io, "/p4", [_]str{ "--noLib", "--module", "esnext", "--target", "esnext", "x.ts" }[0..])
+    run(a, io, "/p4", [_]str{ "--noLib", "--module", "esnext", "--target", "esnext", "--outDir", "o", "x.ts" }[0..])
+    run(a, io, "/p5", [_]str{ "" }[0..0])
+    run(a, io, "/p6", [_]str{ "" }[0..0])
+    run(a, io, "/p7", [_]str{ "" }[0..0])
+    run(a, io, "/p8", [_]str{ "" }[0..0])
+    run(a, io, "/p1", [_]str{ "src/a.ts" }[0..])
+    run(a, io, "/", [_]str{ "-p", "/nope" }[0..])
+    run(a, io, "/", [_]str{ "-p", "/p4" }[0..])
+    run(a, io, "/p4", [_]str{ "--bogus", "x.ts" }[0..])
+    run(a, io, "/p4", [_]str{ "-p", "/p1", "x.ts" }[0..])
+}

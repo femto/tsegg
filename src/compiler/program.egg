@@ -144,6 +144,16 @@ const Program = struct {
             a.push(&files, f)
         }
         var result = checker.check_program(a, self.factory, symbols, flows, files[0..], links[0..], opts)
+        // getBindAndCheckDiagnostics: each file's bind diagnostics come with
+        // the checker's (plain JS files' filtering is not ported).
+        for (files) |file| {
+            const bind_ids = self.get_bind_diagnostics(a, file)
+            defer a.free(bind_ids)
+            for (bind_ids) |d| {
+                const data = self.diags.get(d)
+                a.push(&result.diag_ids, diag.new_diagnostic(&result.diags, a, file, data.loc, data.message, self.diags.message_args(d)))
+            }
+        }
         for (self.file_processing_diagnostics) |d| {
             const data = self.diags.get(d)
             a.push(&result.diag_ids, diag.new_diagnostic(&result.diags, a, self.diags.file(d), data.loc, data.message, self.diags.message_args(d)))
@@ -291,9 +301,15 @@ const Program = struct {
         return out
     }
 
+    // isSupportedExtension: with JSON when resolveJsonModule is on
+    // (GetSupportedExtensionsWithJsonIfResolveJsonModule); the messages
+    // list the extensions without it.
     fn is_supported_extension(self: Program, a: Allocator, file_name: []u8) bool {
-        const exts = self.supported_groups_flat(a)
+        var exts = self.supported_groups_flat(a)
         defer a.free(exts)
+        if (self.options.get_resolve_json_module()) {
+            a.push(&exts, ".json")
+        }
         return ext.file_extension_is_one_of(file_name, exts[0..])
     }
 
@@ -383,32 +399,33 @@ const Program = struct {
                 }
                 self.process_file(a, resolved)
             }
-            // imports and module augmentations
-            var imports: Buf(ast.NodeId) = .empty
-            defer a.free(imports)
-            for (self.factory.node_list_nodes(self.factory.source_file(file).imports)) |imp| {
-                a.push(&imports, imp)
+        }
+        // Imports and module augmentations are resolved even with noResolve,
+        // which only keeps the files they resolve to out of the program.
+        var imports: Buf(ast.NodeId) = .empty
+        defer a.free(imports)
+        for (self.factory.node_list_nodes(self.factory.source_file(file).imports)) |imp| {
+            a.push(&imports, imp)
+        }
+        for (imports) |imp| {
+            const module_name = hand.text(self.factory, a, imp)
+            if (@len(module_name) == 0) {
+                continue
             }
-            for (imports) |imp| {
-                const module_name = hand.text(self.factory, a, imp)
-                if (@len(module_name) == 0) {
+            const res = self.resolver.resolve_module_name(a, module_name, file_name, mk.RESOLUTION_MODE_NONE)
+            const link_target = if (res.resolved.is_resolved()) leak_copy(a, res.resolved.resolved_file_name[0..]) else ""
+            a.push(&self.pending_links, PendingLink{ .file = file, .name = module_name, .resolved = link_target })
+            if (res.resolved.is_resolved()) {
+                const resolved_name = leak_copy(a, res.resolved.resolved_file_name[0..])
+                const is_js = !res.resolved.resolved_using_extra_extensions and
+                    !ext.file_extension_is_one_of(resolved_name, ext.SUPPORTED_TS_EXTENSIONS_WITH_JSON_FLAT[0..])
+                if (self.options.no_resolve != tristate.TS_TRUE and !(is_js and !self.options.get_allow_js()) and @len(res.resolved.resolution_diagnostics) == 0) {
+                    res.free(a)
+                    self.process_file(a, resolved_name)
                     continue
                 }
-                const res = self.resolver.resolve_module_name(a, module_name, file_name, mk.RESOLUTION_MODE_NONE)
-                const link_target = if (res.resolved.is_resolved()) leak_copy(a, res.resolved.resolved_file_name[0..]) else ""
-                a.push(&self.pending_links, PendingLink{ .file = file, .name = module_name, .resolved = link_target })
-                if (res.resolved.is_resolved()) {
-                    const resolved_name = leak_copy(a, res.resolved.resolved_file_name[0..])
-                    const is_js = !res.resolved.resolved_using_extra_extensions and
-                        !ext.file_extension_is_one_of(resolved_name, ext.SUPPORTED_TS_EXTENSIONS_WITH_JSON_FLAT[0..])
-                    if (!(is_js and !self.options.get_allow_js()) and @len(res.resolved.resolution_diagnostics) == 0) {
-                        res.free(a)
-                        self.process_file(a, resolved_name)
-                        continue
-                    }
-                }
-                res.free(a)
             }
+            res.free(a)
         }
         a.push(&self.files, file)
     }

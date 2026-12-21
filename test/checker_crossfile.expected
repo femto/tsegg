@@ -134,3 +134,21 @@ file /r25/b.ts
 file /r26/a.mts
 file /r26/b.mts
   semantic TS2304 /r26/b.mts(10,16): Cannot find name 'hidden'.
+=== /r27/tsconfig.json
+file /r27/a.ts
+file /r27/b.ts
+  semantic TS2322 /r27/b.ts(33,34): Type 'number' is not assignable to type 'string'.
+=== /r28/tsconfig.json
+file /r28/b.ts
+  semantic TS2322 /r28/b.ts(55,56): Type 'number' is not assignable to type 'string'.
+file /r28/a.ts
+  semantic TS2322 /r28/a.ts(53,54): Type 'string' is not assignable to type 'number'.
+=== /r29/tsconfig.json
+file /r29/a.ts
+file /r29/b.ts
+  semantic TS2339 /r29/b.ts(100,106): Property 'length' does not exist on type 'string | number'.
+=== /r30/tsconfig.json
+file /r30/a.ts
+file /r30/b.ts
+file /r30/c.ts
+  semantic TS2322 /r30/c.ts(31,32): Type 'number' is not assignable to type 'string'.

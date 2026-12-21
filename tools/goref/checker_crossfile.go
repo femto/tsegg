@@ -130,9 +130,16 @@ func main() {
 		"/r28/tsconfig.json": "{ \"compilerOptions\": { \"noLib\": true, \"strict\": true, \"noEmit\": true }, \"files\": [\"a.ts\"] }",
 		"/r28/a.ts": "import { s } from \"./b\";\nexport const num = 1;\nconst t: number = s;\n",
 		"/r28/b.ts": "import { num } from \"./a\";\nexport const s = \"x\";\nconst x: string = num;\n",
+		"/r29/tsconfig.json": "{ \"compilerOptions\": { \"noLib\": true, \"strict\": true, \"noEmit\": true }, \"files\": [\"b.ts\"] }",
+		"/r29/a.ts": "import \"./b\";\nexport const v = 1;\n",
+		"/r29/b.ts": "import { v } from \"./a\";\nlet x: string | number = \"\";\ndeclare const go: boolean;\nwhile (go) {\n    x.length;\n    x = v;\n}\nexport {};\n",
+		"/r30/tsconfig.json": "{ \"compilerOptions\": { \"noLib\": true, \"strict\": true, \"noEmit\": true }, \"files\": [\"b.ts\", \"a.ts\", \"c.ts\"] }",
+		"/r30/a.ts": "export { x } from \"./b\";\nexport const fromA = 1;\n",
+		"/r30/b.ts": "import { fromA } from \"./a\";\nexport const x = fromA;\n",
+		"/r30/c.ts": "import { x } from \"./a\";\nconst s: string = x;\n",
 	}, tspath.CaseSensitive)
 	ctx := context.Background()
-	for _, config := range []string{"/m/tsconfig.json", "/s/tsconfig.json", "/r1/tsconfig.json", "/r2/tsconfig.json", "/r3/tsconfig.json", "/r4/tsconfig.json", "/r5/tsconfig.json", "/r6/tsconfig.json", "/r7/tsconfig.json", "/r8/tsconfig.json", "/r9/tsconfig.json", "/r10/tsconfig.json", "/r11/tsconfig.json", "/r12/tsconfig.json", "/r13/tsconfig.json", "/r14/tsconfig.json", "/r15/tsconfig.json", "/r16/tsconfig.json", "/r17/tsconfig.json", "/r18/tsconfig.json", "/r19/tsconfig.json", "/r20/tsconfig.json", "/r21/tsconfig.json", "/r22/tsconfig.json", "/r23/tsconfig.json", "/r24/tsconfig.json", "/r25/tsconfig.json", "/r26/tsconfig.json", "/r27/tsconfig.json", "/r28/tsconfig.json"} {
+	for _, config := range []string{"/m/tsconfig.json", "/s/tsconfig.json", "/r1/tsconfig.json", "/r2/tsconfig.json", "/r3/tsconfig.json", "/r4/tsconfig.json", "/r5/tsconfig.json", "/r6/tsconfig.json", "/r7/tsconfig.json", "/r8/tsconfig.json", "/r9/tsconfig.json", "/r10/tsconfig.json", "/r11/tsconfig.json", "/r12/tsconfig.json", "/r13/tsconfig.json", "/r14/tsconfig.json", "/r15/tsconfig.json", "/r16/tsconfig.json", "/r17/tsconfig.json", "/r18/tsconfig.json", "/r19/tsconfig.json", "/r20/tsconfig.json", "/r21/tsconfig.json", "/r22/tsconfig.json", "/r23/tsconfig.json", "/r24/tsconfig.json", "/r25/tsconfig.json", "/r26/tsconfig.json", "/r27/tsconfig.json", "/r28/tsconfig.json", "/r29/tsconfig.json", "/r30/tsconfig.json"} {
 		fmt.Printf("=== %s\n", config)
 		parsed, errs := tsoptions.GetParsedCommandLineOfConfigFile(tspath.RootedFilePath(config), &core.CompilerOptions{}, nil, fs, nil)
 		if len(errs) > 0 {

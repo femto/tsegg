@@ -97,9 +97,10 @@ fn mirror_tree(a: Allocator, files: Fs, inout mem: vfs.MemFS, dir: []u8, in_node
             continue
         }
         if (st.kind == .dir) {
-            try mirror_tree(a, files, &mem, path[0..], in_node_modules or n == "node_modules", &visited)
+            // An unreadable subdirectory does not stop the others.
+            mirror_tree(a, files, &mem, path[0..], in_node_modules or n == "node_modules", &visited) catch {}
         } else if (st.kind == .file and wanted(n, in_node_modules)) {
-            try add_file(a, files, &mem, path[0..])
+            add_file(a, files, &mem, path[0..]) catch {}
         }
     }
 }
@@ -280,6 +281,11 @@ fn load(a: Allocator, files: Fs, inout mem: vfs.MemFS, root: []u8, file_names: [
     }
     for (file_names) |fname| {
         if (!mem.file_exists_path(a, fname[0..])) {
+            // The file itself (even where the walk filters it, as in
+            // node_modules), then its directory's tree.
+            if (file_exists(files, fname[0..])) {
+                add_file(a, files, &mem, fname[0..]) catch {}
+            }
             const fdir = tspath.get_directory_path(a, fname[0..])
             defer a.free(fdir)
             mirror_tree(a, files, &mem, fdir[0..], false, &visited) catch {}

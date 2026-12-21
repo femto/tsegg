@@ -33,6 +33,12 @@ fn make_fs(a: Allocator) vfs.MemFS {
     fs.add_file(a, "/p8/tsconfig.json", "{ \"compilerOptions\": { \"noLib\": true, \"target\": \"esnext\" }, \"files\": [\"r.ts\", \"/lib/lib.d.ts\"] }")
     fs.add_file(a, "/p9/tsconfig.json", "{ \"compilerOptions\": { \"noLib\": true \"target\": \"esnext\" }, \"files\": [\"q.ts\", \"/lib/lib.d.ts\"] }")
     fs.add_file(a, "/p9/q.ts", "export const q: number = 1;\n")
+    fs.add_file(a, "/p10/tsconfig.json", "{ \"compilerOptions\": { \"noLib\": true, \"allowJs\": true, \"target\": \"esnext\" }, \"files\": [\"main.js\", \"/lib/lib.d.ts\"] }")
+    fs.add_file(a, "/p10/main.js", "export const m = 1;\n")
+    fs.add_file(a, "/p11/tsconfig.json", "{ \"compilerOptions\": { \"noLib\": true, \"target\": \"esnext\" }, \"files\": [\"ce.ts\", \"/lib/lib.d.ts\"] }")
+    fs.add_file(a, "/p11/ce.ts", "const enum E { A = 1, B = \"b\", C = 3, D }\nexport const value = E.A;\nexport const other = E[\"B\"];\nexport const fourth = E.D;\nfunction local() {\n    const enum L { X = -2 }\n    return L.X;\n}\nexport const neg = local();\n")
+    fs.add_file(a, "/p12/main.ts", "import { u } from \"./util\";\nexport const m: number = u;\n")
+    fs.add_file(a, "/p12/util.native.ts", "export const u = 1;\n")
     fs.add_file(a, "/p8/r.ts", "let a = 1;\nlet a = 2;\nexport {};\n")
     return fs
 }
@@ -99,6 +105,9 @@ fn main(a: Allocator, io: Io) void {
     run(a, io, "/p7", [_]str{ "" }[0..0])
     run(a, io, "/p8", [_]str{ "" }[0..0])
     run(a, io, "/p9", [_]str{ "" }[0..0])
+    run(a, io, "/p10", [_]str{ "" }[0..0])
+    run(a, io, "/p11", [_]str{ "" }[0..0])
+    run(a, io, "/p12", [_]str{ "--noLib", "--target", "esnext", "--moduleSuffixes", ".native,", "main.ts", "/lib/lib.d.ts" }[0..])
     run(a, io, "/p1", [_]str{ "src/a.ts" }[0..])
     run(a, io, "/", [_]str{ "-p", "/nope" }[0..])
     run(a, io, "/", [_]str{ "-p", "/p4" }[0..])

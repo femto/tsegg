@@ -9,6 +9,7 @@ import (
 	"io"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/microsoft/TypeScript/tsc/internal/execute"
@@ -17,13 +18,17 @@ import (
 	"github.com/microsoft/TypeScript/tsc/internal/vfs/vfstest"
 )
 
+// Program.Emit writes files concurrently: the list is guarded.
 type recordingFS struct {
 	vfs.FS
+	mu      *sync.Mutex
 	written *[]string
 }
 
 func (f recordingFS) WriteFile(path tspath.RootedFilePath, data string) error {
+	f.mu.Lock()
 	*f.written = append(*f.written, path.AsString())
+	f.mu.Unlock()
 	return f.FS.WriteFile(path, data)
 }
 
@@ -74,6 +79,12 @@ func files() map[string]string {
 		"/p8/tsconfig.json": "{ \"compilerOptions\": { \"noLib\": true, \"target\": \"esnext\" }, \"files\": [\"r.ts\", \"/lib/lib.d.ts\"] }",
 		"/p9/tsconfig.json": "{ \"compilerOptions\": { \"noLib\": true \"target\": \"esnext\" }, \"files\": [\"q.ts\", \"/lib/lib.d.ts\"] }",
 		"/p9/q.ts":          "export const q: number = 1;\n",
+		"/p10/tsconfig.json": "{ \"compilerOptions\": { \"noLib\": true, \"allowJs\": true, \"target\": \"esnext\" }, \"files\": [\"main.js\", \"/lib/lib.d.ts\"] }",
+		"/p10/main.js": "export const m = 1;\n",
+		"/p11/tsconfig.json": "{ \"compilerOptions\": { \"noLib\": true, \"target\": \"esnext\" }, \"files\": [\"ce.ts\", \"/lib/lib.d.ts\"] }",
+		"/p11/ce.ts": "const enum E { A = 1, B = \"b\", C = 3, D }\nexport const value = E.A;\nexport const other = E[\"B\"];\nexport const fourth = E.D;\nfunction local() {\n    const enum L { X = -2 }\n    return L.X;\n}\nexport const neg = local();\n",
+		"/p12/main.ts": "import { u } from \"./util\";\nexport const m: number = u;\n",
+		"/p12/util.native.ts": "export const u = 1;\n",
 		"/p8/r.ts":          "let a = 1;\nlet a = 2;\nexport {};\n",
 	}
 }
@@ -97,6 +108,9 @@ func main() {
 		{"/p7", nil},
 		{"/p8", nil},
 		{"/p9", nil},
+		{"/p10", nil},
+		{"/p11", nil},
+		{"/p12", []string{"--noLib", "--target", "esnext", "--moduleSuffixes", ".native,", "main.ts", "/lib/lib.d.ts"}},
 		{"/p1", []string{"src/a.ts"}},
 		{"/", []string{"-p", "/nope"}},
 		{"/", []string{"-p", "/p4"}},
@@ -106,7 +120,7 @@ func main() {
 	for _, r := range runs {
 		var written []string
 		s := &sys{
-			fs:  recordingFS{vfstest.FromMap(files(), tspath.CaseSensitive), &written},
+			fs:  recordingFS{vfstest.FromMap(files(), tspath.CaseSensitive), &sync.Mutex{}, &written},
 			cwd: tspath.RootedDirectoryPath(r.cwd),
 		}
 		fmt.Printf("=== %s: tsc %s\n", r.cwd, strings.Join(r.args, " "))

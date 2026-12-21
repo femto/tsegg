@@ -473,7 +473,7 @@ fn config_from_command_line(a: Allocator, cl: clp.ParsedCommandLine) tsconfig.Pa
     }
     return tsconfig.ParsedConfig{
         .options = cl.options,
-        .path_options = co.empty_compiler_path_options(),
+        .path_options = cl.path_options.clone(a),
         .file_names = file_names,
         .literal_file_names_len = @len(cl.file_names),
         .project_references = .empty,

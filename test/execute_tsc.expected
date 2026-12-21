@@ -185,6 +185,26 @@ tsconfig.json(1,38): error TS1005: ',' expected.
 --- exit 2
 --- /p9/q.js
 export const q = 1;
+=== /p10: tsc 
+error TS5055: Cannot write file '/p10/main.js' because it would overwrite input file.
+--- exit 1
+=== /p11: tsc 
+--- exit 0
+--- /p11/ce.js
+export const value = 1 /* E.A */;
+export const other = "b" /* E["B"] */;
+export const fourth = 4 /* E.D */;
+function local() {
+    return -2 /* L.X */;
+}
+export const neg = local();
+=== /p12: tsc --noLib --target esnext --moduleSuffixes .native, main.ts /lib/lib.d.ts
+--- exit 0
+--- /p12/main.js
+import { u } from "./util";
+export const m = u;
+--- /p12/util.native.js
+export const u = 1;
 === /p1: tsc src/a.ts
 error TS5112: tsconfig.json is present but will not be loaded if files are specified on commandline. Use '--ignoreConfig' to skip this error.
 --- exit 1

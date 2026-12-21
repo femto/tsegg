@@ -15,11 +15,14 @@ parsing, the program and JavaScript emit, behind a `tsc` command line.
 clutch build                     # build/tsegg
 build/tsegg                      # the project of the nearest tsconfig.json
 build/tsegg -p path/to/project   # or of the one named
-build/tsegg --noLib --target esnext file.ts
+build/tsegg --ignoreConfig --noLib --target esnext file.ts
 ```
 
-It prints diagnostics as `tsc` does and exits with its statuses (0, 1 when
-nothing was written, 2 when files were written despite errors). Not there
+It prints diagnostics as `tsc` does and exits with its statuses: 0 without
+diagnostics, 1 when there are diagnostics and the emit was skipped
+(`noEmitOnError`, or an output that would overwrite an input), 2 when
+there are diagnostics otherwise (also with `--noEmit`, which writes
+nothing). Not there
 yet: the lib files (every program is a `noLib` one, so the global types
 `Array`, `Object`, ... must be declared by the program's own files),
 declaration files, source maps, the CommonJS module transform and

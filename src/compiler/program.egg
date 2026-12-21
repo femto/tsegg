@@ -35,12 +35,14 @@ const tspath = @import("../tspath/path.egg")
 const rp = @import("../tspath/rooted_path.egg")
 const vfs = @import("../vfs/vfs.egg")
 const tsconfig = @import("../tsoptions/tsconfigparsing.egg")
+const outputpaths = @import("outputpaths.egg")
 
 const Program = struct {
     options: co.CompilerOptions
     current_directory: str
     config_file: ast.NodeId // the tsconfig.json, parsed into factory, or none
     external_library_keys: Buf(Buf(u8)) // files loaded as external library imports
+    emit_blocked_keys: Buf(Buf(u8)) // output files not written (hasEmitBlockingDiagnostics)
     resolver: resolver_mod.DefaultResolver // owns the file system
     factory: ast.AstStore
     diags: diag.DiagnosticStore
@@ -69,6 +71,7 @@ const Program = struct {
         a.free(self.files)
         a.free(self.file_keys)
         a.free(self.external_library_keys)
+        a.free(self.emit_blocked_keys)
         a.free(self.program_diagnostics)
         a.free(self.file_processing_diagnostics)
         a.free(self.pending_links)
@@ -365,6 +368,84 @@ const Program = struct {
                 _ = self.diags.add_message_chain(a, d, chain)
             }
         }
+    }
+
+    // The rest of verifyCompilerOptions ported so far: each JavaScript output
+    // file must not overwrite an input file or another output.
+    fn verify_emit_file_paths(inout self: Program, a: Allocator) void {
+        if (self.options.no_emit == tristate.TS_TRUE or self.options.suppress_output_path_check == tristate.TS_TRUE or self.options.emit_declaration_only == tristate.TS_TRUE) {
+            return
+        }
+        const common = self.common_source_directory(a)
+        var outputs: Buf(str) = .empty
+        defer a.free(outputs)
+        for (self.files) |f| {
+            if (self.source_file_may_be_emitted(a, f)) {
+                a.push(&outputs, outputpaths.get_own_emit_output_file_path(a, self.file_name(f), self.options, common, self.resolver.fs.case_sensitivity))
+            }
+        }
+        var seen: Buf(Buf(u8)) = .empty
+        defer a.free(seen)
+        for (outputs) |out| {
+            const key = self.resolver.fs.canonical_key(a, out)
+            if (self.has_key(key[0..])) {
+                const d = diag.new_compiler_diagnostic(&self.diags, a, dg.CANNOT_WRITE_FILE_0_BECAUSE_IT_WOULD_OVERWRITE_INPUT_FILE, [_]str{ out }[0..])
+                if (@len(self.options.config_file_path) == 0) {
+                    const chain = diag.new_compiler_diagnostic(&self.diags, a, dg.ADDING_A_TSCONFIG_JSON_FILE_WILL_HELP_ORGANIZE_PROJECTS_THAT_CONTAIN_BOTH_TYPESCRIPT_AND_JAVASCRIPT_FILES_LEARN_MORE_AT_HTTPS_COLON_SLASH_SLASHAKA_MS_SLASHTSCONFIG, [_]str{ "" }[0..0])
+                    _ = self.diags.add_message_chain(a, d, chain)
+                }
+                self.block_emitting_of_file(a, key[0..], d)
+            }
+            var dup = false
+            for (seen) |k| {
+                if (strings.compare(k[0..], key[0..]) == 0) {
+                    dup = true
+                }
+            }
+            if (dup) {
+                const d = diag.new_compiler_diagnostic(&self.diags, a, dg.CANNOT_WRITE_FILE_0_BECAUSE_IT_WOULD_BE_OVERWRITTEN_BY_MULTIPLE_INPUT_FILES, [_]str{ out }[0..])
+                self.block_emitting_of_file(a, key[0..], d)
+                a.free(key)
+            } else {
+                a.push(&seen, key)
+            }
+        }
+    }
+
+    fn block_emitting_of_file(inout self: Program, a: Allocator, key: []u8, d: diag.DiagnosticId) void {
+        a.push(&self.emit_blocked_keys, a.concat(key, ""))
+        a.push(&self.program_diagnostics, d)
+    }
+
+    // The program file an import of name in file resolves to, or none.
+    fn module_target_file(self: Program, a: Allocator, file: ast.NodeId, name: str) ast.NodeId {
+        for (self.pending_links) |pl| {
+            if (pl.file != file or pl.name != name or @len(pl.resolved) == 0) {
+                continue
+            }
+            const key = self.resolver.fs.canonical_key(a, pl.resolved)
+            defer a.free(key)
+            for (self.files) |f| {
+                const fkey = self.resolver.fs.canonical_key(a, self.file_name(f))
+                defer a.free(fkey)
+                if (strings.compare(fkey[0..], key[0..]) == 0) {
+                    return f
+                }
+            }
+        }
+        return ast.NODE_ID_NONE
+    }
+
+    // IsEmitBlocked
+    fn is_emit_blocked(self: Program, a: Allocator, file_name: str) bool {
+        const key = self.resolver.fs.canonical_key(a, file_name)
+        defer a.free(key)
+        for (self.emit_blocked_keys) |k| {
+            if (strings.compare(k[0..], key[0..]) == 0) {
+                return true
+            }
+        }
+        return false
     }
 
     // createDiagnosticForOption: at the option's key (or value) in the
@@ -698,6 +779,7 @@ fn new_program(a: Allocator, sink fs: vfs.MemFS, config: tsconfig.ParsedConfig, 
         .current_directory = current_directory,
         .config_file = ast.NODE_ID_NONE,
         .external_library_keys = .empty,
+        .emit_blocked_keys = .empty,
         .resolver = resolver_mod.new_resolver(a, fs, current_directory, config.options, path_options, "", "", [_]str{ "" }[0..0]),
         .factory = ast.new_ast_store(a),
         .diags = diag.new_diagnostic_store(a),
@@ -743,6 +825,7 @@ fn new_program(a: Allocator, sink fs: vfs.MemFS, config: tsconfig.ParsedConfig, 
     }
     p.load_config_file(a)
     p.verify_compiler_options(a)
+    p.verify_emit_file_paths(a)
     return p
 }
 

@@ -1,0 +1,278 @@
+// Port of tsc/internal/transformers/inliners/constenum.go, with the
+// checker's GetConstantValue: a property or element access that names a
+// member of a const enum becomes the member's value, followed by a comment
+// with the original text (unless removeComments). The enum is found through
+// the binder's symbols, following an import to the module that declares it.
+// Not yet: enums reached through namespaces or re-exports, and members whose
+// values need the checker.
+uses alloc
+
+const ast = @import("../ast/ast_generated.egg")
+const ast_util = @import("../ast/utilities.egg")
+const kind_gen = @import("../ast/kind_generated.egg")
+const mf = @import("../ast/modifierflags.egg")
+const sym = @import("../ast/symbol.egg")
+const symf = @import("../ast/symbolflags.egg")
+const tf = @import("../ast/tokenflags.egg")
+const nr = @import("../binder/nameresolver.egg")
+const evaluator = @import("../evaluator/evaluator.egg")
+const jsnum = @import("../jsnum/jsnum.egg")
+const scanner_util = @import("../scanner/utilities.egg")
+const runtimesyntax = @import("../transformers/runtimesyntax.egg")
+const te = @import("../transformers/typeeraser.egg")
+const program = @import("program.egg")
+
+const EnumValue = struct {
+    name: str
+    has_num: bool
+    num: jsnum.Number
+    has_str: bool
+    str_val: str
+}
+
+// The replacements for one file: from[i] becomes to[i], with comments[i]
+// ("" for none) after it.
+const Substitutions = struct {
+    from: Buf(ast.NodeId)
+    to: Buf(ast.NodeId)
+    comments: Buf(str)
+
+    fn free(sink self: Substitutions, a: Allocator) void {
+        a.free(self.from)
+        a.free(self.to)
+        a.free(self.comments)
+    }
+}
+
+// Every property and element access of file, outermost first.
+fn collect_accesses(a: Allocator, f: ast.AstStore, n: ast.NodeId, inout out: Buf(ast.NodeId)) void {
+    var stack: Buf(ast.NodeId) = .empty
+    defer a.free(stack)
+    a.push(&stack, n)
+    while (a.pop(&stack)) |node| {
+        const k = f.kind(node)
+        if (k == kind_gen.KIND_PROPERTY_ACCESS_EXPRESSION or k == kind_gen.KIND_ELEMENT_ACCESS_EXPRESSION) {
+            a.push(&out, node)
+        }
+        var children: Buf(ast.NodeId) = .empty
+        defer a.free(children)
+        _ = f.for_each_child(node, fn(c: ast.NodeId) bool {
+            a.push(&children, c)
+            return false
+        })
+        var i = @len(children) - 1
+        while (i >= 0) {
+            a.push(&stack, children[i])
+            i = i - 1
+        }
+    }
+}
+
+// The member values of a const enum declaration, as the runtime syntax
+// transformer computes them.
+fn enum_values(a: Allocator, f: ast.AstStore, decl: ast.NodeId) Buf(EnumValue) {
+    var out: Buf(EnumValue) = .empty
+    const ed = f.enum_declaration(decl)
+    const enum_name = f.identifier(ed.name).text
+    var next = @as(jsnum.Number, 0.0)
+    var has_next = true
+    for (f.node_list_nodes(ed.members)) |m| {
+        const mem = f.enum_member(m)
+        var v = EnumValue{ .name = runtimesyntax.enum_member_name_text(f, mem.name), .has_num = false, .num = @as(jsnum.Number, 0.0), .has_str = false, .str_val = "" }
+        if (mem.initializer == ast.NODE_ID_NONE) {
+            if (has_next) {
+                v.has_num = true
+                v.num = next
+                next = @as(jsnum.Number, @as(f64, next) + 1.0)
+            }
+        } else {
+            const res = evaluator.evaluate(a, f, mem.initializer, m, @as(ast_util.OuterExpressionKinds, 0), fn(ent: ast.NodeId, loc: ast.NodeId) evaluator.Result {
+                _ = loc
+                var ref_name = ""
+                if (f.kind(ent) == kind_gen.KIND_IDENTIFIER) {
+                    ref_name = f.identifier(ent).text
+                } else if (f.kind(ent) == kind_gen.KIND_PROPERTY_ACCESS_EXPRESSION) {
+                    const pa = f.property_access_expression(ent)
+                    if (f.kind(pa.expression) == kind_gen.KIND_IDENTIFIER and f.identifier(pa.expression).text == enum_name and f.kind(pa.name) == kind_gen.KIND_IDENTIFIER) {
+                        ref_name = f.identifier(pa.name).text
+                    }
+                }
+                for (out) |prev| {
+                    if (@len(ref_name) != 0 and prev.name == ref_name) {
+                        if (prev.has_num) {
+                            return evaluator.new_result(evaluator.Value{ .number = prev.num }, false, false, false)
+                        }
+                        if (prev.has_str) {
+                            return evaluator.new_result(evaluator.Value{ .string = prev.str_val }, true, false, false)
+                        }
+                    }
+                }
+                return evaluator.new_result(.none, false, false, false)
+            })
+            defer res.free(a)
+            switch (res.value) {
+                .number => |n| {
+                    v.has_num = true
+                    v.num = n
+                    next = @as(jsnum.Number, @as(f64, n) + 1.0)
+                    has_next = true
+                }
+                .string => |s| {
+                    v.has_str = true
+                    v.str_val = s
+                    has_next = false
+                }
+                .owned_string => |s| {
+                    v.has_str = true
+                    v.str_val = a.leak(s)
+                    has_next = false
+                }
+                else => {
+                    has_next = false
+                }
+            }
+        }
+        a.push(&out, v)
+    }
+    return out
+}
+
+fn is_const_enum(f: ast.AstStore, n: ast.NodeId) bool {
+    return f.kind(n) == kind_gen.KIND_ENUM_DECLARATION and te.has_any_modifier(f, f.enum_declaration(n).modifiers, mf.MODIFIER_FLAGS_CONST)
+}
+
+// The const enum declaration a symbol stands for, through an import of a
+// program module.
+fn const_enum_of_symbol(a: Allocator, inout p: program.Program, s: ast.SymbolId, file: ast.NodeId) ast.NodeId {
+    if (s == sym.SYMBOL_ID_NONE) {
+        return ast.NODE_ID_NONE
+    }
+    for (p.symbols.declarations(s)) |d| {
+        if (is_const_enum(p.factory, d)) {
+            return d
+        }
+    }
+    if ((p.symbols.flags(s) & symf.SYMBOL_FLAGS_ALIAS) == 0) {
+        return ast.NODE_ID_NONE
+    }
+    var decl = ast.NODE_ID_NONE
+    for (p.symbols.declarations(s)) |d| {
+        if (p.factory.kind(d) == kind_gen.KIND_IMPORT_SPECIFIER) {
+            decl = d
+        }
+    }
+    if (decl == ast.NODE_ID_NONE) {
+        return ast.NODE_ID_NONE
+    }
+    const sp = p.factory.import_specifier(decl)
+    const imported_node = if (sp.property_name != ast.NODE_ID_NONE) sp.property_name else sp.name
+    const imported = if (p.factory.kind(imported_node) == kind_gen.KIND_IDENTIFIER) p.factory.identifier(imported_node).text else p.factory.string_literal(imported_node).text
+    // ImportSpecifier -> NamedImports -> ImportClause -> ImportDeclaration
+    const import_decl = p.factory.parent(p.factory.parent(p.factory.parent(decl)))
+    if (p.factory.kind(import_decl) != kind_gen.KIND_IMPORT_DECLARATION) {
+        return ast.NODE_ID_NONE
+    }
+    const spec = p.factory.import_declaration(import_decl).module_specifier
+    if (p.factory.kind(spec) != kind_gen.KIND_STRING_LITERAL) {
+        return ast.NODE_ID_NONE
+    }
+    const target = p.module_target_file(a, file, p.factory.string_literal(spec).text)
+    if (target == ast.NODE_ID_NONE) {
+        return ast.NODE_ID_NONE
+    }
+    const module_symbol = p.factory.symbol(target)
+    if (module_symbol == sym.SYMBOL_ID_NONE) {
+        return ast.NODE_ID_NONE
+    }
+    const exported = p.symbols.table_get(p.symbols.exports(module_symbol), imported)
+    if (exported == sym.SYMBOL_ID_NONE) {
+        return ast.NODE_ID_NONE
+    }
+    for (p.symbols.declarations(exported)) |d| {
+        if (is_const_enum(p.factory, d)) {
+            return d
+        }
+    }
+    return ast.NODE_ID_NONE
+}
+
+// " text " with any */ broken (safeMultiLineComment).
+fn safe_multi_line_comment(a: Allocator, text: []u8) str {
+    var out: Buf(u8) = .empty
+    defer a.free(out)
+    a.push(&out, ' ')
+    var i: i64 = 0
+    while (i < @len(text)) {
+        if (text[i] == '*' and i + 1 < @len(text) and text[i + 1] == '/') {
+            a.append_str(&out, "*_/")
+            i = i + 2
+            continue
+        }
+        a.push(&out, text[i])
+        i = i + 1
+    }
+    a.push(&out, ' ')
+    return a.leak(out)
+}
+
+// The replacements of the const enum accesses in file.
+fn inline_const_enums(a: Allocator, inout p: program.Program, file: ast.NodeId, with_comments: bool) Substitutions {
+    var subs = Substitutions{ .from = .empty, .to = .empty, .comments = .empty }
+    var accesses: Buf(ast.NodeId) = .empty
+    defer a.free(accesses)
+    collect_accesses(a, p.factory, file, &accesses)
+    var resolver = nr.new_name_resolver(p.options)
+    for (accesses) |n| {
+        var target_expr = ast.NODE_ID_NONE
+        var member = ""
+        if (p.factory.kind(n) == kind_gen.KIND_PROPERTY_ACCESS_EXPRESSION) {
+            const pa = p.factory.property_access_expression(n)
+            if (p.factory.kind(pa.name) != kind_gen.KIND_IDENTIFIER) {
+                continue
+            }
+            target_expr = pa.expression
+            member = p.factory.identifier(pa.name).text
+        } else {
+            const ea = p.factory.element_access_expression(n)
+            if (ea.argument_expression == ast.NODE_ID_NONE or p.factory.kind(ea.argument_expression) != kind_gen.KIND_STRING_LITERAL) {
+                continue
+            }
+            target_expr = ea.expression
+            member = p.factory.string_literal(ea.argument_expression).text
+        }
+        if (target_expr == ast.NODE_ID_NONE or p.factory.kind(target_expr) != kind_gen.KIND_IDENTIFIER) {
+            continue
+        }
+        const name = p.factory.identifier(target_expr).text
+        const s = resolver.resolve(a, p.factory, &p.symbols, target_expr, name, symf.SYMBOL_FLAGS_VALUE | symf.SYMBOL_FLAGS_ALIAS, null, false, false)
+        const decl = const_enum_of_symbol(a, &p, s, file)
+        if (decl == ast.NODE_ID_NONE) {
+            continue
+        }
+        const values = enum_values(a, p.factory, decl)
+        defer a.free(values)
+        var replacement = ast.NODE_ID_NONE
+        for (values) |v| {
+            if (v.name == member) {
+                if (v.has_num) {
+                    replacement = runtimesyntax.make_constant_number_expr(&p.factory, a, v.num)
+                } else if (v.has_str) {
+                    replacement = p.factory.new_string_literal(a, v.str_val, tf.TOKEN_FLAGS_NONE)
+                }
+            }
+        }
+        if (replacement == ast.NODE_ID_NONE) {
+            continue
+        }
+        var comment: str = ""
+        if (with_comments) {
+            const text = scanner_util.get_source_text_of_node_from_source_file(p.factory, a, file, n, false)
+            defer a.free(text)
+            comment = safe_multi_line_comment(a, text[0..])
+        }
+        a.push(&subs.from, n)
+        a.push(&subs.to, replacement)
+        a.push(&subs.comments, comment)
+    }
+    return subs
+}

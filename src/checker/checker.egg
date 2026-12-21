@@ -159,6 +159,7 @@ const Checker = struct {
     script_globals: sym.SymbolTableId // every script's top-level declarations
     pending_globals: Buf(str) // script globals whose initializers are not typed yet
     redeclared: Buf(ast.NodeId) // declarations already reported as redeclared across files
+    deferred_files: Buf(ast.NodeId) // modules that imported from a module not checked yet
     // Control flow analysis state (flow.egg).
     flow_depth: i64
     flow_analysis_disabled: bool
@@ -198,6 +199,7 @@ const Checker = struct {
         a.free(self.tp_pool)
         a.free(self.pending_globals)
         a.free(self.redeclared)
+        a.free(self.deferred_files)
         a.free(self.infer_type_params)
         a.free(self.inferred_returns)
         a.free(self.module_links)
@@ -1374,6 +1376,7 @@ const Checker = struct {
     // reporting TS2305 at error_node when the module has no such export. A
     // type-only import's value is only for type positions.
     fn bind_imported_name(inout self: Checker, a: Allocator, f: ast.AstStore, specifier: ast.NodeId, target: ast.NodeId, name: str, local: str, error_node: ast.NodeId, type_only: bool) void {
+        self.defer_if_unchecked(a, target)
         var entry = export_entry(name, self.ts.any_type, self.ts.any_type)
         if (target != ast.NODE_ID_NONE and self.exports_index(target) >= 0) {
             const e = self.find_export(target, name)
@@ -1438,8 +1441,18 @@ const Checker = struct {
         }
     }
 
+    // A module that uses one not checked yet (an import cycle) is checked
+    // again once every module is (Go resolves imports lazily).
+    fn defer_if_unchecked(inout self: Checker, a: Allocator, target: ast.NodeId) void {
+        if (target == ast.NODE_ID_NONE or self.exports_index(target) >= 0 or contains_node(self.deferred_files[0..], self.sf_id)) {
+            return
+        }
+        a.push(&self.deferred_files, self.sf_id)
+    }
+
     // The value of `import * as ns`: an object with the module's exported values.
     fn namespace_object_type(inout self: Checker, a: Allocator, target: ast.NodeId) types.TypeId {
+        self.defer_if_unchecked(a, target)
         const fi = self.exports_index(target)
         if (fi < 0) {
             return self.ts.any_type
@@ -1522,6 +1535,7 @@ const Checker = struct {
                 var target = ast.NODE_ID_NONE
                 if (ed.module_specifier != ast.NODE_ID_NONE) {
                     target = self.resolve_module_specifier(a, f, ed.module_specifier)
+                    self.defer_if_unchecked(a, target)
                 }
                 if (ed.export_clause == ast.NODE_ID_NONE) {
                     // export * from "m": its exports but default
@@ -4105,6 +4119,7 @@ fn check_program(a: Allocator, f: ast.AstStore, sink symbols: sym.SymbolStore, s
         .script_globals = sym.SYMBOL_TABLE_ID_NONE,
         .pending_globals = .empty,
         .redeclared = .empty,
+        .deferred_files = .empty,
         .flow_depth = 0,
         .flow_analysis_disabled = false,
         .reduce_labels = .empty,
@@ -4137,6 +4152,30 @@ fn check_program(a: Allocator, f: ast.AstStore, sink symbols: sym.SymbolStore, s
     for (order) |file| {
         c.check_program_file(a, f, file)
     }
+    // The modules that used one not checked yet, again, now that all are:
+    // their exports replace the first ones, and their diagnostics join
+    // those of the first check (some are cached and made only once).
+    var round: i64 = 0
+    while (@len(c.deferred_files) > 0 and round < @len(order)) {
+        var again: Buf(ast.NodeId) = .empty
+        defer a.free(again)
+        for (c.deferred_files) |d| {
+            a.push(&again, d)
+        }
+        const old_deferred = @replace(&c.deferred_files, .empty)
+        a.free(old_deferred)
+        for (again) |file| {
+            const fi = c.exports_index(file)
+            if (fi >= 0) {
+                c.file_exports[fi].file = ast.NODE_ID_NONE
+            }
+            c.check_program_file(a, f, file)
+        }
+        const old_again = @replace(&c.deferred_files, .empty)
+        a.free(old_again)
+        round = round + 1
+    }
+    dedupe_diagnostics(a, c.diags, &c.diag_ids)
     // Go reports these when the checker is made; the ones at a declaration
     // are that file's diagnostics, the others global ones.
     var global_ids: Buf(diag.DiagnosticId) = .empty
@@ -4164,6 +4203,7 @@ fn check_program(a: Allocator, f: ast.AstStore, sink symbols: sym.SymbolStore, s
     a.free(c.namespace_bindings)
     a.free(c.pending_globals)
     a.free(c.redeclared)
+    a.free(c.deferred_files)
     return CheckResult{
         .diags = out_diags,
         .diag_ids = out_ids,
@@ -4256,6 +4296,41 @@ fn check_global_type(a: Allocator, f: ast.AstStore, files: []ast.NodeId, name: s
         a.push(&ids, diag.new_diagnostic(&diags, a, r.file, loc, dg.GLOBAL_TYPE_0_MUST_HAVE_1_TYPE_PARAMETER_S, [_]str{ name, a.leak(n) }[0..]))
         a.free(n)
     }
+}
+
+// Drops a diagnostic equal to an earlier one (file, range, code and
+// arguments), as a module checked twice reports most errors twice.
+fn dedupe_diagnostics(a: Allocator, diags: diag.DiagnosticStore, inout ids: Buf(diag.DiagnosticId)) void {
+    var out: Buf(diag.DiagnosticId) = .empty
+    for (ids) |d| {
+        var dup = false
+        for (out) |e| {
+            if (diags.file(d) == diags.file(e) and diags.pos(d) == diags.pos(e) and diags.end(d) == diags.end(e) and
+                diags.code(d) == diags.code(e) and same_texts(diags.message_args(d), diags.message_args(e))) {
+                dup = true
+                break
+            }
+        }
+        if (!dup) {
+            a.push(&out, d)
+        }
+    }
+    const old = @replace(&ids, out)
+    a.free(old)
+}
+
+fn same_texts(x: []str, y: []str) bool {
+    if (@len(x) != @len(y)) {
+        return false
+    }
+    var i: i64 = 0
+    while (i < @len(x)) {
+        if (x[i] != y[i]) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
 }
 
 fn contains_name(names: []str, name: str) bool {

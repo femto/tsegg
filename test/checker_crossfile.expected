@@ -116,3 +116,21 @@ file /r22/a.ts
 file /r22/b.ts
 file /r22/c.ts
 file /r22/d.ts
+=== /r23/tsconfig.json
+file /r23/b.ts
+  semantic TS2322 /r23/b.ts(33,34): Type 'number' is not assignable to type 'string'.
+file /r23/a.ts
+=== /r24/tsconfig.json
+file /r24/a.ts
+  semantic TS2451 /r24/a.ts(4,10): Cannot redeclare block-scoped variable 'shared'.
+file /r24/b.ts
+  semantic TS2451 /r24/b.ts(4,10): Cannot redeclare block-scoped variable 'shared'.
+=== /r25/tsconfig.json
+file /r25/a.ts
+  semantic TS2451 /r25/a.ts(4,9): Cannot redeclare block-scoped variable 'mixed'.
+file /r25/b.ts
+  semantic TS2451 /r25/b.ts(4,9): Cannot redeclare block-scoped variable 'mixed'.
+=== /r26/tsconfig.json
+file /r26/a.mts
+file /r26/b.mts
+  semantic TS2304 /r26/b.mts(10,16): Cannot find name 'hidden'.

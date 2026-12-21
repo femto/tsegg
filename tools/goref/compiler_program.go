@@ -52,9 +52,15 @@ func main() {
 		"/e/j.js": "export const j = 1;\n",
 		"/e/node_modules/pkg/package.json": "{ \"name\": \"pkg\", \"types\": \"index.d.ts\" }",
 		"/e/node_modules/pkg/index.d.ts": "export declare const p: number;\n",
+		"/f/tsconfig.json":     "{ \"compilerOptions\": { \"noLib\": true, \"paths\": { \"@lib/*\": [\"./lib/*\"] } }, \"files\": [\"main.ts\"] }",
+		"/f/main.ts":           "import { l } from \"@lib/l\";\nexport const m = l;\n",
+		"/f/lib/l.ts":          "export const l = 1;\n",
+		"/g/tsconfig.json":     "{ \"compilerOptions\": { \"noLib\": true, \"jsx\": \"react-jsx\" }, \"files\": [\"a.tsx\", \"b.tsx\"] }",
+		"/g/a.tsx":             "let v = 1;\nlet w = <div />;\n",
+		"/g/b.tsx":             "let v = 2;\n",
 	}, tspath.CaseSensitive)
 	ctx := context.Background()
-	for _, config := range []string{"/a/tsconfig.json", "/b/tsconfig.json", "/c/tsconfig.json", "/d/tsconfig.json", "/e/tsconfig.json"} {
+	for _, config := range []string{"/a/tsconfig.json", "/b/tsconfig.json", "/c/tsconfig.json", "/d/tsconfig.json", "/e/tsconfig.json", "/f/tsconfig.json", "/g/tsconfig.json"} {
 		fmt.Printf("=== %s\n", config)
 		parsed, errs := tsoptions.GetParsedCommandLineOfConfigFile(tspath.RootedFilePath(config), &core.CompilerOptions{}, nil, fs, nil)
 		if len(errs) > 0 {

@@ -1,10 +1,10 @@
 // Port of tsc/internal/ast/parseoptions.go (so far: the options; Go's
-// GetExternalModuleIndicatorOptions needs the compiler options; the JSX
-// check of getExternalModuleIndicator needs subtree facts).
+// GetExternalModuleIndicatorOptions needs the compiler options).
 
 uses alloc
 
 const g = @import("ast_generated.egg")
+const kind = @import("kind_generated.egg")
 const nf = @import("nodeflags.egg")
 const mf = @import("modifierflags.egg")
 const utilities = @import("utilities.egg")
@@ -46,7 +46,10 @@ fn get_external_module_indicator(f: g.AstStore, file: g.NodeId, opts: ExternalMo
     }
 
     if (opts.jsx) {
-        @panic("not ported: isFileModuleFromUsingJSXTag (needs subtree facts)")
+        const jsx_tag = is_file_module_from_using_jsx_tag(f, file)
+        if (jsx_tag != g.NODE_ID_NONE) {
+            return jsx_tag
+        }
     }
 
     if (opts.force) {
@@ -54,6 +57,25 @@ fn get_external_module_indicator(f: g.AstStore, file: g.NodeId, opts: ExternalMo
     }
 
     return g.NODE_ID_NONE
+}
+
+fn is_file_module_from_using_jsx_tag(f: g.AstStore, file: g.NodeId) g.NodeId {
+    return walk_tree_for_jsx_tags(f, file)
+}
+
+// walkTreeForJSXTags, walking every node (there are no subtree facts to
+// skip the subtrees without JSX).
+fn walk_tree_for_jsx_tags(f: g.AstStore, node: g.NodeId) g.NodeId {
+    const k = f.kind(node)
+    if (k == kind.KIND_JSX_OPENING_ELEMENT or k == kind.KIND_JSX_SELF_CLOSING_ELEMENT or k == kind.KIND_JSX_FRAGMENT) {
+        return node
+    }
+    var found = g.NODE_ID_NONE
+    _ = f.for_each_child(node, fn(child: g.NodeId) bool {
+        found = walk_tree_for_jsx_tags(f, child)
+        return found != g.NODE_ID_NONE
+    })
+    return found
 }
 
 fn is_file_probably_external_module(f: g.AstStore, source_file: g.NodeId) g.NodeId {

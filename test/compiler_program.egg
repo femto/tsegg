@@ -70,6 +70,12 @@ fn make_fs(a: Allocator) vfs.MemFS {
     fs.add_file(a, "/e/j.js", "export const j = 1;\n")
     fs.add_file(a, "/e/node_modules/pkg/package.json", "{ \"name\": \"pkg\", \"types\": \"index.d.ts\" }")
     fs.add_file(a, "/e/node_modules/pkg/index.d.ts", "export declare const p: number;\n")
+    fs.add_file(a, "/f/tsconfig.json", "{ \"compilerOptions\": { \"noLib\": true, \"paths\": { \"@lib/*\": [\"./lib/*\"] } }, \"files\": [\"main.ts\"] }")
+    fs.add_file(a, "/f/main.ts", "import { l } from \"@lib/l\";\nexport const m = l;\n")
+    fs.add_file(a, "/f/lib/l.ts", "export const l = 1;\n")
+    fs.add_file(a, "/g/tsconfig.json", "{ \"compilerOptions\": { \"noLib\": true, \"jsx\": \"react-jsx\" }, \"files\": [\"a.tsx\", \"b.tsx\"] }")
+    fs.add_file(a, "/g/a.tsx", "let v = 1;\nlet w = <div />;\n")
+    fs.add_file(a, "/g/b.tsx", "let v = 2;\n")
     return fs
 }
 
@@ -124,4 +130,6 @@ fn main(a: Allocator, io: Io) void {
     run(a, io, "/c/tsconfig.json")
     run(a, io, "/d/tsconfig.json")
     run(a, io, "/e/tsconfig.json")
+    run(a, io, "/f/tsconfig.json")
+    run(a, io, "/g/tsconfig.json")
 }

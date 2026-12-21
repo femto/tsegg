@@ -87,6 +87,18 @@ const Program = struct {
         return out
     }
 
+    // GetBindDiagnostics: the binder's diagnostics for file.
+    fn get_bind_diagnostics(self: Program, a: Allocator, file: ast.NodeId) Buf(diag.DiagnosticId) {
+        var out: Buf(diag.DiagnosticId) = .empty
+        const span = self.factory.source_file(file).bind_diagnostics
+        var i = @as(i64, span.start)
+        while (i < @as(i64, span.start + span.count)) {
+            a.push(&out, self.diags.ids[i])
+            i = i + 1
+        }
+        return out
+    }
+
     // GetSemanticDiagnostics: checks file. The result holds its own
     // diagnostics; the program's symbols and flow graph are lent to the
     // checker and taken back.
@@ -398,7 +410,7 @@ fn is_network_path(path: []u8) bool {
 
 // NewProgram over a parsed config: loads its root files, then binds every file.
 fn new_program(a: Allocator, sink fs: vfs.MemFS, config: tsconfig.ParsedConfig, current_directory: str) Program {
-    const path_options = co.empty_compiler_path_options()
+    const path_options = config.path_options.clone(a)
     var p = Program{
         .options = config.options,
         .resolver = resolver_mod.new_resolver(a, fs, current_directory, config.options, path_options, "", "", [_]str{ "" }[0..0]),

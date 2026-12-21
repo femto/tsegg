@@ -31,6 +31,8 @@ fn make_fs(a: Allocator) vfs.MemFS {
     fs.add_file(a, "/p7/src/m.mts", "export const m = 1;\n")
     fs.add_file(a, "/p7/src/sub/c.ts", "const c = 2;\n")
     fs.add_file(a, "/p8/tsconfig.json", "{ \"compilerOptions\": { \"noLib\": true, \"target\": \"esnext\" }, \"files\": [\"r.ts\", \"/lib/lib.d.ts\"] }")
+    fs.add_file(a, "/p9/tsconfig.json", "{ \"compilerOptions\": { \"noLib\": true \"target\": \"esnext\" }, \"files\": [\"q.ts\", \"/lib/lib.d.ts\"] }")
+    fs.add_file(a, "/p9/q.ts", "export const q: number = 1;\n")
     fs.add_file(a, "/p8/r.ts", "let a = 1;\nlet a = 2;\nexport {};\n")
     return fs
 }
@@ -96,6 +98,7 @@ fn main(a: Allocator, io: Io) void {
     run(a, io, "/p6", [_]str{ "" }[0..0])
     run(a, io, "/p7", [_]str{ "" }[0..0])
     run(a, io, "/p8", [_]str{ "" }[0..0])
+    run(a, io, "/p9", [_]str{ "" }[0..0])
     run(a, io, "/p1", [_]str{ "src/a.ts" }[0..])
     run(a, io, "/", [_]str{ "-p", "/nope" }[0..])
     run(a, io, "/", [_]str{ "-p", "/p4" }[0..])

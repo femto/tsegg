@@ -180,6 +180,11 @@ r.ts(2,5): error TS2451: Cannot redeclare block-scoped variable 'a'.
 let a = 1;
 let a = 2;
 export {};
+=== /p9: tsc 
+tsconfig.json(1,38): error TS1005: ',' expected.
+--- exit 2
+--- /p9/q.js
+export const q = 1;
 === /p1: tsc src/a.ts
 error TS5112: tsconfig.json is present but will not be loaded if files are specified on commandline. Use '--ignoreConfig' to skip this error.
 --- exit 1

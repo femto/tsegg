@@ -72,6 +72,8 @@ func files() map[string]string {
 		"/p7/src/m.mts":     "export const m = 1;\n",
 		"/p7/src/sub/c.ts":  "const c = 2;\n",
 		"/p8/tsconfig.json": "{ \"compilerOptions\": { \"noLib\": true, \"target\": \"esnext\" }, \"files\": [\"r.ts\", \"/lib/lib.d.ts\"] }",
+		"/p9/tsconfig.json": "{ \"compilerOptions\": { \"noLib\": true \"target\": \"esnext\" }, \"files\": [\"q.ts\", \"/lib/lib.d.ts\"] }",
+		"/p9/q.ts":          "export const q: number = 1;\n",
 		"/p8/r.ts":          "let a = 1;\nlet a = 2;\nexport {};\n",
 	}
 }
@@ -94,6 +96,7 @@ func main() {
 		{"/p6", nil},
 		{"/p7", nil},
 		{"/p8", nil},
+		{"/p9", nil},
 		{"/p1", []string{"src/a.ts"}},
 		{"/", []string{"-p", "/nope"}},
 		{"/", []string{"-p", "/p4"}},

@@ -526,6 +526,16 @@ fn perform_compilation(a: Allocator, sink output: Buf(u8), sink fs: vfs.MemFS, s
         const sf = config.factory.source_file(config.config_file)
         report.register_file(a, DIAGNOSTIC_SOURCE_CONFIG, config.config_file, @as(str, sf.file_name), sf.text)
     }
+    // GetConfigFileParsingDiagnostics: the config file's syntax errors,
+    // then the errors of reading it.
+    if (config.config_file != ast.NODE_ID_NONE) {
+        const span = config.factory.source_file(config.config_file).diagnostics
+        var i = @as(i64, span.start)
+        while (i < @as(i64, span.start + span.count)) {
+            report.add(a, DIAGNOSTIC_SOURCE_CONFIG, config.diags, config.diags.ids[i])
+            i = i + 1
+        }
+    }
     for (config.errors) |e| {
         report.add(a, DIAGNOSTIC_SOURCE_CONFIG, config.diags, e)
     }

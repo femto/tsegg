@@ -50,6 +50,10 @@ const VALUE_BINDING_OTHER: ValueBindingKind = 0 // functions, classes, enums: ne
 const VALUE_BINDING_VARIABLE: ValueBindingKind = 1
 const VALUE_BINDING_PARAMETER: ValueBindingKind = 2 // parameters and catch variables: always initialized
 
+const TYPE_ONLY_NONE: u8 = 0
+const TYPE_ONLY_IMPORT: u8 = 1
+const TYPE_ONLY_EXPORT: u8 = 2
+
 const ValueBinding = struct {
     name: str
     type_id: types.TypeId
@@ -57,7 +61,7 @@ const ValueBinding = struct {
     scope_depth: i64
     decl_node: ast.NodeId
     kind: ValueBindingKind
-    type_only: bool // imported with `import type`: a value only in type positions
+    type_only: u8 // TYPE_ONLY_*: from `import type` or `export type`, a value only in type positions
 }
 
 const TypeBinding = struct {
@@ -87,10 +91,11 @@ const ExportEntry = struct {
     alias_tps_start: i64
     alias_tps_len: i64
     namespace_target: ast.NodeId // a module namespace (`export * as ns`): its file
+    type_only_export: bool // exported with `export type`
 }
 
 fn export_entry(name: str, value_type: types.TypeId, type_id: types.TypeId) ExportEntry {
-    return ExportEntry{ .name = name, .value_type = value_type, .type_id = type_id, .alias_name = "", .alias_tps_start = 0, .alias_tps_len = 0, .namespace_target = ast.NODE_ID_NONE }
+    return ExportEntry{ .name = name, .value_type = value_type, .type_id = type_id, .alias_name = "", .alias_tps_start = 0, .alias_tps_len = 0, .namespace_target = ast.NODE_ID_NONE, .type_only_export = false }
 }
 
 // A checked module's exports: export_entries[start..start+len].
@@ -152,6 +157,7 @@ const Checker = struct {
     suppress_diags: i64
     suppressed_count: i64 // diagnostics dropped while suppress_diags > 0
     script_globals: sym.SymbolTableId // every script's top-level declarations
+    pending_globals: Buf(str) // script globals whose initializers are not typed yet
     // Control flow analysis state (flow.egg).
     flow_depth: i64
     flow_analysis_disabled: bool
@@ -189,6 +195,7 @@ const Checker = struct {
         a.free(self.flow_loop_stack)
         a.free(self.flow_loop_types)
         a.free(self.tp_pool)
+        a.free(self.pending_globals)
         a.free(self.infer_type_params)
         a.free(self.inferred_returns)
         a.free(self.module_links)
@@ -235,7 +242,7 @@ const Checker = struct {
             .scope_depth = depth,
             .decl_node = decl_node,
             .kind = kind,
-            .type_only = false,
+            .type_only = TYPE_ONLY_NONE,
         })
         var i = @len(self.values) - 1
         while (i > insert_idx) {
@@ -1378,7 +1385,9 @@ const Checker = struct {
         if (entry.value_type != types.TYPE_ID_NONE) {
             self.define_value(a, local, entry.value_type, true)
             if (type_only) {
-                self.values[self.lookup_value(local)].type_only = true
+                self.values[self.lookup_value(local)].type_only = TYPE_ONLY_IMPORT
+            } else if (entry.type_only_export) {
+                self.values[self.lookup_value(local)].type_only = TYPE_ONLY_EXPORT
             }
         }
         if (entry.type_id != types.TYPE_ID_NONE) {
@@ -1412,7 +1421,7 @@ const Checker = struct {
                 const local = f.identifier(f.namespace_import(clause.named_bindings).name).text
                 self.define_value(a, local, self.namespace_object_type(a, target), true)
                 if (clause_type_only) {
-                    self.values[self.lookup_value(local)].type_only = true
+                    self.values[self.lookup_value(local)].type_only = TYPE_ONLY_IMPORT
                 }
                 a.push(&self.namespace_bindings, NamespaceBinding{ .name = local, .target = target, .depth = self.scope_depth })
                 continue
@@ -1458,14 +1467,24 @@ const Checker = struct {
     }
 
     // The local value and type named name in the module's scope, as an export.
-    fn export_local(inout self: Checker, a: Allocator, f: ast.AstStore, inout entries: Buf(ExportEntry), local: str, exported: str) void {
-        const vi = self.lookup_value(local)
+    // Only the module's own declarations and imports (its scope), not script globals.
+    fn export_local(inout self: Checker, a: Allocator, f: ast.AstStore, inout entries: Buf(ExportEntry), local: str, exported: str, type_only: bool) void {
+        const vi = self.lookup_value_in_current_scope(local)
         const value_t = if (vi >= 0) self.values[vi].type_id else types.TYPE_ID_NONE
-        const type_t = self.lookup_type(a, f, local)
+        var type_t = types.TYPE_ID_NONE
+        var ti: i64 = @len(self.type_bindings) - 1
+        while (ti >= 0) {
+            if (self.type_bindings[ti].name == local and self.type_bindings[ti].scope_depth == self.scope_depth) {
+                type_t = self.lookup_type(a, f, local)
+                break
+            }
+            ti = ti - 1
+        }
         if (value_t == types.TYPE_ID_NONE and type_t == types.TYPE_ID_NONE) {
             return
         }
         var e = export_entry(exported, value_t, type_t)
+        e.type_only_export = type_only or (vi >= 0 and self.values[vi].type_only != TYPE_ONLY_NONE)
         var bi: i64 = @len(self.type_bindings) - 1
         while (bi >= 0) {
             if (self.type_bindings[bi].name == local) {
@@ -1541,11 +1560,12 @@ const Checker = struct {
                             } else {
                                 var re = self.export_entries[e]
                                 re.name = exported
+                                re.type_only_export = re.type_only_export or ed.is_type_only or sp.is_type_only
                                 add_export(a, &entries, re)
                             }
                         }
                     } else {
-                        self.export_local(a, f, &entries, local, exported)
+                        self.export_local(a, f, &entries, local, exported, ed.is_type_only or sp.is_type_only)
                     }
                 }
                 continue
@@ -1572,20 +1592,23 @@ const Checker = struct {
                     const vd = f.variable_declaration(d)
                     if (vd.name != ast.NODE_ID_NONE and f.kind(vd.name) == kind_gen.KIND_IDENTIFIER) {
                         const nm = f.identifier(vd.name).text
-                        self.export_local(a, f, &entries, nm, nm)
+                        self.export_local(a, f, &entries, nm, nm, false)
                     }
                 }
             } else if (name_node != ast.NODE_ID_NONE and f.kind(name_node) == kind_gen.KIND_IDENTIFIER) {
                 const nm = f.identifier(name_node).text
-                self.export_local(a, f, &entries, nm, if (is_default) "default" else nm)
+                self.export_local(a, f, &entries, nm, if (is_default) "default" else nm, false)
             } else if (is_default and k == kind_gen.KIND_FUNCTION_DECLARATION) {
                 // export default function () {}
                 const fd = f.function_declaration(s)
                 const fn_type = self.get_function_like_type(a, f, fd.type_parameters, fd.parameters, fd.type_, tf.SIGNATURE_KIND_CALL)
                 add_export(a, &entries, export_entry("default", fn_type, types.TYPE_ID_NONE))
             } else if (is_default and k == kind_gen.KIND_CLASS_DECLARATION) {
-                // export default class {}: its type is not built without a name.
-                add_export(a, &entries, export_entry("default", self.ts.any_type, self.ts.any_type))
+                // export default class {}: bound under its symbol name, default.
+                const instance_t = self.bind_class_declaration(a, f, s, self.scope_depth)
+                const ci = self.lookup_value_in_current_scope("default")
+                const ctor_t = if (ci >= 0) self.values[ci].type_id else self.ts.any_type
+                add_export(a, &entries, export_entry("default", ctor_t, instance_t))
             }
         }
         for (star_entries) |e| {
@@ -1672,6 +1695,9 @@ const Checker = struct {
                 }
             }
         }
+        for (pending) |d| {
+            a.push(&self.pending_globals, f.identifier(f.variable_declaration(d).name).text)
+        }
         self.suppress_diags = self.suppress_diags + 1
         var previous = @len(pending) + 1
         while (@len(pending) > 0 and @len(pending) < previous) {
@@ -1701,12 +1727,16 @@ const Checker = struct {
                 }
                 if (self.suppressed_count != before and vd.type_ == ast.NODE_ID_NONE) {
                     a.push(&unresolved, d)
+                } else {
+                    remove_name(a, &self.pending_globals, f.identifier(vd.name).text)
                 }
             }
             const old = @replace(&pending, unresolved)
             a.free(old)
         }
         self.suppress_diags = self.suppress_diags - 1
+        const done_pending = @replace(&self.pending_globals, .empty)
+        a.free(done_pending)
     }
 
     // Checks one file of a program: a script in the global scope, a module
@@ -1922,10 +1952,11 @@ const Checker = struct {
 
     fn bind_class_declaration(inout self: Checker, a: Allocator, f: ast.AstStore, n: ast.NodeId, decl_depth: i64) types.TypeId {
         const cd = f.class_declaration(n)
-        if (cd.name == ast.NODE_ID_NONE or f.kind(cd.name) != kind_gen.KIND_IDENTIFIER) {
+        if (cd.name != ast.NODE_ID_NONE and f.kind(cd.name) != kind_gen.KIND_IDENTIFIER) {
             return self.ts.any_type
         }
-        const name = f.identifier(cd.name).text
+        // An anonymous `export default class` has the symbol name default.
+        const name = if (cd.name == ast.NODE_ID_NONE) "default" else f.identifier(cd.name).text
         self.push_scope()
         var cls_tps: Buf(types.TypeId) = .empty
         defer a.free(cls_tps)
@@ -1971,7 +2002,14 @@ const Checker = struct {
                     if (pd.name != ast.NODE_ID_NONE and f.kind(pd.name) == kind_gen.KIND_IDENTIFIER) {
                         const is_opt = pd.postfix_token != ast.NODE_ID_NONE and f.kind(pd.postfix_token) == kind_gen.KIND_QUESTION_TOKEN
                         const is_ro = te.has_any_modifier(f, pd.modifiers, mf.MODIFIER_FLAGS_READONLY)
-                        var pt = if (pd.type_ != ast.NODE_ID_NONE) self.get_type_from_type_node(a, f, pd.type_) else self.ts.any_type
+                        var pt = self.ts.any_type
+                        if (pd.type_ != ast.NODE_ID_NONE) {
+                            pt = self.get_type_from_type_node(a, f, pd.type_)
+                        } else if (pd.initializer != ast.NODE_ID_NONE) {
+                            // getWidenedTypeForVariableLikeDeclaration
+                            const init_t = self.check_expression(a, f, pd.initializer)
+                            pt = self.widen_literal_type(init_t)
+                        }
                         if (is_opt) {
                             pt = self.add_undefined_if_strict(a, pt)
                         }
@@ -2595,9 +2633,6 @@ const Checker = struct {
             }
             return self.ts.error_type
         }
-        if (@len(targs) == 0) {
-            return found
-        }
         self.check_type_argument_constraints(a, f, tps[0..], targs[0..], targ_nodes)
         // Missing type arguments take their defaults, which may refer to the earlier ones.
         ti = @len(targs)
@@ -3068,10 +3103,21 @@ const Checker = struct {
                 }
                 const idx = self.lookup_value(nm)
                 if (idx >= 0) {
-                    if (self.values[idx].type_only) {
+                    if (self.values[idx].type_only == TYPE_ONLY_IMPORT) {
                         self.error_at_node(a, f, n, dg.X_0_CANNOT_BE_USED_AS_A_VALUE_BECAUSE_IT_WAS_IMPORTED_USING_IMPORT_TYPE, [_]str{ nm }[0..])
+                    } else if (self.values[idx].type_only == TYPE_ONLY_EXPORT) {
+                        self.error_at_node(a, f, n, dg.X_0_CANNOT_BE_USED_AS_A_VALUE_BECAUSE_IT_WAS_EXPORTED_USING_EXPORT_TYPE, [_]str{ nm }[0..])
+                    }
+                    if (self.suppress_diags > 0 and contains_name(self.pending_globals[0..], nm)) {
+                        // a global whose initializer is not typed yet
+                        self.suppressed_count = self.suppressed_count + 1
                     }
                     return self.check_identifier(a, f, n, idx)
+                }
+                if (self.lookup_type(a, f, nm) != types.TYPE_ID_NONE) {
+                    // checkAndReportErrorForUsingTypeAsValue
+                    self.error_at_node(a, f, n, dg.X_0_ONLY_REFERS_TO_A_TYPE_BUT_IS_BEING_USED_AS_A_VALUE_HERE, [_]str{ nm }[0..])
+                    return self.ts.error_type
                 }
                 self.error_at_node(a, f, n, dg.CANNOT_FIND_NAME_0, [_]str{ nm }[0..])
                 return self.ts.error_type
@@ -4027,6 +4073,7 @@ fn check_program(a: Allocator, f: ast.AstStore, sink symbols: sym.SymbolStore, s
         .suppress_diags = 0,
         .suppressed_count = 0,
         .script_globals = sym.SYMBOL_TABLE_ID_NONE,
+        .pending_globals = .empty,
         .flow_depth = 0,
         .flow_analysis_disabled = false,
         .reduce_labels = .empty,
@@ -4084,6 +4131,7 @@ fn check_program(a: Allocator, f: ast.AstStore, sink symbols: sym.SymbolStore, s
     a.free(c.file_exports)
     a.free(c.export_entries)
     a.free(c.namespace_bindings)
+    a.free(c.pending_globals)
     return CheckResult{
         .diags = out_diags,
         .diag_ids = out_ids,
@@ -4175,6 +4223,27 @@ fn check_global_type(a: Allocator, f: ast.AstStore, files: []ast.NodeId, name: s
         const n = a.int_str(arity)
         a.push(&ids, diag.new_diagnostic(&diags, a, r.file, loc, dg.GLOBAL_TYPE_0_MUST_HAVE_1_TYPE_PARAMETER_S, [_]str{ name, a.leak(n) }[0..]))
         a.free(n)
+    }
+}
+
+fn contains_name(names: []str, name: str) bool {
+    for (names) |x| {
+        if (x == name) {
+            return true
+        }
+    }
+    return false
+}
+
+fn remove_name(a: Allocator, inout names: Buf(str), name: str) void {
+    var i: i64 = 0
+    while (i < @len(names)) {
+        if (names[i] == name) {
+            @swap(&names, i, @len(names) - 1)
+            _ = a.pop(&names)
+            return
+        }
+        i = i + 1
     }
 }
 

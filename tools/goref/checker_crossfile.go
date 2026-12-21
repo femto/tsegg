@@ -93,9 +93,28 @@ func main() {
 		"/r17/tsconfig.json": "{ \"compilerOptions\": { \"noLib\": true, \"strict\": true, \"noEmit\": true, \"noResolve\": true }, \"files\": [\"main.ts\", \"lib.ts\"] }",
 		"/r17/main.ts": "import { l } from \"./lib\";\nconst s: string = l;\n",
 		"/r17/lib.ts": "export const l = 1;\n",
+		"/r18/tsconfig.json": "{ \"compilerOptions\": { \"noLib\": true, \"strict\": true, \"noEmit\": true }, \"files\": [\"main.ts\"] }",
+		"/r18/main.ts": "import * as ns from \"./lib\";\nimport { Box } from \"./lib\";\ndeclare const bad: { value: string };\nconst a: ns.Box = bad;\nconst b: Box = bad;\n",
+		"/r18/lib.ts": "export interface Box<T = number> { value: T }\n",
+		"/r19/tsconfig.json": "{ \"compilerOptions\": { \"noLib\": true, \"strict\": true, \"noEmit\": true }, \"files\": [\"main.ts\"] }",
+		"/r19/main.ts": "import { C } from \"./barrel\";\nnew C();\nlet c: C;\n",
+		"/r19/barrel.ts": "export type { C } from \"./lib\";\n",
+		"/r19/lib.ts": "export class C {}\n",
+		"/r20/tsconfig.json": "{ \"compilerOptions\": { \"noLib\": true, \"strict\": true, \"noEmit\": true }, \"files\": [\"main.ts\"] }",
+		"/r20/main.ts": "import C from \"./lib\";\nconst c = new C();\nconst s: string = c.x;\n",
+		"/r20/lib.ts": "export default class {\n    x = 1;\n}\n",
+		"/r21/tsconfig.json": "{ \"compilerOptions\": { \"noLib\": true, \"strict\": true, \"noEmit\": true }, \"files\": [\"script.ts\", \"main.ts\"] }",
+		"/r21/main.ts": "import { Item as Other } from \"./lib\";\nconst v: number = Other;\n",
+		"/r21/lib.ts": "export interface Item { x: number }\n",
+		"/r21/script.ts": "const Item = 1;\n",
+		"/r22/tsconfig.json": "{ \"compilerOptions\": { \"noLib\": true, \"strict\": true, \"noEmit\": true }, \"files\": [\"a.ts\", \"b.ts\", \"c.ts\", \"d.ts\"] }",
+		"/r22/a.ts": "const n: number = first;\n",
+		"/r22/b.ts": "const first = second;\n",
+		"/r22/c.ts": "const second = third;\n",
+		"/r22/d.ts": "const third = \"s\";\n",
 	}, tspath.CaseSensitive)
 	ctx := context.Background()
-	for _, config := range []string{"/m/tsconfig.json", "/s/tsconfig.json", "/r1/tsconfig.json", "/r2/tsconfig.json", "/r3/tsconfig.json", "/r4/tsconfig.json", "/r5/tsconfig.json", "/r6/tsconfig.json", "/r7/tsconfig.json", "/r8/tsconfig.json", "/r9/tsconfig.json", "/r10/tsconfig.json", "/r11/tsconfig.json", "/r12/tsconfig.json", "/r13/tsconfig.json", "/r14/tsconfig.json", "/r15/tsconfig.json", "/r16/tsconfig.json", "/r17/tsconfig.json"} {
+	for _, config := range []string{"/m/tsconfig.json", "/s/tsconfig.json", "/r1/tsconfig.json", "/r2/tsconfig.json", "/r3/tsconfig.json", "/r4/tsconfig.json", "/r5/tsconfig.json", "/r6/tsconfig.json", "/r7/tsconfig.json", "/r8/tsconfig.json", "/r9/tsconfig.json", "/r10/tsconfig.json", "/r11/tsconfig.json", "/r12/tsconfig.json", "/r13/tsconfig.json", "/r14/tsconfig.json", "/r15/tsconfig.json", "/r16/tsconfig.json", "/r17/tsconfig.json", "/r18/tsconfig.json", "/r19/tsconfig.json", "/r20/tsconfig.json", "/r21/tsconfig.json", "/r22/tsconfig.json"} {
 		fmt.Printf("=== %s\n", config)
 		parsed, errs := tsoptions.GetParsedCommandLineOfConfigFile(tspath.RootedFilePath(config), &core.CompilerOptions{}, nil, fs, nil)
 		if len(errs) > 0 {

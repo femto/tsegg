@@ -259,8 +259,9 @@ fn is_pretty(argv: Args) bool {
 }
 
 // The project's files: root's tree and the JSON files of the directories
-// above it, then the directory of each file named on the command line
-// that is not among them.
+// above it, then the tree of the directory of each file named on the
+// command line that is not among them (imports from there that leave that
+// tree are not read).
 fn load(a: Allocator, files: Fs, inout mem: vfs.MemFS, root: []u8, file_names: []Buf(u8)) !void {
     var visited: Buf(Buf(u8)) = .empty
     defer a.free(visited)
@@ -281,7 +282,7 @@ fn load(a: Allocator, files: Fs, inout mem: vfs.MemFS, root: []u8, file_names: [
         if (!mem.file_exists_path(a, fname[0..])) {
             const fdir = tspath.get_directory_path(a, fname[0..])
             defer a.free(fdir)
-            mirror_dir(a, files, &mem, fdir[0..], false) catch {}
+            mirror_tree(a, files, &mem, fdir[0..], false, &visited) catch {}
         }
     }
 }

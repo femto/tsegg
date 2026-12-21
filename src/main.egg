@@ -189,16 +189,35 @@ fn load_response_files(a: Allocator, files: Fs, inout mem: vfs.MemFS, args: []st
         }
         defer a.free(text)
         mem.add_file(a, path[0..], text[0..])
-        var start: i64 = 0
-        var k: i64 = 0
-        while (k <= @len(text)) {
-            if (k == @len(text) or text[k] == ' ' or text[k] == '\n' or text[k] == '\t' or text[k] == '\r') {
-                if (k - start > 1 and text[start] == '@') {
-                    a.push(&pending, tspath.get_normalized_absolute_path(a, text[start + 1..k], @as(rp.RootedDirectoryPath, cwd)))
-                }
-                start = k + 1
+        // Tokens as the command-line parser reads a response file: split at
+        // whitespace (<= ' '), a double-quoted token without its quotes.
+        var pos: i64 = 0
+        while (pos < @len(text)) {
+            while (pos < @len(text) and text[pos] <= ' ') {
+                pos = pos + 1
             }
-            k = k + 1
+            if (pos >= @len(text)) {
+                break
+            }
+            var start = pos
+            var end = pos
+            if (text[pos] == '"') {
+                pos = pos + 1
+                start = pos
+                while (pos < @len(text) and text[pos] != '"') {
+                    pos = pos + 1
+                }
+                end = pos
+                pos = pos + 1
+            } else {
+                while (pos < @len(text) and text[pos] > ' ') {
+                    pos = pos + 1
+                }
+                end = pos
+            }
+            if (end - start > 1 and text[start] == '@') {
+                a.push(&pending, tspath.get_normalized_absolute_path(a, text[start + 1..end], @as(rp.RootedDirectoryPath, cwd)))
+            }
         }
     }
 }

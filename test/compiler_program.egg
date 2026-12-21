@@ -116,9 +116,9 @@ fn run(a: Allocator, io: Io, config: str) void {
         }
         if (prog.factory.node_list_len(prog.factory.source_file(file).imports) == 0 and !ast_util.is_external_module(prog.factory, file)) {
             const sem = prog.get_semantic_diagnostics(a, file)
-            defer sem.free(a)
-            for (sem.diag_ids) |d| {
-                print_diag(a, io, "semantic", prog.factory, sem.diags, d)
+            defer a.free(sem)
+            for (sem) |d| {
+                print_diag(a, io, "semantic", prog.factory, prog.check_diags, d)
             }
         }
     }

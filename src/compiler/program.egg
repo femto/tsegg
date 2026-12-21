@@ -47,6 +47,12 @@ const Program = struct {
     // cannot be used) and ones at a `/// <reference>` of a file.
     program_diagnostics: Buf(diag.DiagnosticId)
     file_processing_diagnostics: Buf(diag.DiagnosticId)
+    // Each import's resolution: the importing file, the specifier and the resolved file name ("" if none).
+    pending_links: Buf(PendingLink)
+    // The whole program's semantic diagnostics, made on first use.
+    checked: bool
+    check_diags: diag.DiagnosticStore
+    check_ids: Buf(diag.DiagnosticId)
 
     fn free(sink self: Program, a: Allocator) void {
         self.resolver.free(a)
@@ -58,6 +64,9 @@ const Program = struct {
         a.free(self.file_keys)
         a.free(self.program_diagnostics)
         a.free(self.file_processing_diagnostics)
+        a.free(self.pending_links)
+        self.check_diags.free(a)
+        a.free(self.check_ids)
     }
 
     fn file_name(self: Program, file: ast.NodeId) str {
@@ -99,30 +108,78 @@ const Program = struct {
         return out
     }
 
-    // GetSemanticDiagnostics: checks file. The result holds its own
-    // diagnostics; the program's symbols and flow graph are lent to the
-    // checker and taken back.
-    fn get_semantic_diagnostics(inout self: Program, a: Allocator, file: ast.NodeId) checker.CheckResult {
+    // Checks the whole program once (the checker needs every module's exports),
+    // with each file's include-processor diagnostics among its semantic ones.
+    fn check(inout self: Program, a: Allocator) void {
+        if (self.checked) {
+            return
+        }
+        self.checked = true
+        var links: Buf(checker.ModuleLink) = .empty
+        defer a.free(links)
+        for (self.pending_links) |pl| {
+            var target = ast.NODE_ID_NONE
+            if (@len(pl.resolved) != 0) {
+                const key = self.resolver.fs.canonical_key(a, pl.resolved)
+                defer a.free(key)
+                for (self.files) |f| {
+                    const fkey = self.resolver.fs.canonical_key(a, self.file_name(f))
+                    defer a.free(fkey)
+                    if (strings.compare(fkey[0..], key[0..]) == 0) {
+                        target = f
+                    }
+                }
+            }
+            a.push(&links, checker.ModuleLink{ .file = pl.file, .name = pl.name, .target = target })
+        }
         const symbols = @replace(&self.symbols, sym.new_symbol_store(a))
         const flows = @replace(&self.flows, fl.new_flow_store(a))
         const opts = checker.CheckerOptions{
             .strict_null_checks = self.options.get_strict_option_value(self.options.strict_null_checks),
             .strict_function_types = self.options.get_strict_option_value(self.options.strict_function_types),
         }
-        var result = checker.check_source_file(a, self.factory, symbols, flows, file, opts)
-        // Go's semantic diagnostics include the file's include-processor diagnostics.
-        for (self.file_processing_diagnostics) |d| {
-            if (self.diags.file(d) == file) {
+        var files: Buf(ast.NodeId) = .empty
+        defer a.free(files)
+        for (self.files) |f| {
+            a.push(&files, f)
+        }
+        var result = checker.check_program(a, self.factory, symbols, flows, files[0..], links[0..], opts)
+        // getBindAndCheckDiagnostics: each file's bind diagnostics come with
+        // the checker's (plain JS files' filtering is not ported).
+        for (files) |file| {
+            const bind_ids = self.get_bind_diagnostics(a, file)
+            defer a.free(bind_ids)
+            for (bind_ids) |d| {
                 const data = self.diags.get(d)
                 a.push(&result.diag_ids, diag.new_diagnostic(&result.diags, a, file, data.loc, data.message, self.diags.message_args(d)))
             }
         }
+        for (self.file_processing_diagnostics) |d| {
+            const data = self.diags.get(d)
+            a.push(&result.diag_ids, diag.new_diagnostic(&result.diags, a, self.diags.file(d), data.loc, data.message, self.diags.message_args(d)))
+        }
         checker.sort_diagnostics_by_loc(a, result.diags, &result.diag_ids[0..])
-        const empty_symbols = @replace(&self.symbols, @replace(&result.symbols, sym.new_symbol_store(a)))
-        empty_symbols.free(a)
-        const empty_flows = @replace(&self.flows, @replace(&result.flows, fl.new_flow_store(a)))
-        empty_flows.free(a)
-        return result
+        const s0 = @replace(&self.symbols, @replace(&result.symbols, sym.new_symbol_store(a)))
+        s0.free(a)
+        const f0 = @replace(&self.flows, @replace(&result.flows, fl.new_flow_store(a)))
+        f0.free(a)
+        const d0 = @replace(&self.check_diags, @replace(&result.diags, diag.new_diagnostic_store(a)))
+        d0.free(a)
+        const i0 = @replace(&self.check_ids, @replace(&result.diag_ids, .empty))
+        a.free(i0)
+        result.free(a)
+    }
+
+    // GetSemanticDiagnostics: file's diagnostics from the program's check, in check_diags.
+    fn get_semantic_diagnostics(inout self: Program, a: Allocator, file: ast.NodeId) Buf(diag.DiagnosticId) {
+        self.check(a)
+        var out: Buf(diag.DiagnosticId) = .empty
+        for (self.check_ids) |d| {
+            if (self.check_diags.file(d) == file) {
+                a.push(&out, d)
+            }
+        }
+        return out
     }
 
     // GetProgramDiagnostics: the global include-processor diagnostics, sorted
@@ -244,9 +301,15 @@ const Program = struct {
         return out
     }
 
+    // isSupportedExtension: with JSON when resolveJsonModule is on
+    // (GetSupportedExtensionsWithJsonIfResolveJsonModule); the messages
+    // list the extensions without it.
     fn is_supported_extension(self: Program, a: Allocator, file_name: []u8) bool {
-        const exts = self.supported_groups_flat(a)
+        var exts = self.supported_groups_flat(a)
         defer a.free(exts)
+        if (self.options.get_resolve_json_module()) {
+            a.push(&exts, ".json")
+        }
         return ext.file_extension_is_one_of(file_name, exts[0..])
     }
 
@@ -269,13 +332,21 @@ const Program = struct {
     }
 
     fn parse_options_for(self: Program, file_name: str) po.SourceFileParseOptions {
+        // GetExternalModuleIndicatorOptions
         var indicator = po.ExternalModuleIndicatorOptions{ .jsx = false, .force = false }
         if (!is_declaration_file_name(file_name)) {
-            if (self.options.module_detection == co.MODULE_DETECTION_KIND_FORCE) {
+            var detection = self.options.module_detection
+            if (detection == co.MODULE_DETECTION_KIND_NONE) {
+                const module_kind = self.options.get_emit_module_kind()
+                detection = if (mk.MODULE_KIND_NODE16 <= module_kind and module_kind <= mk.MODULE_KIND_NODE_NEXT) co.MODULE_DETECTION_KIND_FORCE else co.MODULE_DETECTION_KIND_AUTO
+            }
+            if (detection == co.MODULE_DETECTION_KIND_FORCE) {
                 indicator.force = true
-            } else if (self.options.module_detection != co.MODULE_DETECTION_KIND_LEGACY and
-                (self.options.jsx == co.JSX_EMIT_REACT_JSX or self.options.jsx == co.JSX_EMIT_REACT_JSX_DEV)) {
-                indicator.jsx = true
+            } else if (detection == co.MODULE_DETECTION_KIND_AUTO) {
+                indicator.jsx = self.options.jsx == co.JSX_EMIT_REACT_JSX or self.options.jsx == co.JSX_EMIT_REACT_JSX_DEV
+                // isFileForcedToBeModuleByFormat, by extension (an implied
+                // ESM format from package.json "type" is not read yet)
+                indicator.force = ext.file_extension_is_one_of(file_name, [_]str{ ".cjs", ".cts", ".mjs", ".mts" }[0..])
             }
         }
         return po.SourceFileParseOptions{
@@ -336,33 +407,42 @@ const Program = struct {
                 }
                 self.process_file(a, resolved)
             }
-            // imports and module augmentations
-            var imports: Buf(ast.NodeId) = .empty
-            defer a.free(imports)
-            for (self.factory.node_list_nodes(self.factory.source_file(file).imports)) |imp| {
-                a.push(&imports, imp)
+        }
+        // Imports and module augmentations are resolved even with noResolve,
+        // which only keeps the files they resolve to out of the program.
+        var imports: Buf(ast.NodeId) = .empty
+        defer a.free(imports)
+        for (self.factory.node_list_nodes(self.factory.source_file(file).imports)) |imp| {
+            a.push(&imports, imp)
+        }
+        for (imports) |imp| {
+            const module_name = hand.text(self.factory, a, imp)
+            if (@len(module_name) == 0) {
+                continue
             }
-            for (imports) |imp| {
-                const module_name = hand.text(self.factory, a, imp)
-                if (@len(module_name) == 0) {
+            const res = self.resolver.resolve_module_name(a, module_name, file_name, mk.RESOLUTION_MODE_NONE)
+            const link_target = if (res.resolved.is_resolved()) leak_copy(a, res.resolved.resolved_file_name[0..]) else ""
+            a.push(&self.pending_links, PendingLink{ .file = file, .name = module_name, .resolved = link_target })
+            if (res.resolved.is_resolved()) {
+                const resolved_name = leak_copy(a, res.resolved.resolved_file_name[0..])
+                const is_js = !res.resolved.resolved_using_extra_extensions and
+                    !ext.file_extension_is_one_of(resolved_name, ext.SUPPORTED_TS_EXTENSIONS_WITH_JSON_FLAT[0..])
+                if (self.options.no_resolve != tristate.TS_TRUE and !(is_js and !self.options.get_allow_js()) and @len(res.resolved.resolution_diagnostics) == 0) {
+                    res.free(a)
+                    self.process_file(a, resolved_name)
                     continue
                 }
-                const res = self.resolver.resolve_module_name(a, module_name, file_name, mk.RESOLUTION_MODE_NONE)
-                if (res.resolved.is_resolved()) {
-                    const resolved_name = leak_copy(a, res.resolved.resolved_file_name[0..])
-                    const is_js = !res.resolved.resolved_using_extra_extensions and
-                        !ext.file_extension_is_one_of(resolved_name, ext.SUPPORTED_TS_EXTENSIONS_WITH_JSON_FLAT[0..])
-                    if (!(is_js and !self.options.get_allow_js()) and @len(res.resolved.resolution_diagnostics) == 0) {
-                        res.free(a)
-                        self.process_file(a, resolved_name)
-                        continue
-                    }
-                }
-                res.free(a)
             }
+            res.free(a)
         }
         a.push(&self.files, file)
     }
+}
+
+const PendingLink = struct {
+    file: ast.NodeId
+    name: str
+    resolved: str
 }
 
 fn key_of(p: Program, a: Allocator, file_name: str) str {
@@ -422,6 +502,10 @@ fn new_program(a: Allocator, sink fs: vfs.MemFS, config: tsconfig.ParsedConfig, 
         .file_keys = .empty,
         .program_diagnostics = .empty,
         .file_processing_diagnostics = .empty,
+        .pending_links = .empty,
+        .checked = false,
+        .check_diags = diag.new_diagnostic_store(a),
+        .check_ids = .empty,
     }
     const no_reference = hand.FileReference{ .loc = config_text_range(), .file_name = "", .resolution_mode = mk.RESOLUTION_MODE_NONE, .preserve = false }
     for (config.file_names) |root| {

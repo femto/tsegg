@@ -1,0 +1,136 @@
+=== /m/tsconfig.json
+file /m/lib.ts
+file /m/defaults.ts
+file /m/types.ts
+file /m/more.ts
+file /m/reexports.ts
+file /m/main.ts
+  semantic TS2305 /m/main.ts(164,168): Module '"./lib"' has no exported member 'nope'.
+  semantic TS2307 /m/main.ts(203,214): Cannot find module './missing' or its corresponding type declarations.
+  semantic TS2322 /m/main.ts(268,269): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /m/main.ts(291,292): Type 'string' is not assignable to type 'number'.
+  semantic TS2322 /m/main.ts(398,399): Type 'string' is not assignable to type 'number'.
+  semantic TS2322 /m/main.ts(465,466): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /m/main.ts(486,487): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /m/main.ts(512,514): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /m/main.ts(538,540): Type 'number' is not assignable to type 'string'.
+file /m/globals.ts
+=== /s/tsconfig.json
+file /s/one.ts
+  semantic TS2322 /s/one.ts(57,63): Type 'string' is not assignable to type 'number'.
+file /s/two.ts
+  semantic TS2322 /s/two.ts(25,26): Type 'string' is not assignable to type 'number'.
+=== /r1/tsconfig.json
+file /r1/lib.ts
+file /r1/main.ts
+  semantic TS2694 /r1/main.ts(39,43): Namespace '"/r1/lib"' has no exported member 'Nope'.
+=== /r2/tsconfig.json
+file /r2/script.ts
+file /r2/main.ts
+  semantic TS2306 /r2/main.ts(19,29): File '/r2/script.ts' is not a module.
+=== /r3/tsconfig.json
+file /r3/lib.ts
+file /r3/main.ts
+  semantic TS2322 /r3/main.ts(59,62): Type 'number' is not assignable to type 'string'.
+=== /r4/tsconfig.json
+file /r4/lib.ts
+file /r4/main.ts
+  semantic TS1361 /r4/main.ts(36,37): 'C' cannot be used as a value because it was imported using 'import type'.
+=== /r5/tsconfig.json
+file /r5/lib.ts
+file /r5/main.ts
+  semantic TS2322 /r5/main.ts(65,66): Type 'number' is not assignable to type 'string'.
+=== /r6/tsconfig.json
+file /r6/script.ts
+file /r6/lib.ts
+file /r6/main.ts
+=== /r7/tsconfig.json
+file /r7/other.ts
+file /r7/lib.ts
+file /r7/main.ts
+  semantic TS2322 /r7/main.ts(33,34): Type 'number' is not assignable to type 'string'.
+=== /r8/tsconfig.json
+file /r8/types.ts
+file /r8/barrel.ts
+file /r8/main.ts
+  semantic TS2322 /r8/main.ts(71,72): Type '{ x: string; }' is not assignable to type 'Point'.
+=== /r9/tsconfig.json
+file /r9/lib.ts
+file /r9/main.ts
+  semantic TS2322 /r9/main.ts(29,30): Type 'number' is not assignable to type 'string'.
+=== /r10/tsconfig.json
+file /r10/a.ts
+file /r10/b.ts
+  semantic TS2304 /r10/b.ts(9,16): Cannot find name 'Missing'.
+=== /r11/tsconfig.json
+file /r11/a.ts
+  semantic TS2322 /r11/a.ts(6,7): Type 'number' is not assignable to type 'string'.
+file /r11/b.ts
+=== /r12/tsconfig.json
+file /r12/a.ts
+file /r12/b.ts
+file /r12/main.ts
+=== /r13/tsconfig.json
+file /r13/a.ts
+  semantic TS2322 /r13/a.ts(6,7): Type 'string' is not assignable to type 'number'.
+file /r13/b.ts
+file /r13/c.ts
+=== /r14/tsconfig.json
+file /r14/lib.ts
+file /r14/main.ts
+  semantic TS2322 /r14/main.ts(73,74): Type '{ value: string; }' is not assignable to type 'Box<number>'.
+=== /r15/tsconfig.json
+file /r15/a.ts
+  semantic TS2451 /r15/a.ts(4,7): Cannot redeclare block-scoped variable 'dup'.
+  semantic TS2451 /r15/a.ts(17,20): Cannot redeclare block-scoped variable 'dup'.
+=== /r16/tsconfig.json
+file /r16/data.json
+file /r16/main.ts
+  semantic TS2322 /r16/main.ts(38,39): Type 'number' is not assignable to type 'string'.
+=== /r17/tsconfig.json
+file /r17/main.ts
+  semantic TS2322 /r17/main.ts(33,34): Type 'number' is not assignable to type 'string'.
+file /r17/lib.ts
+=== /r18/tsconfig.json
+file /r18/lib.ts
+file /r18/main.ts
+  semantic TS2322 /r18/main.ts(102,103): Type '{ value: string; }' is not assignable to type 'Box<number>'.
+  semantic TS2322 /r18/main.ts(125,126): Type '{ value: string; }' is not assignable to type 'Box<number>'.
+=== /r19/tsconfig.json
+file /r19/lib.ts
+file /r19/barrel.ts
+file /r19/main.ts
+  semantic TS1362 /r19/main.ts(34,35): 'C' cannot be used as a value because it was exported using 'export type'.
+=== /r20/tsconfig.json
+file /r20/lib.ts
+file /r20/main.ts
+  semantic TS2322 /r20/main.ts(48,49): Type 'number' is not assignable to type 'string'.
+=== /r21/tsconfig.json
+file /r21/script.ts
+file /r21/lib.ts
+file /r21/main.ts
+  semantic TS2693 /r21/main.ts(57,62): 'Other' only refers to a type, but is being used as a value here.
+=== /r22/tsconfig.json
+file /r22/a.ts
+  semantic TS2322 /r22/a.ts(6,7): Type 'string' is not assignable to type 'number'.
+file /r22/b.ts
+file /r22/c.ts
+file /r22/d.ts
+=== /r23/tsconfig.json
+file /r23/b.ts
+  semantic TS2322 /r23/b.ts(33,34): Type 'number' is not assignable to type 'string'.
+file /r23/a.ts
+=== /r24/tsconfig.json
+file /r24/a.ts
+  semantic TS2451 /r24/a.ts(4,10): Cannot redeclare block-scoped variable 'shared'.
+file /r24/b.ts
+  semantic TS2451 /r24/b.ts(4,10): Cannot redeclare block-scoped variable 'shared'.
+=== /r25/tsconfig.json
+file /r25/a.ts
+  semantic TS2451 /r25/a.ts(4,9): Cannot redeclare block-scoped variable 'mixed'.
+file /r25/b.ts
+  semantic TS2451 /r25/b.ts(4,9): Cannot redeclare block-scoped variable 'mixed'.
+=== /r26/tsconfig.json
+file /r26/a.mts
+file /r26/b.mts
+  semantic TS2304 /r26/b.mts(10,16): Cannot find name 'hidden'.

@@ -74,5 +74,6 @@ jobs:
           ruby tools/check_gen_ast.rb
           go run tools/gen/go_unicode.go > src/go/unicode_generated.egg
           ruby tools/gen_unicode.rb
+          cp ts-ref/tsc/internal/bundled/libs/*.d.ts ts-ref/tsc/internal/bundled/CopyrightNotice.txt libs/
           for f in tools/goref/*.go; do tools/goref.sh "$(basename "$f" .go)"; done
           git diff --exit-code

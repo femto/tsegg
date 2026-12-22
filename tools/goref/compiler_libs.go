@@ -45,6 +45,9 @@ func main() {
 		"/f/f.ts":          "let f = 1;\n",
 		"/g/tsconfig.json": "{ \"compilerOptions\": { \"noLib\": true, \"baseUrl\": \"./src\", \"module\": \"amd\", \"downlevelIteration\": false }, \"files\": [\"g.ts\"] }",
 		"/g/g.ts":          "let g = 1;\n",
+		"/h/tsconfig.json": "{ \"compilerOptions\": { \"lib\": [\"es2015.core\"] }, \"files\": [\"h.ts\"] }",
+		"/h/h.ts":          "/// <reference lib=\"es2017.string\" />\nlet h = 1;\n",
+		"/partial/lib.es5.d.ts": "interface Array<T> {}\n",
 	}
 	entries, err := os.ReadDir("internal/bundled/libs")
 	if err != nil {
@@ -58,19 +61,26 @@ func main() {
 		files["/libs/"+e.Name()] = string(text)
 	}
 	fs := vfstest.FromMap(files, tspath.CaseSensitive)
-	for _, config := range []string{"/a/tsconfig.json", "/b/tsconfig.json", "/c/tsconfig.json", "/d/tsconfig.json", "/e/tsconfig.json", "/f/tsconfig.json", "/g/tsconfig.json"} {
+	for _, config := range []string{"/a/tsconfig.json", "/b/tsconfig.json", "/c/tsconfig.json", "/d/tsconfig.json", "/e/tsconfig.json", "/f/tsconfig.json", "/g/tsconfig.json", "/h/tsconfig.json"} {
 		fmt.Printf("=== %s\n", config)
 		parsed, errs := tsoptions.GetParsedCommandLineOfConfigFile(tspath.RootedFilePath(config), &core.CompilerOptions{}, nil, fs, nil)
 		if len(errs) > 0 {
 			panic(errs[0].Localize(locale.Default))
 		}
-		host := compiler.NewCompilerHost(fs, "/libs", nil, nil, nil)
+		// /h's lib directory has none of the files it asks for.
+		libPath := tspath.RootedDirectoryPath("/libs")
+		if config == "/h/tsconfig.json" {
+			libPath = "/partial"
+		}
+		host := compiler.NewCompilerHost(fs, libPath, nil, nil, nil)
 		prog := compiler.NewProgram(compiler.ProgramOptions{Config: parsed, Host: host})
 		printDiags("program", prog.GetProgramDiagnostics())
 		for _, file := range prog.GetSourceFiles() {
 			name := file.FileName().AsString()
 			if strings.HasPrefix(name, "/libs/") {
 				fmt.Printf("lib %s\n", strings.TrimPrefix(name, "/libs/"))
+			} else if strings.HasPrefix(name, "/partial/") {
+				fmt.Printf("partial %s\n", strings.TrimPrefix(name, "/partial/"))
 			} else {
 				fmt.Printf("file %s\n", name)
 			}

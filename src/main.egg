@@ -305,17 +305,25 @@ fn lib_path(a: Allocator, files: Fs, argv: Args) str {
         return a.leak(real)
     }
     const exe = argv.get(0)
+    // PATH's separator, and whether \ separates directories too (Windows).
+    var windows = false
+    if (argv.env("OS")) |os_name| {
+        windows = os_name == "Windows_NT"
+    }
+    const separator: u8 = if (windows) ';' else ':'
     var exe_path: Buf(u8) = .empty
     defer a.free(exe_path)
-    if (has_slash(exe)) {
+    if (has_slash(exe, windows)) {
         a.append_str(&exe_path, exe)
     } else if (argv.env("PATH")) |path| {
-        // the executable found through PATH
+        // the executable found through PATH (the first regular file of
+        // that name; an empty entry is the current directory)
         var start: i64 = 0
         var k: i64 = 0
         while (k <= @len(path)) {
-            if (k == @len(path) or path[k] == ':') {
-                const candidate = join(a, path[start..k], exe)
+            if (k == @len(path) or path[k] == separator) {
+                const entry = if (k == start) "." else path[start..k]
+                const candidate = join(a, entry, exe)
                 if (@len(exe_path) == 0 and file_exists(files, candidate[0..])) {
                     a.append_str(&exe_path, candidate[0..])
                 }
@@ -351,9 +359,9 @@ fn lib_path(a: Allocator, files: Fs, argv: Args) str {
     return ""
 }
 
-fn has_slash(s: []u8) bool {
+fn has_slash(s: []u8, windows: bool) bool {
     for (s) |c| {
-        if (c == '/') {
+        if (c == '/' or (windows and c == '\\')) {
             return true
         }
     }

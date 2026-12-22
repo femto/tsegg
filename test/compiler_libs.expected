@@ -147,3 +147,5 @@ file /f/f.ts
   program TS5108 /g/tsconfig.json(68,73): Option 'module=AMD' has been removed. Please remove it from your configuration.
   program TS5102 /g/tsconfig.json(75,95): Option 'downlevelIteration' has been removed. Please remove it from your configuration.
 file /g/g.ts
+=== /h/tsconfig.json
+file /h/h.ts

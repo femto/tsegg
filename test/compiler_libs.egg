@@ -69,6 +69,9 @@ fn make_fs(a: Allocator, files: Fs) !vfs.MemFS {
     fs.add_file(a, "/f/f.ts", "let f = 1;\n")
     fs.add_file(a, "/g/tsconfig.json", "{ \"compilerOptions\": { \"noLib\": true, \"baseUrl\": \"./src\", \"module\": \"amd\", \"downlevelIteration\": false }, \"files\": [\"g.ts\"] }")
     fs.add_file(a, "/g/g.ts", "let g = 1;\n")
+    fs.add_file(a, "/h/tsconfig.json", "{ \"compilerOptions\": { \"lib\": [\"es2015.core\"] }, \"files\": [\"h.ts\"] }")
+    fs.add_file(a, "/h/h.ts", "/// <reference lib=\"es2017.string\" />\nlet h = 1;\n")
+    fs.add_file(a, "/partial/lib.es5.d.ts", "interface Array<T> {}\n")
     const d = try files.open_dir("libs")
     defer d.close()
     var name: Buf(u8) = .empty
@@ -99,7 +102,9 @@ fn run(a: Allocator, io: Io, files: Fs, config: str) !void {
     defer parsed.free(a)
     const dir = tspath.get_directory_path(a, config)
     defer a.free(dir)
-    const prog = compiler.new_program_with_libs(a, fs, parsed, a.leak(dir), "/libs")
+    // /h's lib directory has none of the files it asks for.
+    const lib_path = if (config == "/h/tsconfig.json") "/partial" else "/libs"
+    const prog = compiler.new_program_with_libs(a, fs, parsed, a.leak(dir), lib_path)
     defer prog.free(a)
     const program_diags = prog.get_program_diagnostics(a)
     defer a.free(program_diags)
@@ -115,6 +120,8 @@ fn run(a: Allocator, io: Io, files: Fs, config: str) !void {
         const name = prog.file_name(file)
         if (@len(name) > 6 and name[0..6] == "/libs/") {
             io.print("lib ", name[6..])
+        } else if (@len(name) > 9 and name[0..9] == "/partial/") {
+            io.print("partial ", name[9..])
         } else {
             io.print("file ", name)
         }
@@ -134,4 +141,5 @@ fn main(a: Allocator, io: Io, files: Fs) !void {
     try run(a, io, files, "/e/tsconfig.json")
     try run(a, io, files, "/f/tsconfig.json")
     try run(a, io, files, "/g/tsconfig.json")
+    try run(a, io, files, "/h/tsconfig.json")
 }

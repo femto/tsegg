@@ -268,6 +268,38 @@ const Relater = struct {
             types.TYPE_KIND_OBJECT => {
                 res = self.is_object_identical_to(a, ts, source, target)
             }
+            // Deferred types, made again for each declaration that writes
+            // them, are identical when their parts are.
+            types.TYPE_KIND_INDEX => {
+                res = self.is_type_identical_to(a, ts, ts.index_types[ts.data_idx(source)].target, ts.index_types[ts.data_idx(target)].target)
+            }
+            types.TYPE_KIND_INDEXED_ACCESS => {
+                const sx = ts.indexed_accesses[ts.data_idx(source)]
+                const tx = ts.indexed_accesses[ts.data_idx(target)]
+                res = self.is_type_identical_to(a, ts, sx.object_type, tx.object_type) and self.is_type_identical_to(a, ts, sx.index_type, tx.index_type)
+            }
+            types.TYPE_KIND_CONDITIONAL => {
+                const sc = ts.conditionals[ts.data_idx(source)]
+                const tc = ts.conditionals[ts.data_idx(target)]
+                res = sc.is_distributive == tc.is_distributive and
+                    self.is_type_identical_to(a, ts, sc.check_type, tc.check_type) and
+                    self.is_type_identical_to(a, ts, sc.extends_type, tc.extends_type) and
+                    self.is_type_identical_to(a, ts, sc.true_type, tc.true_type) and
+                    self.is_type_identical_to(a, ts, sc.false_type, tc.false_type)
+            }
+            types.TYPE_KIND_MAPPED => {
+                const sm = ts.mappeds[ts.data_idx(source)]
+                const tm = ts.mappeds[ts.data_idx(target)]
+                if (sm.readonly_modifier == tm.readonly_modifier and sm.optional_modifier == tm.optional_modifier and
+                    self.is_type_identical_to(a, ts, sm.constraint_type, tm.constraint_type)) {
+                    // the two mapped type parameters stand for each other
+                    a.push(&self.tp_src, sm.type_parameter)
+                    a.push(&self.tp_dst, tm.type_parameter)
+                    res = self.is_type_identical_to(a, ts, sm.template_type, tm.template_type)
+                    _ = a.pop(&self.tp_src)
+                    _ = a.pop(&self.tp_dst)
+                }
+            }
             else => {
                 res = false
             }

@@ -195,3 +195,12 @@ file /r41/a.ts
   semantic TS2304 /r41/a.ts(24,25): Cannot find name 'U'.
   semantic TS2428 /r41/a.ts(40,43): All declarations of 'Box' must have identical type parameters.
   semantic TS2322 /r41/a.ts(118,119): Type 'string' is not assignable to type 'number'.
+=== /r42/tsconfig.json
+file /r42/a.ts
+  semantic TS2428 /r42/a.ts(10,11): All declarations of 'I' must have identical type parameters.
+  semantic TS2428 /r42/a.ts(43,44): All declarations of 'I' must have identical type parameters.
+  semantic TS2304 /r42/a.ts(80,87): Cannot find name 'Missing'.
+=== /r43/tsconfig.json
+file /r43/a.ts
+  semantic TS2428 /r43/a.ts(224,225): All declarations of 'N' must have identical type parameters.
+  semantic TS2428 /r43/a.ts(283,284): All declarations of 'N' must have identical type parameters.

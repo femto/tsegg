@@ -84,6 +84,15 @@ const ModuleLink = struct {
 }
 
 // What a module exports under a name: a value, a type, or both.
+// A merged interface declaration's constraint and default for one of its
+// type parameters, as resolved for that declaration.
+const ResolvedTypeParameter = struct {
+    decl: ast.NodeId
+    index: i64
+    constraint: types.TypeId
+    default_type: types.TypeId
+}
+
 // A type argument constraint check held while type parameters are bound.
 const PendingConstraintCheck = struct {
     sf: ast.NodeId
@@ -2194,7 +2203,7 @@ const Checker = struct {
     // interface has the same type parameters (between the minimum and the
     // number there are, the same names, identical constraints and defaults
     // where both are given), else TS2428 at each declaration's name.
-    fn check_type_parameters_identical(inout self: Checker, a: Allocator, f: ast.AstStore, decls: []ast.NodeId, tps: []types.TypeId, name: str) void {
+    fn check_type_parameters_identical(inout self: Checker, a: Allocator, f: ast.AstStore, decls: []ast.NodeId, tps: []types.TypeId, resolved: []ResolvedTypeParameter, name: str) void {
         if (@len(decls) <= 1) {
             return
         }
@@ -2213,12 +2222,6 @@ const Checker = struct {
                 identical = false
                 break
             }
-            // Constraints and defaults, resolved again in the declaration's
-            // scope (their errors were reported the first time).
-            self.push_scope()
-            self.define_declaration_type_parameters(a, f, d, tps)
-            self.suppress_diags = self.suppress_diags + 1
-            const saved_count = self.suppressed_count
             var i: i64 = 0
             while (i < @len(tp_nodes)) {
                 const tpd = f.type_parameter_declaration(tp_nodes[i])
@@ -2226,23 +2229,19 @@ const Checker = struct {
                 if (f.identifier(tpd.name).text != target.name) {
                     identical = false
                 }
-                if (tpd.constraint != ast.NODE_ID_NONE and target.constraint != types.TYPE_ID_NONE) {
-                    const c = self.get_type_from_type_node(a, f, tpd.constraint)
-                    if (!self.relater.is_type_identical_to(a, self.ts, c, target.constraint)) {
+                for (resolved) |r| {
+                    if (r.decl != d or r.index != i) {
+                        continue
+                    }
+                    if (r.constraint != types.TYPE_ID_NONE and target.constraint != types.TYPE_ID_NONE and !self.relater.is_type_identical_to(a, self.ts, r.constraint, target.constraint)) {
                         identical = false
                     }
-                }
-                if (tpd.default_type != ast.NODE_ID_NONE and target.default_type != types.TYPE_ID_NONE) {
-                    const dt = self.get_type_from_type_node(a, f, tpd.default_type)
-                    if (!self.relater.is_type_identical_to(a, self.ts, dt, target.default_type)) {
+                    if (r.default_type != types.TYPE_ID_NONE and target.default_type != types.TYPE_ID_NONE and !self.relater.is_type_identical_to(a, self.ts, r.default_type, target.default_type)) {
                         identical = false
                     }
                 }
                 i = i + 1
             }
-            self.suppressed_count = saved_count
-            self.suppress_diags = self.suppress_diags - 1
-            self.pop_scope(a)
             if (!identical) {
                 break
             }
@@ -2285,6 +2284,8 @@ const Checker = struct {
         self.defer_constraint_checks = self.defer_constraint_checks + 1
         var constraint_nodes: Buf(ast.NodeId) = .empty
         defer a.free(constraint_nodes)
+        var resolved_tps: Buf(ResolvedTypeParameter) = .empty
+        defer a.free(resolved_tps)
         for (iface_tps) |_| {
             a.push(&constraint_nodes, ast.NODE_ID_NONE)
         }
@@ -2295,14 +2296,18 @@ const Checker = struct {
             const tp_nodes = f.node_list_nodes(f.interface_declaration(d).type_parameters)
             var ti: i64 = 0
             while (ti < @len(tp_nodes) and ti < @len(iface_tps)) {
+                // Every declaration's constraint and default is resolved
+                // (and its errors reported) once; the first given is the
+                // type parameter's, the others are compared with it.
                 const tpd = f.type_parameter_declaration(tp_nodes[ti])
                 const tidx = self.ts.data_idx(iface_tps[ti])
-                if (self.ts.type_params[tidx].default_type == types.TYPE_ID_NONE and tpd.default_type != ast.NODE_ID_NONE) {
-                    const def_t = self.get_type_from_type_node(a, f, tpd.default_type)
+                const def_t = if (tpd.default_type != ast.NODE_ID_NONE) self.get_type_from_type_node(a, f, tpd.default_type) else types.TYPE_ID_NONE
+                const con_t = if (tpd.constraint != ast.NODE_ID_NONE) self.get_type_from_type_node(a, f, tpd.constraint) else types.TYPE_ID_NONE
+                a.push(&resolved_tps, ResolvedTypeParameter{ .decl = d, .index = ti, .constraint = con_t, .default_type = def_t })
+                if (self.ts.type_params[tidx].default_type == types.TYPE_ID_NONE and def_t != types.TYPE_ID_NONE) {
                     self.ts.type_params[tidx].default_type = def_t
                 }
-                if (self.ts.type_params[tidx].constraint == types.TYPE_ID_NONE and tpd.constraint != ast.NODE_ID_NONE) {
-                    const con_t = self.get_type_from_type_node(a, f, tpd.constraint)
+                if (self.ts.type_params[tidx].constraint == types.TYPE_ID_NONE and con_t != types.TYPE_ID_NONE) {
                     self.ts.type_params[tidx].constraint = con_t
                     constraint_nodes[ti] = tpd.constraint
                 }
@@ -2328,7 +2333,7 @@ const Checker = struct {
         if (self.defer_constraint_checks == 0) {
             self.run_pending_constraint_checks(a, f)
         }
-        self.check_type_parameters_identical(a, f, decls[0..], iface_tps[0..], name)
+        self.check_type_parameters_identical(a, f, decls[0..], iface_tps[0..], resolved_tps[0..], name)
         var props: Buf(types.PropertyInfo) = .empty
         defer a.free(props)
         var call_sigs: Buf(types.SignatureId) = .empty

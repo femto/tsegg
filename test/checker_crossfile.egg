@@ -164,6 +164,17 @@ fn make_fs(a: Allocator) vfs.MemFS {
     fs.add_file(a, "/r33/a.ts", "interface B<T> { (n: number): T; new (s: string): T; [k: string]: T }\ninterface D extends B<string> {}\ndeclare const d: D;\nconst a: number = d(1);\nconst b: number = new d(\"x\");\nconst c: number = d[\"k\"];\n")
     fs.add_file(a, "/r34/tsconfig.json", "{ \"compilerOptions\": { \"noLib\": true, \"strict\": true, \"noEmit\": true }, \"files\": [\"a.ts\"] }")
     fs.add_file(a, "/r34/a.ts", "type P = { a: number } & { b: string };\ninterface D extends P { c: boolean }\ndeclare const d: D;\nconst x: string = d.a;\nconst y: number = d.b;\n")
+    fs.add_file(a, "/r35/tsconfig.json", "{ \"compilerOptions\": { \"noLib\": true, \"strict\": true, \"noEmit\": true }, \"files\": [\"a.ts\"] }")
+    fs.add_file(a, "/r35/a.ts", "interface Box<X extends string> { x: X }\nfunction f<T extends Box<U>, U extends string>(t: T) {}\nfunction g<T extends Box<U>, U extends number>(t: T) {}\n")
+    fs.add_file(a, "/r36/tsconfig.json", "{ \"compilerOptions\": { \"noLib\": true, \"strict\": true, \"noEmit\": true }, \"files\": [\"a.ts\"] }")
+    fs.add_file(a, "/r36/a.ts", "function g<T extends T>(x: T) { x.p; }\nfunction h<A extends B, B extends A>(a: A) {}\n")
+    fs.add_file(a, "/r37/tsconfig.json", "{ \"compilerOptions\": { \"noLib\": true, \"strict\": true, \"noEmit\": true }, \"files\": [\"a.ts\"] }")
+    fs.add_file(a, "/r37/a.ts", "interface Box2<T> {}\ninterface Box2<T, U = string> { value: U }\ndeclare const b: Box2<number>;\nconst s: number = b.value;\n")
+    fs.add_file(a, "/r38/tsconfig.json", "{ \"compilerOptions\": { \"noLib\": true, \"strict\": true, \"noEmit\": true }, \"files\": [\"a.ts\"] }")
+    fs.add_file(a, "/r38/a.ts", "interface I { f(x: number): number }\ninterface I { f(x: number): string }\ndeclare const i: I;\nconst n: number = i.f(1);\n")
+    fs.add_file(a, "/r39/tsconfig.json", "{ \"compilerOptions\": { \"noLib\": true, \"strict\": true, \"noEmit\": true }, \"files\": [\"a.ts\", \"b.ts\"] }")
+    fs.add_file(a, "/r39/a.ts", "interface J { a: number }\ndeclare const j: J;\n")
+    fs.add_file(a, "/r39/b.ts", "interface J { b: Missing }\n")
     return fs
 }
 
@@ -249,4 +260,9 @@ fn main(a: Allocator, io: Io) void {
     run(a, io, "/r32/tsconfig.json")
     run(a, io, "/r33/tsconfig.json")
     run(a, io, "/r34/tsconfig.json")
+    run(a, io, "/r35/tsconfig.json")
+    run(a, io, "/r36/tsconfig.json")
+    run(a, io, "/r37/tsconfig.json")
+    run(a, io, "/r38/tsconfig.json")
+    run(a, io, "/r39/tsconfig.json")
 }

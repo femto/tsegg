@@ -145,9 +145,20 @@ func main() {
 		"/r33/a.ts": "interface B<T> { (n: number): T; new (s: string): T; [k: string]: T }\ninterface D extends B<string> {}\ndeclare const d: D;\nconst a: number = d(1);\nconst b: number = new d(\"x\");\nconst c: number = d[\"k\"];\n",
 		"/r34/tsconfig.json": "{ \"compilerOptions\": { \"noLib\": true, \"strict\": true, \"noEmit\": true }, \"files\": [\"a.ts\"] }",
 		"/r34/a.ts": "type P = { a: number } & { b: string };\ninterface D extends P { c: boolean }\ndeclare const d: D;\nconst x: string = d.a;\nconst y: number = d.b;\n",
+		"/r35/tsconfig.json": "{ \"compilerOptions\": { \"noLib\": true, \"strict\": true, \"noEmit\": true }, \"files\": [\"a.ts\"] }",
+		"/r35/a.ts": "interface Box<X extends string> { x: X }\nfunction f<T extends Box<U>, U extends string>(t: T) {}\nfunction g<T extends Box<U>, U extends number>(t: T) {}\n",
+		"/r36/tsconfig.json": "{ \"compilerOptions\": { \"noLib\": true, \"strict\": true, \"noEmit\": true }, \"files\": [\"a.ts\"] }",
+		"/r36/a.ts": "function g<T extends T>(x: T) { x.p; }\nfunction h<A extends B, B extends A>(a: A) {}\n",
+		"/r37/tsconfig.json": "{ \"compilerOptions\": { \"noLib\": true, \"strict\": true, \"noEmit\": true }, \"files\": [\"a.ts\"] }",
+		"/r37/a.ts": "interface Box2<T> {}\ninterface Box2<T, U = string> { value: U }\ndeclare const b: Box2<number>;\nconst s: number = b.value;\n",
+		"/r38/tsconfig.json": "{ \"compilerOptions\": { \"noLib\": true, \"strict\": true, \"noEmit\": true }, \"files\": [\"a.ts\"] }",
+		"/r38/a.ts": "interface I { f(x: number): number }\ninterface I { f(x: number): string }\ndeclare const i: I;\nconst n: number = i.f(1);\n",
+		"/r39/tsconfig.json": "{ \"compilerOptions\": { \"noLib\": true, \"strict\": true, \"noEmit\": true }, \"files\": [\"a.ts\", \"b.ts\"] }",
+		"/r39/a.ts": "interface J { a: number }\ndeclare const j: J;\n",
+		"/r39/b.ts": "interface J { b: Missing }\n",
 	}, tspath.CaseSensitive)
 	ctx := context.Background()
-	for _, config := range []string{"/m/tsconfig.json", "/s/tsconfig.json", "/r1/tsconfig.json", "/r2/tsconfig.json", "/r3/tsconfig.json", "/r4/tsconfig.json", "/r5/tsconfig.json", "/r6/tsconfig.json", "/r7/tsconfig.json", "/r8/tsconfig.json", "/r9/tsconfig.json", "/r10/tsconfig.json", "/r11/tsconfig.json", "/r12/tsconfig.json", "/r13/tsconfig.json", "/r14/tsconfig.json", "/r15/tsconfig.json", "/r16/tsconfig.json", "/r17/tsconfig.json", "/r18/tsconfig.json", "/r19/tsconfig.json", "/r20/tsconfig.json", "/r21/tsconfig.json", "/r22/tsconfig.json", "/r23/tsconfig.json", "/r24/tsconfig.json", "/r25/tsconfig.json", "/r26/tsconfig.json", "/r27/tsconfig.json", "/r28/tsconfig.json", "/r29/tsconfig.json", "/r30/tsconfig.json", "/r31/tsconfig.json", "/r32/tsconfig.json", "/r33/tsconfig.json", "/r34/tsconfig.json"} {
+	for _, config := range []string{"/m/tsconfig.json", "/s/tsconfig.json", "/r1/tsconfig.json", "/r2/tsconfig.json", "/r3/tsconfig.json", "/r4/tsconfig.json", "/r5/tsconfig.json", "/r6/tsconfig.json", "/r7/tsconfig.json", "/r8/tsconfig.json", "/r9/tsconfig.json", "/r10/tsconfig.json", "/r11/tsconfig.json", "/r12/tsconfig.json", "/r13/tsconfig.json", "/r14/tsconfig.json", "/r15/tsconfig.json", "/r16/tsconfig.json", "/r17/tsconfig.json", "/r18/tsconfig.json", "/r19/tsconfig.json", "/r20/tsconfig.json", "/r21/tsconfig.json", "/r22/tsconfig.json", "/r23/tsconfig.json", "/r24/tsconfig.json", "/r25/tsconfig.json", "/r26/tsconfig.json", "/r27/tsconfig.json", "/r28/tsconfig.json", "/r29/tsconfig.json", "/r30/tsconfig.json", "/r31/tsconfig.json", "/r32/tsconfig.json", "/r33/tsconfig.json", "/r34/tsconfig.json", "/r35/tsconfig.json", "/r36/tsconfig.json", "/r37/tsconfig.json", "/r38/tsconfig.json", "/r39/tsconfig.json"} {
 		fmt.Printf("=== %s\n", config)
 		parsed, errs := tsoptions.GetParsedCommandLineOfConfigFile(tspath.RootedFilePath(config), &core.CompilerOptions{}, nil, fs, nil)
 		if len(errs) > 0 {

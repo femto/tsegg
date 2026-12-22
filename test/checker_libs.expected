@@ -12,3 +12,7 @@ file /use/a.ts
   semantic TS2322 /use/a.ts(639,643): Type 'number[]' is not assignable to type 'string'.
   semantic TS2322 /use/a.ts(680,684): Type 'string' is not assignable to type 'number'.
   semantic TS2322 /use/a.ts(724,728): Type 'number' is not assignable to type 'boolean'.
+=== /async/tsconfig.json
+file /async/a.ts
+  semantic TS2322 /async/a.ts(70,76): Type 'number' is not assignable to type 'void'.
+  semantic TS2322 /async/a.ts(213,214): Type 'number' is not assignable to type 'string'.

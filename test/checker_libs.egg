@@ -64,6 +64,8 @@ fn make_fs(a: Allocator, files: Fs) !vfs.MemFS {
     fs.add_file(a, "/dom/a.ts", "let x = 1;\n")
     fs.add_file(a, "/default/tsconfig.json", "{ \"compilerOptions\": { \"strict\": true, \"noEmit\": true }, \"files\": [\"a.ts\"] }")
     fs.add_file(a, "/default/a.ts", "let x = 1;\n")
+    fs.add_file(a, "/async/tsconfig.json", "{ \"compilerOptions\": { \"strict\": true, \"noEmit\": true }, \"files\": [\"a.ts\"] }")
+    fs.add_file(a, "/async/a.ts", "declare const p: Promise<number>;\nasync function f(): Promise<void> { return 1; }\nasync function g(): Promise<number> { return p; }\nconst h = async (): Promise<number> => p;\nconst k = async (): Promise<string> => p;\nexport {};\n")
     fs.add_file(a, "/use/tsconfig.json", "{ \"compilerOptions\": { \"strict\": true, \"noEmit\": true }, \"files\": [\"a.ts\"] }")
     fs.add_file(a, "/use/a.ts", "const xs = [1, 2, 3];\nconst doubled: number[] = xs.map(x => x * 2);\nconst evens = xs.filter(x => x % 2 === 0);\nconst total: number = xs.reduce((acc, x) => acc + x, 0);\nconst label: string = \"a,b\".split(\",\").join(\"-\").toUpperCase();\nconst m = new Map<string, number>();\nm.set(\"k\", 1);\nconst got: number | undefined = m.get(\"k\");\nconst set = new Set([1, 2]);\nconst has: boolean = set.has(1);\nconst keys: string[] = Object.keys({ a: 1 });\nconst text: string = JSON.stringify({ a: 1 });\nconsole.log(label, total, evens, doubled, got, has, keys, text);\nasync function load(): Promise<number> { return 1; }\nload().then(n => n.toFixed(2));\nconst bad1: string = xs.map(x => x * 2);\nconst bad2: number = \"s\".length.toString();\nconst bad3: boolean = m.size;\n")
     const d = try files.open_dir("libs")
@@ -134,4 +136,5 @@ fn main(a: Allocator, io: Io, files: Fs) !void {
     try run(a, io, files, "/dom/tsconfig.json")
     try run(a, io, files, "/default/tsconfig.json")
     try run(a, io, files, "/use/tsconfig.json")
+    try run(a, io, files, "/async/tsconfig.json")
 }

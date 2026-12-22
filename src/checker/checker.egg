@@ -84,6 +84,14 @@ const ModuleLink = struct {
 }
 
 // What a module exports under a name: a value, a type, or both.
+// A type argument constraint check held while type parameters are bound.
+const PendingConstraintCheck = struct {
+    sf: ast.NodeId
+    tps: Buf(types.TypeId)
+    targs: Buf(types.TypeId)
+    nodes: Buf(ast.NodeId)
+}
+
 const ExportEntry = struct {
     name: str
     value_type: types.TypeId // TYPE_ID_NONE if no value
@@ -162,6 +170,9 @@ const Checker = struct {
     redeclared: Buf(ast.NodeId) // declarations already reported as redeclared across files
     script_files: Buf(ast.NodeId) // the program's script (non-module) files
     deferral_depth: i64 // type positions Go resolves lazily that the resolution is inside
+    defer_constraint_checks: i64 // nesting of type parameter lists being bound
+    pending_constraint_checks: Buf(PendingConstraintCheck)
+    current_function_async: bool
     // The global interfaces of the apparent types (getApparentType), or none.
     global_array_type: types.TypeId
     global_readonly_array_type: types.TypeId
@@ -214,6 +225,7 @@ const Checker = struct {
         a.free(self.pending_globals)
         a.free(self.redeclared)
         a.free(self.script_files)
+        a.free(self.pending_constraint_checks)
         a.free(self.deferred_files)
         a.free(self.import_edges)
         a.free(self.infer_type_params)
@@ -455,6 +467,9 @@ const Checker = struct {
             a.push(&out_tps, tid)
             i = i + 1
         }
+        // Constraints and defaults, with their type arguments' constraint
+        // checks held until every constraint is installed.
+        self.defer_constraint_checks = self.defer_constraint_checks + 1
         i = 0
         while (i < @len(tp_nodes)) {
             const tp = f.type_parameter_declaration(tp_nodes[i])
@@ -468,6 +483,54 @@ const Checker = struct {
                 self.ts.type_params[self.ts.data_idx(tid)].default_type = def_t
             }
             i = i + 1
+        }
+        // A constraint that leads back to its type parameter is circular
+        // (TS2313); all are found before any is dropped.
+        var circular: Buf(i64) = .empty
+        defer a.free(circular)
+        i = 0
+        while (i < @len(tp_nodes)) {
+            if (self.has_circular_constraint(out_tps[first + i])) {
+                a.push(&circular, i)
+            }
+            i = i + 1
+        }
+        for (circular) |ci| {
+            const tp = f.type_parameter_declaration(tp_nodes[ci])
+            self.error_at_node(a, f, tp.constraint, dg.TYPE_PARAMETER_0_HAS_A_CIRCULAR_CONSTRAINT, [_]str{ f.identifier(tp.name).text }[0..])
+            self.ts.type_params[self.ts.data_idx(out_tps[first + ci])].constraint = types.TYPE_ID_NONE
+        }
+        self.defer_constraint_checks = self.defer_constraint_checks - 1
+        if (self.defer_constraint_checks == 0) {
+            self.run_pending_constraint_checks(a, f)
+        }
+    }
+
+    // Whether following tp's constraint through type parameters reaches tp.
+    fn has_circular_constraint(self: Checker, tp: types.TypeId) bool {
+        var cur = self.ts.type_params[self.ts.data_idx(tp)].constraint
+        var steps: i64 = 0
+        while (cur != types.TYPE_ID_NONE and self.ts.kind(cur) == types.TYPE_KIND_TYPE_PARAMETER and steps < 64) {
+            if (cur == tp) {
+                return true
+            }
+            cur = self.ts.type_params[self.ts.data_idx(cur)].constraint
+            steps = steps + 1
+        }
+        return false
+    }
+
+    // The type argument constraint checks held while type parameters were bound.
+    fn run_pending_constraint_checks(inout self: Checker, a: Allocator, f: ast.AstStore) void {
+        while (@len(self.pending_constraint_checks) > 0) {
+            const checks = @replace(&self.pending_constraint_checks, .empty)
+            defer a.free(checks)
+            for (checks) |pc| {
+                const saved = self.sf_id
+                self.sf_id = pc.sf
+                self.check_type_argument_constraints(a, f, pc.tps[0..], pc.targs[0..], pc.nodes[0..])
+                self.sf_id = saved
+            }
         }
     }
 
@@ -840,6 +903,9 @@ const Checker = struct {
             types.TYPE_KIND_TYPE_PARAMETER => {
                 const constraint = self.ts.type_params[self.ts.data_idx(id)].constraint
                 if (constraint == types.TYPE_ID_NONE) {
+                    return types.TYPE_ID_NONE
+                }
+                if (constraint == id) {
                     return types.TYPE_ID_NONE
                 }
                 if (self.is_generic_type(a, constraint)) {
@@ -2069,6 +2135,38 @@ const Checker = struct {
         return out
     }
 
+    // Two overload sets of one method from two declarations as one, the
+    // first's signatures first; none when either is not a plain signature set.
+    fn merge_overloads(inout self: Checker, a: Allocator, first: types.TypeId, second: types.TypeId) types.TypeId {
+        if (self.ts.kind(first) != types.TYPE_KIND_OBJECT or self.ts.kind(second) != types.TYPE_KIND_OBJECT) {
+            return types.TYPE_ID_NONE
+        }
+        const fo = self.ts.objects[self.ts.data_idx(first)]
+        const so = self.ts.objects[self.ts.data_idx(second)]
+        if (fo.call_sigs.len == 0 or so.call_sigs.len == 0 or fo.props.len != 0 or so.props.len != 0) {
+            return types.TYPE_ID_NONE
+        }
+        var sigs: Buf(types.SignatureId) = .empty
+        defer a.free(sigs)
+        for (self.ts.sig_ids_of(fo.call_sigs)) |sg| {
+            a.push(&sigs, sg)
+        }
+        for (self.ts.sig_ids_of(so.call_sigs)) |sg| {
+            a.push(&sigs, sg)
+        }
+        return self.ts.new_object_type(
+            a,
+            tf.OBJECT_FLAGS_ANONYMOUS,
+            "",
+            [_]types.TypeId{ types.TYPE_ID_NONE }[0..0],
+            [_]types.TypeId{ types.TYPE_ID_NONE }[0..0],
+            [_]types.PropertyInfo{ types.PropertyInfo{ .name = "", .type_id = types.TYPE_ID_NONE, .is_optional = false, .is_readonly = false } }[0..0],
+            sigs[0..],
+            [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0],
+            [_]types.IndexInfo{ types.IndexInfo{ .param_name = "", .key_type = types.TYPE_ID_NONE, .value_type = types.TYPE_ID_NONE, .is_readonly = false } }[0..0],
+        )
+    }
+
     fn build_interface_type(inout self: Checker, a: Allocator, f: ast.AstStore, n: ast.NodeId) types.TypeId {
         const decls = self.interface_declarations(a, f, n)
         defer a.free(decls)
@@ -2078,9 +2176,25 @@ const Checker = struct {
         var iface_tps: Buf(types.TypeId) = .empty
         defer a.free(iface_tps)
         self.bind_type_parameters(a, f, id.type_parameters, &iface_tps)
+        // Type parameters a later declaration adds
+        // (appendLocalTypeParametersOfClassOrInterfaceOrTypeAlias).
+        for (decls) |d| {
+            const tp_nodes = f.node_list_nodes(f.interface_declaration(d).type_parameters)
+            var ti = @len(iface_tps)
+            while (ti < @len(tp_nodes)) {
+                const tpd = f.type_parameter_declaration(tp_nodes[ti])
+                const nm = f.identifier(tpd.name).text
+                const tid = self.ts.new_type_parameter(a, nm, types.TYPE_ID_NONE, types.TYPE_ID_NONE)
+                self.define_type(a, nm, tid)
+                a.push(&iface_tps, tid)
+                ti = ti + 1
+            }
+        }
+        const saved_sf = self.sf_id
         // A later declaration may give a type parameter its default or
         // constraint (the names are the same in every declaration).
         for (decls) |d| {
+            self.sf_id = ast_util.get_source_file_of_node(f, d)
             const tp_nodes = f.node_list_nodes(f.interface_declaration(d).type_parameters)
             var ti: i64 = 0
             while (ti < @len(tp_nodes) and ti < @len(iface_tps)) {
@@ -2126,6 +2240,7 @@ const Checker = struct {
         }
         var hi: i64 = 0
         while (hi < @len(hclauses)) {
+            self.sf_id = ast_util.get_source_file_of_node(f, hclauses[hi])
             const hc = f.heritage_clause(hclauses[hi])
             if (hc.token == kind_gen.KIND_EXTENDS_KEYWORD) {
                 const htypes = f.node_list_nodes(hc.types)
@@ -2150,13 +2265,52 @@ const Checker = struct {
             hi = hi + 1
         }
 
-        // An interface's members are resolved lazily in Go.
+        // An interface's members are resolved lazily in Go. Each declaration's
+        // in its own file; a later declaration's overloads come first
+        // (reorderCandidates), within a declaration in their order.
         self.deferral_depth = self.deferral_depth + 1
         for (decls) |d| {
+            self.sf_id = ast_util.get_source_file_of_node(f, d)
+            var dprops: Buf(types.PropertyInfo) = .empty
+            defer a.free(dprops)
+            var dcalls: Buf(types.SignatureId) = .empty
+            defer a.free(dcalls)
+            var dctors: Buf(types.SignatureId) = .empty
+            defer a.free(dctors)
             const members = f.node_list_nodes(f.interface_declaration(d).members)
-            self.collect_type_members(a, f, members, &props, &call_sigs, &ctor_sigs, &index_infos)
+            self.collect_type_members(a, f, members, &dprops, &dcalls, &dctors, &index_infos)
+            for (dprops) |dp| {
+                const at = rel.find_prop_by_name(props[0..], dp.name)
+                if (at < 0) {
+                    a.push(&props, dp)
+                    continue
+                }
+                const merged = self.merge_overloads(a, dp.type_id, props[at].type_id)
+                if (merged != types.TYPE_ID_NONE) {
+                    props[at].type_id = merged
+                }
+            }
+            var calls: Buf(types.SignatureId) = .empty
+            for (dcalls) |sg| {
+                a.push(&calls, sg)
+            }
+            for (call_sigs) |sg| {
+                a.push(&calls, sg)
+            }
+            const old_calls = @replace(&call_sigs, calls)
+            a.free(old_calls)
+            var ctors: Buf(types.SignatureId) = .empty
+            for (dctors) |sg| {
+                a.push(&ctors, sg)
+            }
+            for (ctor_sigs) |sg| {
+                a.push(&ctors, sg)
+            }
+            const old_ctors = @replace(&ctor_sigs, ctors)
+            a.free(old_ctors)
         }
         self.deferral_depth = self.deferral_depth - 1
+        self.sf_id = saved_sf
         const own_count = @len(props)
         for (base_props) |bp| {
             var declared = false
@@ -2943,6 +3097,20 @@ const Checker = struct {
     }
 
     fn check_type_argument_constraints(inout self: Checker, a: Allocator, f: ast.AstStore, tps: []types.TypeId, targs: []types.TypeId, targ_nodes: []ast.NodeId) void {
+        if (self.defer_constraint_checks > 0) {
+            var pc = PendingConstraintCheck{ .sf = self.sf_id, .tps = .empty, .targs = .empty, .nodes = .empty }
+            for (tps) |t| {
+                a.push(&pc.tps, t)
+            }
+            for (targs) |t| {
+                a.push(&pc.targs, t)
+            }
+            for (targ_nodes) |nd| {
+                a.push(&pc.nodes, nd)
+            }
+            a.push(&self.pending_constraint_checks, pc)
+            return
+        }
         var i: i64 = 0
         while (i < @len(tps) and i < @len(targs)) {
             const constraint = self.ts.type_params[self.ts.data_idx(tps[i])].constraint
@@ -3029,12 +3197,17 @@ const Checker = struct {
             kind_gen.KIND_RETURN_STATEMENT => {
                 const rs = f.return_statement(n)
                 if (rs.expression != ast.NODE_ID_NONE) {
-                    const expr_t = self.check_expression_with_contextual_type(a, f, rs.expression, self.current_return_type)
+                    var expr_t = self.check_expression_with_contextual_type(a, f, rs.expression, self.current_return_type)
+                    // checkReturnExpression awaits the value in an async function.
+                    if (self.current_function_async) {
+                        expr_t = self.get_promised_type(expr_t)
+                    }
                     if (self.current_return_type == types.TYPE_ID_NONE) {
                         a.push(&self.inferred_returns, expr_t)
                     }
-                    if (self.current_return_type != types.TYPE_ID_NONE and !tf.type_flags_has(self.ts.flags(self.current_return_type), tf.TYPE_FLAGS_VOID)) {
-                        self.check_assignable(a, f, expr_t, self.current_return_type, rs.expression)
+                    if (self.current_return_type != types.TYPE_ID_NONE) {
+                        // An async function's error is at the return statement.
+                        self.check_assignable(a, f, expr_t, self.current_return_type, if (self.current_function_async) n else rs.expression)
                     }
                 } else if (self.current_return_type != types.TYPE_ID_NONE) {
                     const rfl = self.ts.flags(self.current_return_type)
@@ -3202,7 +3375,9 @@ const Checker = struct {
         // An async function's returns are checked against the promised type
         // (checkReturnStatement with getAwaitedType of Promise<T>).
         const fn_node = f.parent(body)
-        if (self.current_return_type != types.TYPE_ID_NONE and fn_node != ast.NODE_ID_NONE and ast_util.has_syntactic_modifier(f, fn_node, mf.MODIFIER_FLAGS_ASYNC)) {
+        const saved_async = self.current_function_async
+        self.current_function_async = fn_node != ast.NODE_ID_NONE and ast_util.has_syntactic_modifier(f, fn_node, mf.MODIFIER_FLAGS_ASYNC)
+        if (self.current_return_type != types.TYPE_ID_NONE and self.current_function_async) {
             self.current_return_type = self.get_promised_type(self.current_return_type)
         }
         var inferred = types.TYPE_ID_NONE
@@ -3225,8 +3400,11 @@ const Checker = struct {
                 inferred = if (@len(rets) == 0) self.ts.void_type else self.ts.get_union_type(a, rets[0..])
             }
         } else {
-            const expr_t = self.check_expression(a, f, body)
-            if (self.current_return_type != types.TYPE_ID_NONE and !tf.type_flags_has(self.ts.flags(self.current_return_type), tf.TYPE_FLAGS_VOID)) {
+            var expr_t = self.check_expression(a, f, body)
+            if (self.current_function_async) {
+                expr_t = self.get_promised_type(expr_t)
+            }
+            if (self.current_return_type != types.TYPE_ID_NONE) {
                 self.check_assignable(a, f, expr_t, self.current_return_type, body)
             }
             if (ret_node == ast.NODE_ID_NONE) {
@@ -3237,6 +3415,7 @@ const Checker = struct {
             _ = a.pop(&self.inferred_returns)
         }
         self.current_return_type = saved_ret
+        self.current_function_async = saved_async
         self.pop_scope(a)
         return inferred
     }
@@ -4093,6 +4272,16 @@ const Checker = struct {
     }
 
     fn check_signature_call(inout self: Checker, a: Allocator, f: ast.AstStore, call_node: ast.NodeId, sig_id: types.SignatureId, args: []ast.NodeId, type_arg_nodes: []ast.NodeId) types.TypeId {
+        var arg_types: Buf(types.TypeId) = .empty
+        defer a.free(arg_types)
+        for (args) |arg| {
+            a.push(&arg_types, self.check_expression(a, f, arg))
+        }
+        return self.check_signature_call_with(a, f, call_node, sig_id, args, type_arg_nodes, arg_types[0..])
+    }
+
+    // A call of sig with the arguments' types already checked.
+    fn check_signature_call_with(inout self: Checker, a: Allocator, f: ast.AstStore, call_node: ast.NodeId, sig_id: types.SignatureId, args: []ast.NodeId, type_arg_nodes: []ast.NodeId, checked_arg_types: []types.TypeId) types.TypeId {
         const sig = self.ts.signature(sig_id)
         var params: Buf(types.SignatureParam) = .empty
         defer a.free(params)
@@ -4108,11 +4297,10 @@ const Checker = struct {
         const arg_count = @len(args)
         var arg_types: Buf(types.TypeId) = .empty
         defer a.free(arg_types)
-        var i: i64 = 0
-        while (i < arg_count) {
-            a.push(&arg_types, self.check_expression(a, f, args[i]))
-            i = i + 1
+        for (checked_arg_types) |t| {
+            a.push(&arg_types, t)
         }
+        var i: i64 = 0
 
         if (@len(sig_tps) == 0 and @len(type_arg_nodes) > 0) {
             self.error_at_node(a, f, type_arg_nodes[0], dg.EXPECTED_0_TYPE_ARGUMENTS_BUT_GOT_1, [_]str{ "0", int_str_leaked(a, @len(type_arg_nodes)) }[0..])
@@ -4234,21 +4422,27 @@ const Checker = struct {
     // chooseOverload, simplified: the first signature the call is applicable
     // to (checked with its diagnostics held back), else the last one.
     fn resolve_call(inout self: Checker, a: Allocator, f: ast.AstStore, n: ast.NodeId, sigs: []types.SignatureId, args: []ast.NodeId, type_arg_nodes: []ast.NodeId) types.TypeId {
+        // The arguments are checked once, for every candidate.
+        var arg_types: Buf(types.TypeId) = .empty
+        defer a.free(arg_types)
+        for (args) |arg| {
+            a.push(&arg_types, self.check_expression(a, f, arg))
+        }
         if (@len(sigs) == 1) {
-            return self.check_signature_call(a, f, n, sigs[0], args, type_arg_nodes)
+            return self.check_signature_call_with(a, f, n, sigs[0], args, type_arg_nodes, arg_types[0..])
         }
         var i: i64 = 0
         while (i < @len(sigs)) {
             self.suppress_diags = self.suppress_diags + 1
             const before = self.suppressed_count
-            _ = self.check_signature_call(a, f, n, sigs[i], args, type_arg_nodes)
+            _ = self.check_signature_call_with(a, f, n, sigs[i], args, type_arg_nodes, arg_types[0..])
             self.suppress_diags = self.suppress_diags - 1
             if (self.suppressed_count == before) {
-                return self.check_signature_call(a, f, n, sigs[i], args, type_arg_nodes)
+                return self.check_signature_call_with(a, f, n, sigs[i], args, type_arg_nodes, arg_types[0..])
             }
             i = i + 1
         }
-        return self.check_signature_call(a, f, n, sigs[@len(sigs) - 1], args, type_arg_nodes)
+        return self.check_signature_call_with(a, f, n, sigs[@len(sigs) - 1], args, type_arg_nodes, arg_types[0..])
     }
 
     fn check_call_expression(inout self: Checker, a: Allocator, f: ast.AstStore, n: ast.NodeId) types.TypeId {
@@ -4490,6 +4684,9 @@ fn check_program(a: Allocator, f: ast.AstStore, sink symbols: sym.SymbolStore, s
         .redeclared = .empty,
         .script_files = .empty,
         .deferral_depth = 0,
+        .defer_constraint_checks = 0,
+        .pending_constraint_checks = .empty,
+        .current_function_async = false,
         .global_array_type = types.TYPE_ID_NONE,
         .global_readonly_array_type = types.TYPE_ID_NONE,
         .global_string_type = types.TYPE_ID_NONE,
@@ -4580,6 +4777,9 @@ fn check_program(a: Allocator, f: ast.AstStore, sink symbols: sym.SymbolStore, s
         a.free(old_next)
         round = round + 1
     }
+    // A declaration checked twice (hoisted, then checked) reports its errors
+    // once, as Go's checker resolves it once.
+    drop_duplicate_diagnostics(a, c.diags, &c.diag_ids)
     // Go reports these when the checker is made; the ones at a declaration
     // are that file's diagnostics, the others global ones.
     var global_ids: Buf(diag.DiagnosticId) = .empty
@@ -4608,6 +4808,7 @@ fn check_program(a: Allocator, f: ast.AstStore, sink symbols: sym.SymbolStore, s
     a.free(c.pending_globals)
     a.free(c.redeclared)
     a.free(c.script_files)
+    a.free(c.pending_constraint_checks)
     a.free(c.deferred_files)
     a.free(c.import_edges)
     return CheckResult{
@@ -4702,6 +4903,36 @@ fn check_global_type(a: Allocator, f: ast.AstStore, files: []ast.NodeId, name: s
         a.push(&ids, diag.new_diagnostic(&diags, a, r.file, loc, dg.GLOBAL_TYPE_0_MUST_HAVE_1_TYPE_PARAMETER_S, [_]str{ name, a.leak(n) }[0..]))
         a.free(n)
     }
+}
+
+// The diagnostics without those equal to an earlier one (file, range,
+// code, arguments), keeping the first.
+fn drop_duplicate_diagnostics(a: Allocator, diags: diag.DiagnosticStore, inout ids: Buf(diag.DiagnosticId)) void {
+    var seen = map.HashMap(Buf(u8), bool).init()
+    defer a.free(seen)
+    var out: Buf(diag.DiagnosticId) = .empty
+    for (ids) |d| {
+        var key: Buf(u8) = .empty
+        a.append_int(&key, @as(i64, @as(u32, diags.file(d))))
+        a.push(&key, ':')
+        a.append_int(&key, diags.pos(d))
+        a.push(&key, ':')
+        a.append_int(&key, diags.end(d))
+        a.push(&key, ':')
+        a.append_int(&key, @as(i64, diags.code(d)))
+        for (diags.message_args(d)) |arg| {
+            a.push(&key, 0)
+            a.append_str(&key, arg)
+        }
+        if (seen.get_text(key[0..]) != null) {
+            a.free(key)
+            continue
+        }
+        seen.put(a, key, true)
+        a.push(&out, d)
+    }
+    const old = @replace(&ids, out)
+    a.free(old)
 }
 
 fn contains_name(names: []str, name: str) bool {

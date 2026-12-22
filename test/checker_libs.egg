@@ -1,0 +1,137 @@
+// Programs checked with the bundled lib files (read from libs/ into
+// /libs): their program and global diagnostics, and the semantic
+// diagnostics of each file that has some (the lib files have none) and of
+// each program file. test/checker_libs.expected is what the Go code prints
+// (tools/goref.sh checker_libs).
+uses alloc
+uses fs
+uses io
+
+const ast = @import("tsegg/ast/ast_generated")
+const diag = @import("tsegg/ast/diagnostic")
+const jsnum = @import("tsegg/jsnum/jsnum")
+const jsnum_str = @import("tsegg/jsnum/string")
+const tspath = @import("tsegg/tspath/path")
+const vfs = @import("tsegg/vfs/vfs")
+const values = @import("tsegg/tsoptions/values")
+const tsconfig = @import("tsegg/tsoptions/tsconfigparsing")
+const compiler = @import("tsegg/compiler/program")
+
+fn append_number(a: Allocator, inout out: Buf(u8), n: i64) void {
+    const s = jsnum_str.to_string(a, @as(jsnum.Number, @as(f64, n)))
+    defer a.free(s)
+    a.append_str(&out, s[0..])
+}
+
+fn print_diag(a: Allocator, io: Io, kind: str, f: ast.AstStore, diags: diag.DiagnosticStore, d: diag.DiagnosticId) void {
+    const data = diags.get(d)
+    const msg = data.message.localize(a, diags.message_args(d))
+    defer a.free(msg)
+    var line: Buf(u8) = .empty
+    defer a.free(line)
+    a.append_str(&line, "  ")
+    a.append_str(&line, kind)
+    a.append_str(&line, " TS")
+    append_number(a, &line, @as(i64, data.code))
+    const file = diags.file(d)
+    if (file != 0) {
+        a.push(&line, ' ')
+        const fname = @as(str, f.source_file(file).file_name)
+        a.append_str(&line, if (@len(fname) > 6 and fname[0..6] == "/libs/") fname[6..] else fname)
+        a.push(&line, '(')
+        append_number(a, &line, diags.pos(d))
+        a.push(&line, ',')
+        append_number(a, &line, diags.end(d))
+        a.push(&line, ')')
+    }
+    a.append_str(&line, ": ")
+    a.append_str(&line, msg[0..])
+    io.print(line)
+}
+
+fn has_suffix(s: []u8, suffix: str) bool {
+    return @len(s) >= @len(suffix) and s[@len(s) - @len(suffix)..] == suffix
+}
+
+fn make_fs(a: Allocator, files: Fs) !vfs.MemFS {
+    var fs = vfs.new_mem_fs(tspath.CASE_SENSITIVE)
+    errdefer fs.free(a)
+    fs.add_file(a, "/es5/tsconfig.json", "{ \"compilerOptions\": { \"lib\": [\"es5\"], \"strict\": true, \"noEmit\": true }, \"files\": [\"a.ts\"] }")
+    fs.add_file(a, "/es5/a.ts", "const xs: number[] = [1, 2, 3];\nconst n: number = xs.length;\nconst s: string = xs.join(\",\");\nconst bad: string = xs.length;\n")
+    fs.add_file(a, "/es2015/tsconfig.json", "{ \"compilerOptions\": { \"lib\": [\"es2015\"], \"strict\": true, \"noEmit\": true }, \"files\": [\"a.ts\"] }")
+    fs.add_file(a, "/es2015/a.ts", "let x = 1;\n")
+    fs.add_file(a, "/dom/tsconfig.json", "{ \"compilerOptions\": { \"lib\": [\"es2015\", \"dom\"], \"strict\": true, \"noEmit\": true }, \"files\": [\"a.ts\"] }")
+    fs.add_file(a, "/dom/a.ts", "let x = 1;\n")
+    fs.add_file(a, "/default/tsconfig.json", "{ \"compilerOptions\": { \"strict\": true, \"noEmit\": true }, \"files\": [\"a.ts\"] }")
+    fs.add_file(a, "/default/a.ts", "let x = 1;\n")
+    fs.add_file(a, "/use/tsconfig.json", "{ \"compilerOptions\": { \"strict\": true, \"noEmit\": true }, \"files\": [\"a.ts\"] }")
+    fs.add_file(a, "/use/a.ts", "const xs = [1, 2, 3];\nconst doubled: number[] = xs.map(x => x * 2);\nconst evens = xs.filter(x => x % 2 === 0);\nconst total: number = xs.reduce((acc, x) => acc + x, 0);\nconst label: string = \"a,b\".split(\",\").join(\"-\").toUpperCase();\nconst m = new Map<string, number>();\nm.set(\"k\", 1);\nconst got: number | undefined = m.get(\"k\");\nconst set = new Set([1, 2]);\nconst has: boolean = set.has(1);\nconst keys: string[] = Object.keys({ a: 1 });\nconst text: string = JSON.stringify({ a: 1 });\nconsole.log(label, total, evens, doubled, got, has, keys, text);\nasync function load(): Promise<number> { return 1; }\nload().then(n => n.toFixed(2));\nconst bad1: string = xs.map(x => x * 2);\nconst bad2: number = \"s\".length.toString();\nconst bad3: boolean = m.size;\n")
+    const d = try files.open_dir("libs")
+    defer d.close()
+    var name: Buf(u8) = .empty
+    defer a.free(name)
+    while (try d.next(a, &name)) {
+        if (!has_suffix(name[0..], ".d.ts")) {
+            continue
+        }
+        const path = a.concat("libs/", name[0..])
+        defer a.free(path)
+        const text = try files.read(a, path[0..])
+        defer a.free(text)
+        const target = a.concat("/libs/", name[0..])
+        defer a.free(target)
+        fs.add_file(a, target[0..], text[0..])
+    }
+    return fs
+}
+
+fn run(a: Allocator, io: Io, files: Fs, config: str) !void {
+    io.print("=== ", config)
+    const fs = try make_fs(a, files)
+    const empty_store = values.new_value_store(a)
+    defer empty_store.free(a)
+    const empty_map = values.new_option_map()
+    defer empty_map.free(a)
+    const parsed = tsconfig.get_parsed_command_line_of_config_file(a, config, fs, empty_map, empty_store)
+    defer parsed.free(a)
+    const dir = tspath.get_directory_path(a, config)
+    defer a.free(dir)
+    var prog = compiler.new_program_with_libs(a, fs, parsed, a.leak(dir), "/libs")
+    defer prog.free(a)
+    const program_diags = prog.get_program_diagnostics(a)
+    defer a.free(program_diags)
+    for (program_diags) |d| {
+        print_diag(a, io, "program", prog.factory, prog.diags, d)
+    }
+    const global_diags = prog.get_global_diagnostics(a)
+    defer a.free(global_diags)
+    for (global_diags) |d| {
+        print_diag(a, io, "global", prog.factory, prog.check_diags, d)
+    }
+    var list: Buf(ast.NodeId) = .empty
+    defer a.free(list)
+    for (prog.files) |f| {
+        a.push(&list, f)
+    }
+    for (list) |file| {
+        const sem = prog.get_semantic_diagnostics(a, file)
+        defer a.free(sem)
+        const name = prog.file_name(file)
+        const is_lib = @len(name) > 6 and name[0..6] == "/libs/"
+        if (is_lib and @len(sem) == 0) {
+            continue
+        }
+        io.print("file ", if (is_lib) name[6..] else name)
+        for (sem) |d| {
+            print_diag(a, io, "semantic", prog.factory, prog.check_diags, d)
+        }
+    }
+}
+
+fn main(a: Allocator, io: Io, files: Fs) !void {
+    try run(a, io, files, "/es5/tsconfig.json")
+    try run(a, io, files, "/es2015/tsconfig.json")
+    try run(a, io, files, "/dom/tsconfig.json")
+    try run(a, io, files, "/default/tsconfig.json")
+    try run(a, io, files, "/use/tsconfig.json")
+}

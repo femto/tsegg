@@ -1,0 +1,14 @@
+=== /es5/tsconfig.json
+file /es5/a.ts
+  semantic TS2322 /es5/a.ts(99,102): Type 'number' is not assignable to type 'string'.
+=== /es2015/tsconfig.json
+file /es2015/a.ts
+=== /dom/tsconfig.json
+file /dom/a.ts
+=== /default/tsconfig.json
+file /default/a.ts
+=== /use/tsconfig.json
+file /use/a.ts
+  semantic TS2322 /use/a.ts(639,643): Type 'number[]' is not assignable to type 'string'.
+  semantic TS2322 /use/a.ts(680,684): Type 'string' is not assignable to type 'number'.
+  semantic TS2322 /use/a.ts(724,728): Type 'number' is not assignable to type 'boolean'.

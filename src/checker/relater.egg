@@ -441,7 +441,10 @@ const Relater = struct {
             return true
         }
 
-        // 3. Target is Union (including `boolean = false | true`)
+        // 3. Target is Union (including `boolean = false | true`). A type
+        // parameter that is not related to one member is related through its
+        // constraint as a whole (Go: structuredTypeRelatedTo's constraint
+        // check after unionOrIntersectionRelatedTo fails).
         if (tf.type_flags_has(tfl, tf.TYPE_FLAGS_UNION)) {
             const members = ts.union_or_intersection_types(target)
             var i: i64 = 0
@@ -450,6 +453,21 @@ const Relater = struct {
                     return true
                 }
                 i = i + 1
+            }
+            if (ts.kind(source) == types.TYPE_KIND_TYPE_PARAMETER) {
+                const tp = ts.type_params[ts.data_idx(source)]
+                if (tp.constraint != types.TYPE_ID_NONE) {
+                    return self.is_type_related_to(a, ts, tp.constraint, target, rel)
+                }
+            }
+            // An intersection is related to the union when one of its
+            // constituents is (someTypeRelatedToType).
+            if (tf.type_flags_has(sfl, tf.TYPE_FLAGS_INTERSECTION)) {
+                for (ts.union_or_intersection_types(source)) |m| {
+                    if (self.is_type_related_to(a, ts, m, target, rel)) {
+                        return true
+                    }
+                }
             }
             return false
         }
@@ -469,6 +487,14 @@ const Relater = struct {
                 return self.is_intersection_related_to_object(a, ts, members, target, rel)
             }
             return false
+        }
+
+        // 4b. Source is a deferred conditional type: related through its
+        // default constraint, the union of its branches
+        // (getDefaultConstraintOfConditionalType), when the target is not one.
+        if (ts.kind(source) == types.TYPE_KIND_CONDITIONAL and ts.kind(target) != types.TYPE_KIND_CONDITIONAL) {
+            const ct = ts.conditionals[ts.data_idx(source)]
+            return self.is_type_related_to(a, ts, ct.true_type, target, rel) and self.is_type_related_to(a, ts, ct.false_type, target, rel)
         }
 
         // 5. Source is TypeParameter -> check its constraint

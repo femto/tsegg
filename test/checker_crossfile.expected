@@ -167,3 +167,22 @@ file /r33/a.ts
 file /r34/a.ts
   semantic TS2322 /r34/a.ts(103,104): Type 'number' is not assignable to type 'string'.
   semantic TS2322 /r34/a.ts(126,127): Type 'string' is not assignable to type 'number'.
+=== /r35/tsconfig.json
+file /r35/a.ts
+  semantic TS2344 /r35/a.ts(122,123): Type 'U' does not satisfy the constraint 'string'.
+=== /r36/tsconfig.json
+file /r36/a.ts
+  semantic TS2313 /r36/a.ts(21,22): Type parameter 'T' has a circular constraint.
+  semantic TS2339 /r36/a.ts(34,35): Property 'p' does not exist on type 'T'.
+  semantic TS2313 /r36/a.ts(60,61): Type parameter 'A' has a circular constraint.
+  semantic TS2313 /r36/a.ts(73,74): Type parameter 'B' has a circular constraint.
+=== /r37/tsconfig.json
+file /r37/a.ts
+  semantic TS2322 /r37/a.ts(101,102): Type 'string' is not assignable to type 'number'.
+=== /r38/tsconfig.json
+file /r38/a.ts
+  semantic TS2322 /r38/a.ts(100,101): Type 'string' is not assignable to type 'number'.
+=== /r39/tsconfig.json
+file /r39/a.ts
+file /r39/b.ts
+  semantic TS2304 /r39/b.ts(17,24): Cannot find name 'Missing'.

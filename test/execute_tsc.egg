@@ -69,7 +69,7 @@ fn run(a: Allocator, io: Io, cwd: str, args: []str) void {
         i = i + 1
     }
     io.print(header)
-    const result = tsc.command_line(a, make_fs(a), args, cwd, false)
+    const result = tsc.command_line(a, make_fs(a), args, cwd, false, "/lib")
     defer result.free(a)
     print_text(io, result.output[0..])
     io.print("--- exit ", result.status)

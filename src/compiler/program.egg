@@ -27,6 +27,7 @@ const kind_gen = @import("../ast/kind_generated.egg")
 const scanner_util = @import("../scanner/utilities.egg")
 const dg = @import("../diagnostics/diagnostics_generated.egg")
 const mk = @import("../core/modulekind.egg")
+const st = @import("../core/scripttarget.egg")
 const resolver_mod = @import("../module/resolver.egg")
 const parser = @import("../parser/parser.egg")
 const strings = @import("../go/strings.egg")
@@ -36,6 +37,8 @@ const rp = @import("../tspath/rooted_path.egg")
 const vfs = @import("../vfs/vfs.egg")
 const tsconfig = @import("../tsoptions/tsconfigparsing.egg")
 const outputpaths = @import("outputpaths.egg")
+const enummaps = @import("../tsoptions/enummaps.egg")
+const spelling = @import("../core/spelling.egg")
 
 const Program = struct {
     options: co.CompilerOptions
@@ -43,6 +46,8 @@ const Program = struct {
     config_file: ast.NodeId // the tsconfig.json, parsed into factory, or none
     external_library_keys: Buf(Buf(u8)) // files loaded as external library imports
     emit_blocked_keys: Buf(Buf(u8)) // output files not written (hasEmitBlockingDiagnostics)
+    default_library_path: str // the bundled lib files' directory ("" for none)
+    lib_keys: Buf(Buf(u8)) // the files loaded as lib files
     resolver: resolver_mod.DefaultResolver // owns the file system
     factory: ast.AstStore
     diags: diag.DiagnosticStore
@@ -72,6 +77,7 @@ const Program = struct {
         a.free(self.file_keys)
         a.free(self.external_library_keys)
         a.free(self.emit_blocked_keys)
+        a.free(self.lib_keys)
         a.free(self.program_diagnostics)
         a.free(self.file_processing_diagnostics)
         a.free(self.pending_links)
@@ -235,6 +241,19 @@ const Program = struct {
     }
 
     fn compare_compiler_diagnostics(self: Program, a: Allocator, x: diag.DiagnosticId, y: diag.DiagnosticId) i64 {
+        // CompareDiagnostics: the file, the range, then the code and message.
+        const fx = if (self.diags.file(x) != ast.NODE_ID_NONE) self.file_name(self.diags.file(x)) else ""
+        const fy = if (self.diags.file(y) != ast.NODE_ID_NONE) self.file_name(self.diags.file(y)) else ""
+        const c = strings.compare(fx, fy)
+        if (c != 0) {
+            return c
+        }
+        if (self.diags.pos(x) != self.diags.pos(y)) {
+            return if (self.diags.pos(x) < self.diags.pos(y)) -1 else 1
+        }
+        if (self.diags.end(x) != self.diags.end(y)) {
+            return if (self.diags.end(x) < self.diags.end(y)) -1 else 1
+        }
         const cx = self.diags.code(x)
         const cy = self.diags.code(y)
         if (cx != cy) {
@@ -346,6 +365,77 @@ const Program = struct {
     // would change without an explicit rootDir (TS5011).
     fn verify_compiler_options(inout self: Program, a: Allocator) void {
         const o = self.options
+        // Removed in TS7
+        if (@len(o.base_url) != 0) {
+            var use_instead: str = ""
+            if (@len(o.config_file_path) != 0) {
+                const rel = tspath.get_relative_path_from_file(a, o.config_file_path, o.base_url, self.resolver.fs.case_sensitivity)
+                defer a.free(rel)
+                const prefixed = if (has_prefix(rel[0..], "./") or has_prefix(rel[0..], "../")) a.concat(rel[0..], "") else a.concat("./", rel[0..])
+                defer a.free(prefixed)
+                const suggestion = tspath.combine_paths(a, prefixed[0..], [_][]u8{ "*" }[0..])
+                defer a.free(suggestion)
+                var text: Buf(u8) = .empty
+                defer a.free(text)
+                a.append_str(&text, "\"paths\": {\"*\": [")
+                append_json_string(a, &text, suggestion[0..])
+                a.append_str(&text, "]}")
+                use_instead = leak_copy(a, text[0..])
+            }
+            self.create_removed_option_diagnostic(a, "baseUrl", "", use_instead)
+        }
+        if (@len(o.out_file) != 0) {
+            self.create_removed_option_diagnostic(a, "outFile", "", "")
+        }
+        if (o.target == st.SCRIPT_TARGET_ES5) {
+            self.create_removed_option_diagnostic(a, "target", "ES5", "")
+        }
+        if (o.module == mk.MODULE_KIND_AMD) {
+            self.create_removed_option_diagnostic(a, "module", "AMD", "")
+        }
+        if (o.module == mk.MODULE_KIND_SYSTEM) {
+            self.create_removed_option_diagnostic(a, "module", "System", "")
+        }
+        if (o.module == mk.MODULE_KIND_UMD) {
+            self.create_removed_option_diagnostic(a, "module", "UMD", "")
+        }
+        if (o.module_resolution == co.MODULE_RESOLUTION_KIND_CLASSIC) {
+            self.create_removed_option_diagnostic(a, "moduleResolution", "Classic", "")
+        }
+        if (o.always_strict == tristate.TS_FALSE) {
+            self.create_removed_option_diagnostic(a, "alwaysStrict", "false", "")
+        }
+        if (o.es_module_interop == tristate.TS_FALSE) {
+            self.create_removed_option_diagnostic(a, "esModuleInterop", "false", "")
+        }
+        if (o.allow_synthetic_default_imports == tristate.TS_FALSE) {
+            self.create_removed_option_diagnostic(a, "allowSyntheticDefaultImports", "false", "")
+        }
+        if (o.module_resolution == co.MODULE_RESOLUTION_KIND_NODE10) {
+            self.create_removed_option_diagnostic(a, "moduleResolution", "node10", "")
+        }
+        if (o.downlevel_iteration != tristate.TS_UNKNOWN) {
+            self.create_removed_option_diagnostic(a, "downlevelIteration", "", "")
+        }
+        const module_kind = o.get_emit_module_kind()
+        if (o.allow_importing_ts_extensions == tristate.TS_TRUE and !(o.no_emit == tristate.TS_TRUE or o.emit_declaration_only == tristate.TS_TRUE or o.rewrite_relative_import_extensions == tristate.TS_TRUE)) {
+            _ = self.create_diagnostic_for_option(a, false, "allowImportingTsExtensions", "", dg.OPTION_ALLOWIMPORTINGTSEXTENSIONS_CAN_ONLY_BE_USED_WHEN_ONE_OF_NOEMIT_EMITDECLARATIONONLY_OR_REWRITERELATIVEIMPORTEXTENSIONS_IS_SET, [_]str{ "" }[0..0])
+        }
+        const module_resolution = o.get_module_resolution_kind()
+        const supports_exports = (module_resolution >= co.MODULE_RESOLUTION_KIND_NODE16 and module_resolution <= co.MODULE_RESOLUTION_KIND_NODE_NEXT) or module_resolution == co.MODULE_RESOLUTION_KIND_BUNDLER
+        if (o.resolve_package_json_exports == tristate.TS_TRUE and !supports_exports) {
+            _ = self.create_diagnostic_for_option(a, true, "resolvePackageJsonExports", "", dg.OPTION_0_CAN_ONLY_BE_USED_WHEN_MODULERESOLUTION_IS_SET_TO_NODE16_NODENEXT_OR_BUNDLER, [_]str{ "resolvePackageJsonExports", "" }[0..])
+        }
+        if (o.resolve_package_json_imports == tristate.TS_TRUE and !supports_exports) {
+            _ = self.create_diagnostic_for_option(a, true, "resolvePackageJsonImports", "", dg.OPTION_0_CAN_ONLY_BE_USED_WHEN_MODULERESOLUTION_IS_SET_TO_NODE16_NODENEXT_OR_BUNDLER, [_]str{ "resolvePackageJsonImports", "" }[0..])
+        }
+        if (self.resolver.path_options.has_custom_conditions and !supports_exports) {
+            _ = self.create_diagnostic_for_option(a, true, "customConditions", "", dg.OPTION_0_CAN_ONLY_BE_USED_WHEN_MODULERESOLUTION_IS_SET_TO_NODE16_NODENEXT_OR_BUNDLER, [_]str{ "customConditions", "" }[0..])
+        }
+        const non_node_esm = module_kind >= mk.MODULE_KIND_ES2015 and module_kind <= mk.MODULE_KIND_ES_NEXT
+        if (module_resolution == co.MODULE_RESOLUTION_KIND_BUNDLER and !non_node_esm and module_kind != mk.MODULE_KIND_PRESERVE and module_kind != mk.MODULE_KIND_COMMON_JS) {
+            _ = self.create_diagnostic_for_option(a, false, "moduleResolution", "", dg.OPTION_0_CAN_ONLY_BE_USED_WHEN_MODULE_IS_SET_TO_PRESERVE_COMMONJS_OR_ES2015_OR_LATER, [_]str{ "bundler" }[0..])
+        }
         if (o.no_emit != tristate.TS_TRUE and o.composite != tristate.TS_TRUE and @len(o.root_dir) == 0 and @len(o.config_file_path) != 0 and
             (@len(o.out_dir) != 0 or (o.get_emit_declarations() and @len(o.declaration_dir) != 0) or @len(o.out_file) != 0)) {
             const dir = self.common_source_directory(a)
@@ -446,6 +536,18 @@ const Program = struct {
             }
         }
         return false
+    }
+
+    // createRemovedOptionDiagnostic
+    fn create_removed_option_diagnostic(inout self: Program, a: Allocator, name: str, value: str, use_instead: str) void {
+        const d = if (@len(value) == 0)
+            self.create_diagnostic_for_option(a, true, name, "", dg.OPTION_0_HAS_BEEN_REMOVED_PLEASE_REMOVE_IT_FROM_YOUR_CONFIGURATION, [_]str{ name }[0..])
+        else
+            self.create_diagnostic_for_option(a, false, name, "", dg.OPTION_0_1_HAS_BEEN_REMOVED_PLEASE_REMOVE_IT_FROM_YOUR_CONFIGURATION, [_]str{ name, value }[0..])
+        if (@len(use_instead) != 0) {
+            const chain = diag.new_compiler_diagnostic(&self.diags, a, dg.USE_0_INSTEAD, [_]str{ use_instead }[0..])
+            _ = self.diags.add_message_chain(a, d, chain)
+        }
     }
 
     // createDiagnosticForOption: at the option's key (or value) in the
@@ -644,6 +746,104 @@ const Program = struct {
         }
     }
 
+    // A lib file (pathForLibFile, without libReplacement), loaded as a root task.
+    fn process_lib_file(inout self: Program, a: Allocator, name: str) void {
+        if (@len(self.default_library_path) == 0) {
+            return
+        }
+        const joined = tspath.combine_paths(a, self.default_library_path, [_][]u8{ name }[0..])
+        defer a.free(joined)
+        const path = leak_copy(a, joined[0..])
+        const key = self.resolver.fs.canonical_key(a, path)
+        if (!contains_key(self.lib_keys[0..], key[0..])) {
+            a.push(&self.lib_keys, key)
+        } else {
+            a.free(key)
+        }
+        self.process_file(a, path)
+    }
+
+    // processingDiagnosticKindUnknownReference for a lib reference directive.
+    fn unknown_lib_reference(inout self: Program, a: Allocator, file: ast.NodeId, ref: hand.FileReference) void {
+        const lower = tspath.to_file_name_lower_case(a, ref.file_name)
+        defer a.free(lower)
+        const unqualified = unqualified_lib_name(lower[0..])
+        const names = enummaps.libs(a)
+        defer a.free(names)
+        const shown = leak_copy(a, unqualified)
+        const suggestion = spelling.get_spelling_suggestion_for_strings(a, shown, names[0..])
+        if (@len(suggestion) != 0) {
+            self.reference_error(a, file, ref, dg.CANNOT_FIND_LIB_DEFINITION_FOR_0_DID_YOU_MEAN_1, [_]str{ shown, suggestion }[0..])
+        } else {
+            self.reference_error(a, file, ref, dg.CANNOT_FIND_LIB_DEFINITION_FOR_0, [_]str{ shown }[0..])
+        }
+    }
+
+    fn is_lib_file(self: Program, a: Allocator, file: ast.NodeId) bool {
+        const key = self.resolver.fs.canonical_key(a, self.file_name(file))
+        defer a.free(key)
+        return contains_key(self.lib_keys[0..], key[0..])
+    }
+
+    // getProcessedFiles: the lib files first, stable-sorted by
+    // getDefaultLibFilePriority, then the others, each in load order.
+    fn sort_libs_first(inout self: Program, a: Allocator) void {
+        var libs: Buf(ast.NodeId) = .empty
+        defer a.free(libs)
+        var others: Buf(ast.NodeId) = .empty
+        defer a.free(others)
+        for (self.files) |f| {
+            if (self.is_lib_file(a, f)) {
+                a.push(&libs, f)
+            } else {
+                a.push(&others, f)
+            }
+        }
+        var k: i64 = 1
+        while (k < @len(libs)) {
+            var m = k
+            while (m > 0 and self.default_lib_file_priority(a, libs[m - 1]) > self.default_lib_file_priority(a, libs[m])) {
+                @swap(&libs, m - 1, m)
+                m = m - 1
+            }
+            k = k + 1
+        }
+        var all: Buf(ast.NodeId) = .empty
+        for (libs) |f| {
+            a.push(&all, f)
+        }
+        for (others) |f| {
+            a.push(&all, f)
+        }
+        const old = @replace(&self.files, all)
+        a.free(old)
+    }
+
+    // getDefaultLibFilePriority
+    fn default_lib_file_priority(self: Program, a: Allocator, file: ast.NodeId) i64 {
+        const names = enummaps.libs(a)
+        defer a.free(names)
+        const name = self.file_name(file)
+        const dir = tspath.get_directory_path(a, name)
+        defer a.free(dir)
+        if (@len(self.default_library_path) != 0 and tspath.compare_paths(a, dir[0..], self.default_library_path, self.resolver.fs.case_sensitivity) == 0) {
+            const base = tspath.get_base_file_name(a, name)
+            defer a.free(base)
+            if (base[0..] == "lib.d.ts" or base[0..] == "lib.es6.d.ts") {
+                return 0
+            }
+            const lib = unqualified_lib_name(base[0..])
+            var i: i64 = 0
+            while (i < @len(names)) {
+                if (names[i] == lib) {
+                    return i + 1
+                }
+                i = i + 1
+            }
+        }
+        return @len(names) + 2
+    }
+
     // A parse task: parses file_name (once), loads what it references and
     // imports, then adds it to the program after them.
     fn process_file(inout self: Program, a: Allocator, file_name: str) void {
@@ -694,6 +894,25 @@ const Program = struct {
                     continue
                 }
                 self.process_file(a, resolved)
+            }
+        }
+        // `/// <reference lib="..." />`
+        if (self.options.no_lib != tristate.TS_TRUE) {
+            var lib_refs: Buf(hand.FileReference) = .empty
+            defer a.free(lib_refs)
+            const lspan = self.factory.source_file(file).lib_reference_directives
+            var li = @as(i64, lspan.start)
+            while (li < @as(i64, lspan.start + lspan.count)) {
+                a.push(&lib_refs, self.factory.file_references[li])
+                li = li + 1
+            }
+            for (lib_refs) |ref| {
+                const name = enummaps.get_lib_file_name(a, ref.file_name)
+                if (@len(name) != 0) {
+                    self.process_lib_file(a, name)
+                } else {
+                    self.unknown_lib_reference(a, file, ref)
+                }
             }
         }
         // Imports and module augmentations are resolved even with noResolve,
@@ -781,6 +1000,12 @@ fn is_network_path(path: []u8) bool {
 
 // NewProgram over a parsed config: loads its root files, then binds every file.
 fn new_program(a: Allocator, sink fs: vfs.MemFS, config: tsconfig.ParsedConfig, current_directory: str) Program {
+    return new_program_with_libs(a, fs, config, current_directory, "")
+}
+
+// NewProgram with the host's DefaultLibraryPath, where the lib files are
+// ("" loads none, as noLib).
+fn new_program_with_libs(a: Allocator, sink fs: vfs.MemFS, config: tsconfig.ParsedConfig, current_directory: str, default_library_path: str) Program {
     const path_options = config.path_options.clone(a)
     var p = Program{
         .options = config.options,
@@ -788,6 +1013,8 @@ fn new_program(a: Allocator, sink fs: vfs.MemFS, config: tsconfig.ParsedConfig, 
         .config_file = ast.NODE_ID_NONE,
         .external_library_keys = .empty,
         .emit_blocked_keys = .empty,
+        .default_library_path = default_library_path,
+        .lib_keys = .empty,
         .resolver = resolver_mod.new_resolver(a, fs, current_directory, config.options, path_options, "", "", [_]str{ "" }[0..0]),
         .factory = ast.new_ast_store(a),
         .diags = diag.new_diagnostic_store(a),
@@ -810,6 +1037,20 @@ fn new_program(a: Allocator, sink fs: vfs.MemFS, config: tsconfig.ParsedConfig, 
             p.process_file(a, resolved)
         }
     }
+    // The default lib for the target, or those of the lib option.
+    if (@len(config.file_names) > 0 and p.options.no_lib != tristate.TS_TRUE) {
+        if (!config.path_options.has_lib) {
+            p.process_lib_file(a, enummaps.get_default_lib_file_name(p.options))
+        } else {
+            for (config.path_options.lib) |lib| {
+                const name = enummaps.get_lib_file_name(a, lib[0..])
+                if (@len(name) != 0) {
+                    p.process_lib_file(a, name)
+                }
+            }
+        }
+    }
+    p.sort_libs_first(a)
     // BindSourceFiles
     var files: Buf(ast.NodeId) = .empty
     defer a.free(files)
@@ -905,6 +1146,51 @@ fn same_component(a: Allocator, x: []u8, y: []u8, cs: tspath.CaseSensitivity) bo
     const ly = tspath.to_file_name_lower_case(a, y)
     defer a.free(ly)
     return strings.compare(lx[0..], ly[0..]) == 0
+}
+
+fn has_prefix(s: []u8, prefix: str) bool {
+    return @len(s) >= @len(prefix) and s[0..@len(prefix)] == prefix
+}
+
+// json.Marshal of a string: quoted, with Go's escapes (<, > and & too).
+fn append_json_string(a: Allocator, inout out: Buf(u8), s: []u8) void {
+    const hex = "0123456789abcdef"
+    a.push(&out, '"')
+    for (s) |c| {
+        if (c == '"' or c == '\\') {
+            a.push(&out, '\\')
+            a.push(&out, c)
+        } else if (c == '\n') {
+            a.append_str(&out, "\\n")
+        } else if (c == '\r') {
+            a.append_str(&out, "\\r")
+        } else if (c == '\t') {
+            a.append_str(&out, "\\t")
+        } else if (c < 0x20 or c == '<' or c == '>' or c == '&') {
+            a.append_str(&out, "\\u00")
+            a.push(&out, hex[@as(i64, c >> 4)])
+            a.push(&out, hex[@as(i64, c & 15)])
+        } else {
+            a.push(&out, c)
+        }
+    }
+    a.push(&out, '"')
+}
+
+// A lib file name without "lib." and ".d.ts".
+fn unqualified_lib_name(name: []u8) []u8 from name {
+    const start: i64 = if (@len(name) >= 4 and name[0..4] == "lib.") 4 else 0
+    const end: i64 = if (@len(name) - start >= 5 and name[@len(name) - 5..] == ".d.ts") @len(name) - 5 else @len(name)
+    return name[start..end]
+}
+
+fn contains_key(keys: []Buf(u8), key: []u8) bool {
+    for (keys) |k| {
+        if (strings.compare(k[0..], key) == 0) {
+            return true
+        }
+    }
+    return false
 }
 
 fn config_text_range() core_text.TextRange {

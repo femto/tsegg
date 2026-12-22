@@ -1939,6 +1939,50 @@ const Checker = struct {
         }
     }
 
+    // The members a base type gives an interface that extends it: an
+    // object type's, or those of an intersection's object types.
+    fn collect_base_members(inout self: Checker, a: Allocator, base_t: types.TypeId, inout props: Buf(types.PropertyInfo), inout calls: Buf(types.SignatureId), inout ctors: Buf(types.SignatureId), inout indexes: Buf(types.IndexInfo)) void {
+        if (base_t == types.TYPE_ID_NONE) {
+            return
+        }
+        const k = self.ts.kind(base_t)
+        if (k == types.TYPE_KIND_INTERSECTION) {
+            var parts: Buf(types.TypeId) = .empty
+            defer a.free(parts)
+            for (self.ts.union_or_intersection_types(base_t)) |t| {
+                a.push(&parts, t)
+            }
+            for (parts) |t| {
+                self.collect_base_members(a, t, &props, &calls, &ctors, &indexes)
+            }
+            return
+        }
+        if (k != types.TYPE_KIND_OBJECT) {
+            return
+        }
+        const bo = self.ts.objects[self.ts.data_idx(base_t)]
+        for (self.ts.props_of(bo.props)) |bp| {
+            var seen = false
+            for (props) |p| {
+                if (p.name == bp.name) {
+                    seen = true
+                }
+            }
+            if (!seen) {
+                a.push(&props, bp)
+            }
+        }
+        for (self.ts.sig_ids_of(bo.call_sigs)) |sig| {
+            a.push(&calls, sig)
+        }
+        for (self.ts.sig_ids_of(bo.construct_sigs)) |sig| {
+            a.push(&ctors, sig)
+        }
+        for (self.ts.index_infos_of(bo.index_infos)) |ii| {
+            a.push(&indexes, ii)
+        }
+    }
+
     fn build_interface_type(inout self: Checker, a: Allocator, f: ast.AstStore, n: ast.NodeId) types.TypeId {
         const id = f.interface_declaration(n)
         const name = f.identifier(id.name).text
@@ -1955,7 +1999,17 @@ const Checker = struct {
         var index_infos: Buf(types.IndexInfo) = .empty
         defer a.free(index_infos)
 
-        // Inherit members from `extends` clauses
+        // The members of the `extends` clauses' types, kept apart: the
+        // interface's own members come first and an own property hides an
+        // inherited one of the same name.
+        var base_props: Buf(types.PropertyInfo) = .empty
+        defer a.free(base_props)
+        var base_calls: Buf(types.SignatureId) = .empty
+        defer a.free(base_calls)
+        var base_ctors: Buf(types.SignatureId) = .empty
+        defer a.free(base_ctors)
+        var base_indexes: Buf(types.IndexInfo) = .empty
+        defer a.free(base_indexes)
         const hclauses = f.node_list_nodes(id.heritage_clauses)
         var hi: i64 = 0
         while (hi < @len(hclauses)) {
@@ -1964,19 +2018,19 @@ const Checker = struct {
                 const htypes = f.node_list_nodes(hc.types)
                 var hj: i64 = 0
                 while (hj < @len(htypes)) {
-                    const ewta = f.expression_with_type_arguments(htypes[hj])
-                    if (ewta.expression != ast.NODE_ID_NONE and f.kind(ewta.expression) == kind_gen.KIND_IDENTIFIER) {
-                        const base_t = self.lookup_type(a, f, f.identifier(ewta.expression).text)
-                        if (base_t != types.TYPE_ID_NONE and self.ts.kind(base_t) == types.TYPE_KIND_OBJECT) {
-                            const bo = self.ts.objects[self.ts.data_idx(base_t)]
-                            const bp = self.ts.props_of(bo.props)
-                            var k: i64 = 0
-                            while (k < @len(bp)) {
-                                a.push(&props, bp[k])
-                                k = k + 1
-                            }
+                    // An interface's extends clause holds type references
+                    // (parseTypeHeritageClauseElement), or an expression with
+                    // type arguments when it is not an entity name.
+                    var base_t = types.TYPE_ID_NONE
+                    if (f.kind(htypes[hj]) == kind_gen.KIND_TYPE_REFERENCE) {
+                        base_t = self.get_type_from_type_node(a, f, htypes[hj])
+                    } else if (f.kind(htypes[hj]) == kind_gen.KIND_EXPRESSION_WITH_TYPE_ARGUMENTS) {
+                        const ewta = f.expression_with_type_arguments(htypes[hj])
+                        if (ewta.expression != ast.NODE_ID_NONE and f.kind(ewta.expression) == kind_gen.KIND_IDENTIFIER) {
+                            base_t = self.lookup_type(a, f, f.identifier(ewta.expression).text)
                         }
                     }
+                    self.collect_base_members(a, base_t, &base_props, &base_calls, &base_ctors, &base_indexes)
                     hj = hj + 1
                 }
             }
@@ -1985,6 +2039,30 @@ const Checker = struct {
 
         const members = f.node_list_nodes(id.members)
         self.collect_type_members(a, f, members, &props, &call_sigs, &ctor_sigs, &index_infos)
+        const own_count = @len(props)
+        for (base_props) |bp| {
+            var declared = false
+            var k: i64 = 0
+            while (k < own_count) {
+                if (props[k].name == bp.name) {
+                    declared = true
+                    break
+                }
+                k = k + 1
+            }
+            if (!declared) {
+                a.push(&props, bp)
+            }
+        }
+        for (base_calls) |sig| {
+            a.push(&call_sigs, sig)
+        }
+        for (base_ctors) |sig| {
+            a.push(&ctor_sigs, sig)
+        }
+        for (base_indexes) |ii| {
+            a.push(&index_infos, ii)
+        }
         self.pop_scope(a)
 
         return self.ts.new_object_type(

@@ -1,0 +1,145 @@
+// compiler.NewProgram with the bundled lib files (read from the libs
+// directory into /libs, as Go's noembed build reads them from a
+// directory): each program's files in order, its program diagnostics and
+// each file's include-processor diagnostics. test/compiler_libs.expected
+// is what the Go code prints (tools/goref.sh compiler_libs).
+uses alloc
+uses fs
+uses io
+
+const ast = @import("tsegg/ast/ast_generated")
+const diag = @import("tsegg/ast/diagnostic")
+const jsnum = @import("tsegg/jsnum/jsnum")
+const jsnum_str = @import("tsegg/jsnum/string")
+const tspath = @import("tsegg/tspath/path")
+const vfs = @import("tsegg/vfs/vfs")
+const values = @import("tsegg/tsoptions/values")
+const tsconfig = @import("tsegg/tsoptions/tsconfigparsing")
+const compiler = @import("tsegg/compiler/program")
+
+fn append_number(a: Allocator, inout out: Buf(u8), n: i64) void {
+    const s = jsnum_str.to_string(a, @as(jsnum.Number, @as(f64, n)))
+    defer a.free(s)
+    a.append_str(&out, s[0..])
+}
+
+fn print_diag(a: Allocator, io: Io, kind: str, f: ast.AstStore, diags: diag.DiagnosticStore, d: diag.DiagnosticId) void {
+    const data = diags.get(d)
+    const msg = data.message.localize(a, diags.message_args(d))
+    defer a.free(msg)
+    var line: Buf(u8) = .empty
+    defer a.free(line)
+    a.append_str(&line, "  ")
+    a.append_str(&line, kind)
+    a.append_str(&line, " TS")
+    append_number(a, &line, @as(i64, data.code))
+    const file = diags.file(d)
+    if (file != 0) {
+        a.push(&line, ' ')
+        a.append_str(&line, @as(str, f.source_file(file).file_name))
+        a.push(&line, '(')
+        append_number(a, &line, diags.pos(d))
+        a.push(&line, ',')
+        append_number(a, &line, diags.end(d))
+        a.push(&line, ')')
+    }
+    a.append_str(&line, ": ")
+    a.append_str(&line, msg[0..])
+    io.print(line)
+}
+
+fn has_suffix(s: []u8, suffix: str) bool {
+    return @len(s) >= @len(suffix) and s[@len(s) - @len(suffix)..] == suffix
+}
+
+fn make_fs(a: Allocator, files: Fs) !vfs.MemFS {
+    var fs = vfs.new_mem_fs(tspath.CASE_SENSITIVE)
+    errdefer fs.free(a)
+    fs.add_file(a, "/a/tsconfig.json", "{ \"files\": [\"a.ts\"] }")
+    fs.add_file(a, "/a/a.ts", "let a = 1;\n")
+    fs.add_file(a, "/b/tsconfig.json", "{ \"compilerOptions\": { \"target\": \"es5\" }, \"files\": [\"b.ts\"] }")
+    fs.add_file(a, "/b/b.ts", "let b = 1;\n")
+    fs.add_file(a, "/c/tsconfig.json", "{ \"compilerOptions\": { \"lib\": [\"es2015\", \"DOM\"] }, \"files\": [\"c.ts\"] }")
+    fs.add_file(a, "/c/c.ts", "let c = 1;\n")
+    fs.add_file(a, "/d/tsconfig.json", "{ \"compilerOptions\": { \"lib\": [\"es5\"] }, \"files\": [\"d.ts\"] }")
+    fs.add_file(a, "/d/d.ts", "/// <reference lib=\"es2017.string\" />\n/// <reference lib=\"ES2015.Promise\" />\n/// <reference lib=\"nope\" />\n/// <reference lib=\"es2015.colection\" />\nlet d = 1;\n")
+    fs.add_file(a, "/e/tsconfig.json", "{ \"compilerOptions\": { \"noLib\": true }, \"files\": [\"e.ts\"] }")
+    fs.add_file(a, "/e/e.ts", "/// <reference lib=\"es5\" />\nlet e = 1;\n")
+    fs.add_file(a, "/f/tsconfig.json", "{ \"compilerOptions\": { \"target\": \"es2017\", \"lib\": [] }, \"files\": [\"f.ts\"] }")
+    fs.add_file(a, "/f/f.ts", "let f = 1;\n")
+    fs.add_file(a, "/g/tsconfig.json", "{ \"compilerOptions\": { \"noLib\": true, \"baseUrl\": \"./src\", \"module\": \"amd\", \"downlevelIteration\": false }, \"files\": [\"g.ts\"] }")
+    fs.add_file(a, "/g/g.ts", "let g = 1;\n")
+    fs.add_file(a, "/h/tsconfig.json", "{ \"compilerOptions\": { \"lib\": [\"es2015.core\"] }, \"files\": [\"h.ts\"] }")
+    fs.add_file(a, "/h/h.ts", "/// <reference lib=\"es2017.string\" />\nlet h = 1;\n")
+    fs.add_file(a, "/partial/lib.es5.d.ts", "interface Array<T> {}\n")
+    const d = try files.open_dir("libs")
+    defer d.close()
+    var name: Buf(u8) = .empty
+    defer a.free(name)
+    while (try d.next(a, &name)) {
+        if (!has_suffix(name[0..], ".d.ts")) {
+            continue
+        }
+        const path = a.concat("libs/", name[0..])
+        defer a.free(path)
+        const text = try files.read(a, path[0..])
+        defer a.free(text)
+        const target = a.concat("/libs/", name[0..])
+        defer a.free(target)
+        fs.add_file(a, target[0..], text[0..])
+    }
+    return fs
+}
+
+fn run(a: Allocator, io: Io, files: Fs, config: str) !void {
+    io.print("=== ", config)
+    const fs = try make_fs(a, files)
+    const empty_store = values.new_value_store(a)
+    defer empty_store.free(a)
+    const empty_map = values.new_option_map()
+    defer empty_map.free(a)
+    const parsed = tsconfig.get_parsed_command_line_of_config_file(a, config, fs, empty_map, empty_store)
+    defer parsed.free(a)
+    const dir = tspath.get_directory_path(a, config)
+    defer a.free(dir)
+    // /h's lib directory has none of the files it asks for.
+    const lib_path = if (config == "/h/tsconfig.json") "/partial" else "/libs"
+    const prog = compiler.new_program_with_libs(a, fs, parsed, a.leak(dir), lib_path)
+    defer prog.free(a)
+    const program_diags = prog.get_program_diagnostics(a)
+    defer a.free(program_diags)
+    for (program_diags) |d| {
+        print_diag(a, io, "program", prog.factory, prog.diags, d)
+    }
+    var list: Buf(ast.NodeId) = .empty
+    defer a.free(list)
+    for (prog.files) |f| {
+        a.push(&list, f)
+    }
+    for (list) |file| {
+        const name = prog.file_name(file)
+        if (@len(name) > 6 and name[0..6] == "/libs/") {
+            io.print("lib ", name[6..])
+        } else if (@len(name) > 9 and name[0..9] == "/partial/") {
+            io.print("partial ", name[9..])
+        } else {
+            io.print("file ", name)
+        }
+        const inc = prog.get_include_processor_diagnostics(a, file)
+        defer a.free(inc)
+        for (inc) |d| {
+            print_diag(a, io, "include", prog.factory, prog.diags, d)
+        }
+    }
+}
+
+fn main(a: Allocator, io: Io, files: Fs) !void {
+    try run(a, io, files, "/a/tsconfig.json")
+    try run(a, io, files, "/b/tsconfig.json")
+    try run(a, io, files, "/c/tsconfig.json")
+    try run(a, io, files, "/d/tsconfig.json")
+    try run(a, io, files, "/e/tsconfig.json")
+    try run(a, io, files, "/f/tsconfig.json")
+    try run(a, io, files, "/g/tsconfig.json")
+    try run(a, io, files, "/h/tsconfig.json")
+}

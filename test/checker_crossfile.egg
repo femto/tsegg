@@ -156,6 +156,14 @@ fn make_fs(a: Allocator) vfs.MemFS {
     fs.add_file(a, "/r30/a.ts", "export { x } from \"./b\";\nexport const fromA = 1;\n")
     fs.add_file(a, "/r30/b.ts", "import { fromA } from \"./a\";\nexport const x = fromA;\n")
     fs.add_file(a, "/r30/c.ts", "import { x } from \"./a\";\nconst s: string = x;\n")
+    fs.add_file(a, "/r31/tsconfig.json", "{ \"compilerOptions\": { \"noLib\": true, \"strict\": true, \"noEmit\": true }, \"files\": [\"a.ts\"] }")
+    fs.add_file(a, "/r31/a.ts", "interface F { a: number }\ninterface G<T> { g: T }\ninterface C extends F, G<string> { b: string }\ndeclare const c: C;\nconst n: string = c.a;\nconst s: number = c.g;\n")
+    fs.add_file(a, "/r32/tsconfig.json", "{ \"compilerOptions\": { \"noLib\": true, \"strict\": true, \"noEmit\": true }, \"files\": [\"a.ts\"] }")
+    fs.add_file(a, "/r32/a.ts", "interface B { x: string | number }\ninterface D extends B { x: string }\ndeclare const d: D;\nconst s: string = d.x;\n")
+    fs.add_file(a, "/r33/tsconfig.json", "{ \"compilerOptions\": { \"noLib\": true, \"strict\": true, \"noEmit\": true }, \"files\": [\"a.ts\"] }")
+    fs.add_file(a, "/r33/a.ts", "interface B<T> { (n: number): T; new (s: string): T; [k: string]: T }\ninterface D extends B<string> {}\ndeclare const d: D;\nconst a: number = d(1);\nconst b: number = new d(\"x\");\nconst c: number = d[\"k\"];\n")
+    fs.add_file(a, "/r34/tsconfig.json", "{ \"compilerOptions\": { \"noLib\": true, \"strict\": true, \"noEmit\": true }, \"files\": [\"a.ts\"] }")
+    fs.add_file(a, "/r34/a.ts", "type P = { a: number } & { b: string };\ninterface D extends P { c: boolean }\ndeclare const d: D;\nconst x: string = d.a;\nconst y: number = d.b;\n")
     return fs
 }
 
@@ -237,4 +245,8 @@ fn main(a: Allocator, io: Io) void {
     run(a, io, "/r28/tsconfig.json")
     run(a, io, "/r29/tsconfig.json")
     run(a, io, "/r30/tsconfig.json")
+    run(a, io, "/r31/tsconfig.json")
+    run(a, io, "/r32/tsconfig.json")
+    run(a, io, "/r33/tsconfig.json")
+    run(a, io, "/r34/tsconfig.json")
 }

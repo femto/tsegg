@@ -1,0 +1,46 @@
+// Port of tsc/internal/tsoptions/enummaps.go (so far: the lib names).
+uses alloc
+
+const co = @import("../core/compileroptions.egg")
+const decls = @import("declarations_generated.egg")
+const tspath = @import("../tspath/path.egg")
+
+// Libs: the lib names, in the order of the lib map.
+fn libs(a: Allocator) Buf(str) {
+    var out: Buf(str) = .empty
+    for (decls.ENUM_ENTRIES) |e| {
+        if (e.option == "lib") {
+            a.push(&out, e.key)
+        }
+    }
+    return out
+}
+
+// GetLibFileName: the file of a lib name or lib file name (any case), or ""
+// when it is neither.
+fn get_lib_file_name(a: Allocator, lib_name: []u8) str {
+    const lower = tspath.to_file_name_lower_case(a, lib_name)
+    defer a.free(lower)
+    for (decls.ENUM_ENTRIES) |e| {
+        if (e.option == "lib" and e.file == lower[0..]) {
+            return e.file
+        }
+    }
+    for (decls.ENUM_ENTRIES) |e| {
+        if (e.option == "lib" and e.key == lower[0..]) {
+            return e.file
+        }
+    }
+    return ""
+}
+
+// GetDefaultLibFileName: the lib of the emit target.
+fn get_default_lib_file_name(options: co.CompilerOptions) str {
+    const target = @as(i32, options.get_emit_script_target())
+    for (decls.TARGET_TO_LIB) |e| {
+        if (e.value == target) {
+            return e.file
+        }
+    }
+    return "lib.d.ts"
+}

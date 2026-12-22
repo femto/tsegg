@@ -365,8 +365,9 @@ fn done(sink output: Buf(u8), status: i64) CommandLineResult {
 
 // execute.CommandLine without --build: tsc over fs with these arguments,
 // from current_directory. is_tty is whether the writer is a terminal
-// (output is --pretty by default then).
-fn command_line(a: Allocator, sink fs: vfs.MemFS, args: []str, current_directory: str, is_tty: bool) CommandLineResult {
+// (output is --pretty by default then); default_library_path is the
+// system's DefaultLibraryPath, where the lib files are.
+fn command_line(a: Allocator, sink fs: vfs.MemFS, args: []str, current_directory: str, is_tty: bool, default_library_path: str) CommandLineResult {
     var out: Buf(u8) = .empty
     var cl = clp.parse_command_line(a, args, fs, current_directory)
     defer cl.free(a)
@@ -459,9 +460,9 @@ fn command_line(a: Allocator, sink fs: vfs.MemFS, args: []str, current_directory
             fs.free(a)
             return done(out, EXIT_STATUS_DIAGNOSTICS_PRESENT_OUTPUTS_GENERATED)
         }
-        return perform_compilation(a, out, fs, parsed, current_directory, is_tty, format)
+        return perform_compilation(a, out, fs, parsed, current_directory, is_tty, format, default_library_path)
     }
-    return perform_compilation(a, out, fs, config_from_command_line(a, cl), current_directory, is_tty, format)
+    return perform_compilation(a, out, fs, config_from_command_line(a, cl), current_directory, is_tty, format, default_library_path)
 }
 
 // The command line as the program's config (Go compiles the
@@ -512,7 +513,7 @@ fn find_config_file(a: Allocator, fs: vfs.MemFS, search_path: str, config_name: 
 }
 
 // performCompilation and EmitFilesAndReportErrors.
-fn perform_compilation(a: Allocator, sink output: Buf(u8), sink fs: vfs.MemFS, sink config: tsconfig.ParsedConfig, current_directory: str, is_tty: bool, format: dw.FormattingOptions) CommandLineResult {
+fn perform_compilation(a: Allocator, sink output: Buf(u8), sink fs: vfs.MemFS, sink config: tsconfig.ParsedConfig, current_directory: str, is_tty: bool, format: dw.FormattingOptions, default_library_path: str) CommandLineResult {
     var out = output
     const options = config.options
     const r = new_reporter(options, is_tty, format)
@@ -540,7 +541,7 @@ fn perform_compilation(a: Allocator, sink output: Buf(u8), sink fs: vfs.MemFS, s
         report.add(a, DIAGNOSTIC_SOURCE_CONFIG, config.diags, e)
     }
     const config_len = @len(report.ids)
-    var prog = program.new_program(a, fs, config, current_directory)
+    var prog = program.new_program_with_libs(a, fs, config, current_directory, default_library_path)
     defer prog.free(a)
     config.free(a)
     for (prog.files) |f| {

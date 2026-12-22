@@ -1964,10 +1964,20 @@ const Checker = struct {
                 const htypes = f.node_list_nodes(hc.types)
                 var hj: i64 = 0
                 while (hj < @len(htypes)) {
-                    const ewta = f.expression_with_type_arguments(htypes[hj])
-                    if (ewta.expression != ast.NODE_ID_NONE and f.kind(ewta.expression) == kind_gen.KIND_IDENTIFIER) {
-                        const base_t = self.lookup_type(a, f, f.identifier(ewta.expression).text)
-                        if (base_t != types.TYPE_ID_NONE and self.ts.kind(base_t) == types.TYPE_KIND_OBJECT) {
+                    // An interface's extends clause holds type references
+                    // (parseTypeHeritageClauseElement), or an expression with
+                    // type arguments when it is not an entity name.
+                    var base_t = types.TYPE_ID_NONE
+                    if (f.kind(htypes[hj]) == kind_gen.KIND_TYPE_REFERENCE) {
+                        base_t = self.get_type_from_type_node(a, f, htypes[hj])
+                    } else if (f.kind(htypes[hj]) == kind_gen.KIND_EXPRESSION_WITH_TYPE_ARGUMENTS) {
+                        const ewta = f.expression_with_type_arguments(htypes[hj])
+                        if (ewta.expression != ast.NODE_ID_NONE and f.kind(ewta.expression) == kind_gen.KIND_IDENTIFIER) {
+                            base_t = self.lookup_type(a, f, f.identifier(ewta.expression).text)
+                        }
+                    }
+                    if (base_t != types.TYPE_ID_NONE) {
+                        if (self.ts.kind(base_t) == types.TYPE_KIND_OBJECT) {
                             const bo = self.ts.objects[self.ts.data_idx(base_t)]
                             const bp = self.ts.props_of(bo.props)
                             var k: i64 = 0

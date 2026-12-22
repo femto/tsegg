@@ -293,6 +293,73 @@ fn load(a: Allocator, files: Fs, inout mem: vfs.MemFS, root: []u8, file_names: [
     }
 }
 
+// The bundled lib files' directory (Go's noembed libPath): beside the
+// executable, or the repository's libs for build/tsegg; TSEGG_LIBS
+// overrides it. "" when there is none.
+fn lib_path(a: Allocator, files: Fs, argv: Args) str {
+    if (argv.env("TSEGG_LIBS")) |dir| {
+        const real = files.real_path(a, dir) catch {
+            return ""
+        }
+        defer a.free(real)
+        return a.leak(real)
+    }
+    const exe = argv.get(0)
+    var exe_path: Buf(u8) = .empty
+    defer a.free(exe_path)
+    if (has_slash(exe)) {
+        a.append_str(&exe_path, exe)
+    } else if (argv.env("PATH")) |path| {
+        // the executable found through PATH
+        var start: i64 = 0
+        var k: i64 = 0
+        while (k <= @len(path)) {
+            if (k == @len(path) or path[k] == ':') {
+                const candidate = join(a, path[start..k], exe)
+                if (@len(exe_path) == 0 and file_exists(files, candidate[0..])) {
+                    a.append_str(&exe_path, candidate[0..])
+                }
+                a.free(candidate)
+                start = k + 1
+            }
+            k = k + 1
+        }
+    }
+    if (@len(exe_path) == 0) {
+        return ""
+    }
+    const real = files.real_path(a, exe_path[0..]) catch {
+        return ""
+    }
+    defer a.free(real)
+    const dir = tspath.get_directory_path(a, real[0..])
+    defer a.free(dir)
+    const beside = join(a, dir[0..], "lib.d.ts")
+    defer a.free(beside)
+    if (file_exists(files, beside[0..])) {
+        return a.leak(dir)
+    }
+    const parent = tspath.get_directory_path(a, dir[0..])
+    defer a.free(parent)
+    const repo_libs = join(a, parent[0..], "libs")
+    defer a.free(repo_libs)
+    const repo_lib = join(a, repo_libs[0..], "lib.d.ts")
+    defer a.free(repo_lib)
+    if (file_exists(files, repo_lib[0..])) {
+        return a.leak(repo_libs)
+    }
+    return ""
+}
+
+fn has_slash(s: []u8) bool {
+    for (s) |c| {
+        if (c == '/') {
+            return true
+        }
+    }
+    return false
+}
+
 fn run(io: Io, files: Fs, argv: Args, a: Allocator) !i64 {
     const real = try files.real_path(a, ".")
     defer a.free(real)
@@ -321,7 +388,11 @@ fn run(io: Io, files: Fs, argv: Args, a: Allocator) !i64 {
             return e
         }
     }
-    const result = tsc.command_line(a, mem, args[0..], cwd, is_pretty(argv))
+    const libs = lib_path(a, files, argv)
+    if (!arguments_only and @len(libs) != 0) {
+        mirror_dir(a, files, &mem, libs, false) catch {}
+    }
+    const result = tsc.command_line(a, mem, args[0..], cwd, is_pretty(argv), libs)
     defer result.free(a)
     print_text(io, result.output[0..])
     var i_file: i64 = 0

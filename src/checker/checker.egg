@@ -173,6 +173,7 @@ const Checker = struct {
     defer_constraint_checks: i64 // nesting of type parameter lists being bound
     pending_constraint_checks: Buf(PendingConstraintCheck)
     current_function_async: bool
+    constraint_depth: i64 // nesting of get_base_constraint_of_type through type parameters
     // The global interfaces of the apparent types (getApparentType), or none.
     global_array_type: types.TypeId
     global_readonly_array_type: types.TypeId
@@ -508,14 +509,16 @@ const Checker = struct {
 
     // Whether following tp's constraint through type parameters reaches tp.
     fn has_circular_constraint(self: Checker, tp: types.TypeId) bool {
+        // Go reports a cycle of up to 50 type parameters (its constraint
+        // resolution stops deeper, without the error).
         var cur = self.ts.type_params[self.ts.data_idx(tp)].constraint
-        var steps: i64 = 0
-        while (cur != types.TYPE_ID_NONE and self.ts.kind(cur) == types.TYPE_KIND_TYPE_PARAMETER and steps < 64) {
+        var hops: i64 = 1
+        while (cur != types.TYPE_ID_NONE and self.ts.kind(cur) == types.TYPE_KIND_TYPE_PARAMETER and hops <= 50) {
             if (cur == tp) {
                 return true
             }
             cur = self.ts.type_params[self.ts.data_idx(cur)].constraint
-            steps = steps + 1
+            hops = hops + 1
         }
         return false
     }
@@ -909,7 +912,14 @@ const Checker = struct {
                     return types.TYPE_ID_NONE
                 }
                 if (self.is_generic_type(a, constraint)) {
-                    return self.get_base_constraint_of_type(a, constraint)
+                    // A cycle too long to be reported has no base constraint.
+                    if (self.constraint_depth >= 50) {
+                        return types.TYPE_ID_NONE
+                    }
+                    self.constraint_depth = self.constraint_depth + 1
+                    const base = self.get_base_constraint_of_type(a, constraint)
+                    self.constraint_depth = self.constraint_depth - 1
+                    return base
                 }
                 return constraint
             }
@@ -2167,34 +2177,121 @@ const Checker = struct {
         )
     }
 
+    // A declaration's own type parameters, in scope by their names.
+    fn define_declaration_type_parameters(inout self: Checker, a: Allocator, f: ast.AstStore, decl: ast.NodeId, tps: []types.TypeId) void {
+        if (decl == ast.NODE_ID_NONE or f.kind(decl) != kind_gen.KIND_INTERFACE_DECLARATION) {
+            return
+        }
+        const tp_nodes = f.node_list_nodes(f.interface_declaration(decl).type_parameters)
+        var i: i64 = 0
+        while (i < @len(tp_nodes) and i < @len(tps)) {
+            self.define_type(a, f.identifier(f.type_parameter_declaration(tp_nodes[i]).name).text, tps[i])
+            i = i + 1
+        }
+    }
+
+    // checkTypeParameterListsIdentical: every declaration of a merged
+    // interface has the same type parameters (between the minimum and the
+    // number there are, the same names, identical constraints and defaults
+    // where both are given), else TS2428 at each declaration's name.
+    fn check_type_parameters_identical(inout self: Checker, a: Allocator, f: ast.AstStore, decls: []ast.NodeId, tps: []types.TypeId, name: str) void {
+        if (@len(decls) <= 1) {
+            return
+        }
+        var min_count: i64 = 0
+        var k: i64 = 0
+        while (k < @len(tps)) {
+            if (self.ts.type_params[self.ts.data_idx(tps[k])].default_type == types.TYPE_ID_NONE) {
+                min_count = k + 1
+            }
+            k = k + 1
+        }
+        var identical = true
+        for (decls) |d| {
+            const tp_nodes = f.node_list_nodes(f.interface_declaration(d).type_parameters)
+            if (@len(tp_nodes) < min_count or @len(tp_nodes) > @len(tps)) {
+                identical = false
+                break
+            }
+            // Constraints and defaults, resolved again in the declaration's
+            // scope (their errors were reported the first time).
+            self.push_scope()
+            self.define_declaration_type_parameters(a, f, d, tps)
+            self.suppress_diags = self.suppress_diags + 1
+            const saved_count = self.suppressed_count
+            var i: i64 = 0
+            while (i < @len(tp_nodes)) {
+                const tpd = f.type_parameter_declaration(tp_nodes[i])
+                const target = self.ts.type_params[self.ts.data_idx(tps[i])]
+                if (f.identifier(tpd.name).text != target.name) {
+                    identical = false
+                }
+                if (tpd.constraint != ast.NODE_ID_NONE and target.constraint != types.TYPE_ID_NONE) {
+                    const c = self.get_type_from_type_node(a, f, tpd.constraint)
+                    if (!self.relater.is_type_identical_to(a, self.ts, c, target.constraint)) {
+                        identical = false
+                    }
+                }
+                if (tpd.default_type != ast.NODE_ID_NONE and target.default_type != types.TYPE_ID_NONE) {
+                    const dt = self.get_type_from_type_node(a, f, tpd.default_type)
+                    if (!self.relater.is_type_identical_to(a, self.ts, dt, target.default_type)) {
+                        identical = false
+                    }
+                }
+                i = i + 1
+            }
+            self.suppressed_count = saved_count
+            self.suppress_diags = self.suppress_diags - 1
+            self.pop_scope(a)
+            if (!identical) {
+                break
+            }
+        }
+        if (identical) {
+            return
+        }
+        const saved = self.sf_id
+        for (decls) |d| {
+            self.sf_id = ast_util.get_source_file_of_node(f, d)
+            self.error_at_node(a, f, f.interface_declaration(d).name, dg.ALL_DECLARATIONS_OF_0_MUST_HAVE_IDENTICAL_TYPE_PARAMETERS, [_]str{ name }[0..])
+        }
+        self.sf_id = saved
+    }
+
     fn build_interface_type(inout self: Checker, a: Allocator, f: ast.AstStore, n: ast.NodeId) types.TypeId {
         const decls = self.interface_declarations(a, f, n)
         defer a.free(decls)
         const id = f.interface_declaration(decls[0])
         const name = f.identifier(id.name).text
         self.push_scope()
+        // The type parameters of every declaration, the first declaration's
+        // then those a later one adds (appendLocalTypeParametersOfClassOr-
+        // InterfaceOrTypeAlias). Each declaration resolves its constraints,
+        // defaults, heritage and members with only its own in scope.
         var iface_tps: Buf(types.TypeId) = .empty
         defer a.free(iface_tps)
-        self.bind_type_parameters(a, f, id.type_parameters, &iface_tps)
-        // Type parameters a later declaration adds
-        // (appendLocalTypeParametersOfClassOrInterfaceOrTypeAlias).
         for (decls) |d| {
             const tp_nodes = f.node_list_nodes(f.interface_declaration(d).type_parameters)
             var ti = @len(iface_tps)
             while (ti < @len(tp_nodes)) {
                 const tpd = f.type_parameter_declaration(tp_nodes[ti])
-                const nm = f.identifier(tpd.name).text
-                const tid = self.ts.new_type_parameter(a, nm, types.TYPE_ID_NONE, types.TYPE_ID_NONE)
-                self.define_type(a, nm, tid)
-                a.push(&iface_tps, tid)
+                a.push(&iface_tps, self.ts.new_type_parameter(a, f.identifier(tpd.name).text, types.TYPE_ID_NONE, types.TYPE_ID_NONE))
                 ti = ti + 1
             }
         }
         const saved_sf = self.sf_id
         // A later declaration may give a type parameter its default or
-        // constraint (the names are the same in every declaration).
+        // constraint; their type arguments' checks wait for all of them.
+        self.defer_constraint_checks = self.defer_constraint_checks + 1
+        var constraint_nodes: Buf(ast.NodeId) = .empty
+        defer a.free(constraint_nodes)
+        for (iface_tps) |_| {
+            a.push(&constraint_nodes, ast.NODE_ID_NONE)
+        }
         for (decls) |d| {
             self.sf_id = ast_util.get_source_file_of_node(f, d)
+            self.push_scope()
+            self.define_declaration_type_parameters(a, f, d, iface_tps[0..])
             const tp_nodes = f.node_list_nodes(f.interface_declaration(d).type_parameters)
             var ti: i64 = 0
             while (ti < @len(tp_nodes) and ti < @len(iface_tps)) {
@@ -2207,10 +2304,31 @@ const Checker = struct {
                 if (self.ts.type_params[tidx].constraint == types.TYPE_ID_NONE and tpd.constraint != ast.NODE_ID_NONE) {
                     const con_t = self.get_type_from_type_node(a, f, tpd.constraint)
                     self.ts.type_params[tidx].constraint = con_t
+                    constraint_nodes[ti] = tpd.constraint
                 }
                 ti = ti + 1
             }
+            self.pop_scope(a)
         }
+        var circular: Buf(i64) = .empty
+        defer a.free(circular)
+        var ci: i64 = 0
+        while (ci < @len(iface_tps)) {
+            if (self.has_circular_constraint(iface_tps[ci])) {
+                a.push(&circular, ci)
+            }
+            ci = ci + 1
+        }
+        for (circular) |k| {
+            self.sf_id = ast_util.get_source_file_of_node(f, constraint_nodes[k])
+            self.error_at_node(a, f, constraint_nodes[k], dg.TYPE_PARAMETER_0_HAS_A_CIRCULAR_CONSTRAINT, [_]str{ self.ts.type_params[self.ts.data_idx(iface_tps[k])].name }[0..])
+            self.ts.type_params[self.ts.data_idx(iface_tps[k])].constraint = types.TYPE_ID_NONE
+        }
+        self.defer_constraint_checks = self.defer_constraint_checks - 1
+        if (self.defer_constraint_checks == 0) {
+            self.run_pending_constraint_checks(a, f)
+        }
+        self.check_type_parameters_identical(a, f, decls[0..], iface_tps[0..], name)
         var props: Buf(types.PropertyInfo) = .empty
         defer a.free(props)
         var call_sigs: Buf(types.SignatureId) = .empty
@@ -2241,6 +2359,8 @@ const Checker = struct {
         var hi: i64 = 0
         while (hi < @len(hclauses)) {
             self.sf_id = ast_util.get_source_file_of_node(f, hclauses[hi])
+            self.push_scope()
+            self.define_declaration_type_parameters(a, f, f.parent(hclauses[hi]), iface_tps[0..])
             const hc = f.heritage_clause(hclauses[hi])
             if (hc.token == kind_gen.KIND_EXTENDS_KEYWORD) {
                 const htypes = f.node_list_nodes(hc.types)
@@ -2262,6 +2382,7 @@ const Checker = struct {
                     hj = hj + 1
                 }
             }
+            self.pop_scope(a)
             hi = hi + 1
         }
 
@@ -2278,7 +2399,10 @@ const Checker = struct {
             var dctors: Buf(types.SignatureId) = .empty
             defer a.free(dctors)
             const members = f.node_list_nodes(f.interface_declaration(d).members)
+            self.push_scope()
+            self.define_declaration_type_parameters(a, f, d, iface_tps[0..])
             self.collect_type_members(a, f, members, &dprops, &dcalls, &dctors, &index_infos)
+            self.pop_scope(a)
             for (dprops) |dp| {
                 const at = rel.find_prop_by_name(props[0..], dp.name)
                 if (at < 0) {
@@ -4687,6 +4811,7 @@ fn check_program(a: Allocator, f: ast.AstStore, sink symbols: sym.SymbolStore, s
         .defer_constraint_checks = 0,
         .pending_constraint_checks = .empty,
         .current_function_async = false,
+        .constraint_depth = 0,
         .global_array_type = types.TYPE_ID_NONE,
         .global_readonly_array_type = types.TYPE_ID_NONE,
         .global_string_type = types.TYPE_ID_NONE,

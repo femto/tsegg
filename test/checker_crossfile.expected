@@ -186,3 +186,12 @@ file /r38/a.ts
 file /r39/a.ts
 file /r39/b.ts
   semantic TS2304 /r39/b.ts(17,24): Cannot find name 'Missing'.
+=== /r40/tsconfig.json
+file /r40/a.ts
+  semantic TS2339 /r40/a.ts(1107,1108): Property 'p' does not exist on type 'T0'.
+=== /r41/tsconfig.json
+file /r41/a.ts
+  semantic TS2428 /r41/a.ts(10,13): All declarations of 'Box' must have identical type parameters.
+  semantic TS2304 /r41/a.ts(24,25): Cannot find name 'U'.
+  semantic TS2428 /r41/a.ts(40,43): All declarations of 'Box' must have identical type parameters.
+  semantic TS2322 /r41/a.ts(118,119): Type 'string' is not assignable to type 'number'.

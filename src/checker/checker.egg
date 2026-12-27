@@ -3890,7 +3890,7 @@ const Checker = struct {
             switch (f.kind(m)) {
                 kind_gen.KIND_PROPERTY_DECLARATION => {
                     const pd = f.property_declaration(m)
-                    if (@len(literal_property_name(f, pd.name)) != 0) {
+                    if (has_literal_property_name(f, pd.name) and !te.has_any_modifier(f, pd.modifiers, mf.MODIFIER_FLAGS_STATIC)) {
                         const is_opt = pd.postfix_token != ast.NODE_ID_NONE and f.kind(pd.postfix_token) == kind_gen.KIND_QUESTION_TOKEN
                         const is_ro = te.has_any_modifier(f, pd.modifiers, mf.MODIFIER_FLAGS_READONLY)
                         var pt = self.ts.any_type
@@ -3916,12 +3916,16 @@ const Checker = struct {
                 }
                 kind_gen.KIND_METHOD_DECLARATION => {
                     const md = f.method_declaration(m)
-                    if (@len(literal_property_name(f, md.name)) != 0) {
-                        const fn_t = self.get_method_type(a, f, md.type_parameters, md.parameters, md.type_)
+                    if (has_literal_property_name(f, md.name) and !te.has_any_modifier(f, md.modifiers, mf.MODIFIER_FLAGS_STATIC)) {
+                        const m_opt = md.postfix_token != ast.NODE_ID_NONE and f.kind(md.postfix_token) == kind_gen.KIND_QUESTION_TOKEN
+                        var fn_t = self.get_method_type(a, f, md.type_parameters, md.parameters, md.type_)
+                        if (m_opt) {
+                            fn_t = self.add_undefined_if_strict(a, fn_t)
+                        }
                         a.push(&props, types.PropertyInfo{
                             .name = literal_property_name(f, md.name),
                             .type_id = fn_t,
-                            .is_optional = false,
+                            .is_optional = m_opt,
                             .is_readonly = false,
                             .is_method = true,
                             .written_name = string_literal_source_text(f, md.name),
@@ -4001,7 +4005,7 @@ const Checker = struct {
                 }
             }
             a.push(&member_types, mt)
-            if (@len(literal_property_name(f, em.name)) != 0) {
+            if (has_literal_property_name(f, em.name)) {
                 a.push(&props, types.PropertyInfo{
                     .name = literal_property_name(f, em.name),
                     .type_id = mt,
@@ -4047,7 +4051,7 @@ const Checker = struct {
                     const ps = f.property_signature_declaration(m)
                     // An identifier, string or numeric literal name ({ 0: number }).
                     const ps_name = literal_property_name(f, ps.name)
-                    if (@len(ps_name) != 0) {
+                    if (has_literal_property_name(f, ps.name)) {
                         const is_opt = ps.postfix_token != ast.NODE_ID_NONE and f.kind(ps.postfix_token) == kind_gen.KIND_QUESTION_TOKEN
                         const is_ro = te.has_any_modifier(f, ps.modifiers, mf.MODIFIER_FLAGS_READONLY)
                         var pt = if (ps.type_ != ast.NODE_ID_NONE) self.get_type_from_type_node(a, f, ps.type_) else self.ts.any_type
@@ -4066,7 +4070,7 @@ const Checker = struct {
                 }
                 kind_gen.KIND_METHOD_SIGNATURE => {
                     const ms = f.method_signature_declaration(m)
-                    if (@len(literal_property_name(f, ms.name)) != 0) {
+                    if (has_literal_property_name(f, ms.name)) {
                         const is_opt = ms.postfix_token != ast.NODE_ID_NONE and f.kind(ms.postfix_token) == kind_gen.KIND_QUESTION_TOKEN
                         const mname = literal_property_name(f, ms.name)
                         // Overloads: one property whose type has every
@@ -7220,6 +7224,14 @@ fn has_literal_type_parameter(f: ast.AstStore, params: ast.NodeListId) bool {
 
 // An object literal property's name when it is an identifier, a string
 // literal or a numeric literal ("" for a computed or missing name).
+fn has_literal_property_name(f: ast.AstStore, name: ast.NodeId) bool {
+    if (name == ast.NODE_ID_NONE) {
+        return false
+    }
+    const k = f.kind(name)
+    return k == kind_gen.KIND_IDENTIFIER or k == kind_gen.KIND_STRING_LITERAL or k == kind_gen.KIND_NUMERIC_LITERAL
+}
+
 fn literal_property_name(f: ast.AstStore, name: ast.NodeId) str {
     if (name == ast.NODE_ID_NONE) {
         return ""

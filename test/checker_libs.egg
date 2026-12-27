@@ -126,6 +126,8 @@ fn make_fs(a: Allocator, files: Fs) !vfs.MemFS {
     fs.add_file(a, "/missingprops6/a.ts", "declare const e2: {};\nconst v1: { \"a\\u2028b\": number } = e2;\nconst v2: { \"a\\u2029b\": number } = e2;\nconst v3: { \"a\\u0085b\": number } = e2;\nconst v4: { \"caf\\u00e9\": number } = e2;\nexport {};\n")
     fs.add_file(a, "/missingprops7/tsconfig.json", "{ \"compilerOptions\": { \"strict\": true, \"noEmit\": true }, \"files\": [\"a.ts\"] }")
     fs.add_file(a, "/missingprops7/a.ts", "declare const e3: {};\nconst n1: { 1.5: number } = e3;\nconst n2: { 1e+21: number; 0.5: string } = e3;\nconst n3: { \"-1\": number } = e3;\ndeclare const tr: [number, ...string[]];\nconst tr1: { 0: number; 1: string; tag: string } = tr;\ndeclare const ti: [number] & { z: 1 };\nconst ti1: { 0: number; z: 1; tag: string } = ti;\ndeclare const ms: { \"a-b\"(): number };\nconst ms1: { \"a-b\": () => number } = ms;\nclass LC { \"a-b\" = 1; \"c d\"(): number { return 2; } }\nconst lc1: { \"a-b\": number; \"c d\": () => number } = new LC();\nenum LE { \"x-y\" = 1 }\nconst le1: number = LE[\"x-y\"];\nexport {};\n")
+    fs.add_file(a, "/missingprops8/tsconfig.json", "{ \"compilerOptions\": { \"strict\": true, \"noEmit\": true }, \"files\": [\"a.ts\"] }")
+    fs.add_file(a, "/missingprops8/a.ts", "class C { static \"x-y\" = 1; static m() {} a = 1; }\nconst c: C = { a: 1 };\nclass D { \"x-y\"?(): void; b = 1; }\nconst d: D = { b: 1 };\nconst e: { \"\": number } = {};\nclass E { \"\"() {} }\nconst e2: E = {};\ninterface I { \"\"(): void }\nconst i: I = {};\nenum En { \"\" = 1 }\n")
     fs.add_file(a, "/recursive/tsconfig.json", "{ \"compilerOptions\": { \"strict\": true, \"noEmit\": true }, \"files\": [\"a.ts\"] }")
     fs.add_file(a, "/recursive/a.ts", "type Json = string | number | boolean | null | Json[] | { [k: string]: Json };\nconst ok: Json = { a: [1, \"x\", { b: true }] };\nconst bad: Json = { a: [1, undefined] };\ntype Tree<T> = { value: T; children: Tree<T>[] };\nconst t: Tree<number> = { value: 1, children: [{ value: \"x\", children: [] }] };\ndeclare const p: Promise<Promise<number>>;\nconst a: Awaited<typeof p> = 1;\nconst b: string = null as any as Awaited<Promise<number>>;\nexport {};\n")
     fs.add_file(a, "/use/tsconfig.json", "{ \"compilerOptions\": { \"strict\": true, \"noEmit\": true }, \"files\": [\"a.ts\"] }")
@@ -229,4 +231,5 @@ fn main(a: Allocator, io: Io, files: Fs) !void {
     try run(a, io, files, "/missingprops5/tsconfig.json")
     try run(a, io, files, "/missingprops6/tsconfig.json")
     try run(a, io, files, "/missingprops7/tsconfig.json")
+    try run(a, io, files, "/missingprops8/tsconfig.json")
 }

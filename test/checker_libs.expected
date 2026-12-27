@@ -209,3 +209,8 @@ file /missingprops7/a.ts
   semantic TS2741 /missingprops7/a.ts(107,109): Property '"-1"' is missing in type '{}' but required in type '{ "-1": number; }'.
   semantic TS2322 /missingprops7/a.ts(181,184): Type '[number, ...string[]]' is not assignable to type '{ 0: number; 1: string; tag: string; }'.
   semantic TS2741 /missingprops7/a.ts(275,278): Property 'tag' is missing in type '[number] & { z: 1; }' but required in type '{ 0: number; z: 1; tag: string; }'.
+=== /missingprops8/tsconfig.json
+file /missingprops8/a.ts
+  semantic TS2741 /missingprops8/a.ts(138,139): Property '""' is missing in type '{}' but required in type '{ "": number; }'.
+  semantic TS2741 /missingprops8/a.ts(188,190): Property '""' is missing in type '{}' but required in type 'E'.
+  semantic TS2741 /missingprops8/a.ts(233,234): Property '""' is missing in type '{}' but required in type 'I'.

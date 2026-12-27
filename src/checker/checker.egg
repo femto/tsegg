@@ -260,6 +260,9 @@ const Checker = struct {
     global_symbol_type: types.TypeId
     global_function_type: types.TypeId
     global_object_type: types.TypeId
+    global_promise_type: types.TypeId
+    body_type_params: Buf(types.TypeId) // the last check_function_body's type parameters
+    array_apparent: map.HashMap(types.TypeId, types.TypeId) // array_apparent_type memo, by array or tuple type
     deferred_files: Buf(ast.NodeId) // modules that imported from a module not checked yet
     import_edges: Buf(ModuleLink) // file read target's exports (name unused)
     // Control flow analysis state (flow.egg).
@@ -312,6 +315,8 @@ const Checker = struct {
         self.flows.free(a)
         a.free(self.resolved_symbols)
         a.free(self.node_types)
+        a.free(self.array_apparent)
+        a.free(self.body_type_params)
         a.free(self.reduce_labels)
         a.free(self.flow_loop_stack)
         a.free(self.flow_loop_types)
@@ -5174,10 +5179,63 @@ const Checker = struct {
         while (@len(self.inferred_returns) > saved_returns) {
             _ = a.pop(&self.inferred_returns)
         }
+        if (inferred != types.TYPE_ID_NONE and self.current_function_async) {
+            // createPromiseReturnType: an async function returns a Promise
+            // of its awaited return type.
+            inferred = self.create_promise_type(a, self.get_promised_type(inferred))
+        }
         self.current_return_type = saved_ret
         self.current_function_async = saved_async
         self.pop_scope(a)
+        // The signature binds its type parameters afresh; the inferred return
+        // refers to the body's, so it is kept with them (rebind_inferred_return).
+        a.free(self.body_type_params)
+        self.body_type_params = .empty
+        for (body_tps) |tp| {
+            a.push(&self.body_type_params, tp)
+        }
         return inferred
+    }
+
+    // createPromiseType: Promise<t>, or t when there is no global Promise.
+    fn create_promise_type(inout self: Checker, a: Allocator, t: types.TypeId) types.TypeId {
+        const g = self.global_promise_type
+        if (g == types.TYPE_ID_NONE or self.ts.kind(g) != types.TYPE_KIND_OBJECT) {
+            return t
+        }
+        var tps: Buf(types.TypeId) = .empty
+        defer a.free(tps)
+        for (self.ts.type_ids_of(self.ts.objects[self.ts.data_idx(g)].type_params)) |tp| {
+            a.push(&tps, tp)
+        }
+        if (@len(tps) != 1) {
+            return t
+        }
+        return self.instantiate_declared_type(a, g, tps[0..], [_]types.TypeId{ t }[0..])
+    }
+
+    // A function expression's signature with its inferred return type, which
+    // check_function_body inferred in terms of its own type parameters
+    // (body_type_params); it is moved onto the signature's.
+    fn function_expression_type(inout self: Checker, a: Allocator, f: ast.AstStore, tp_list: ast.NodeListId, param_list: ast.NodeListId, ret_node: ast.NodeId, body: ast.NodeId, is_method: bool) types.TypeId {
+        const ret = self.check_function_body(a, f, tp_list, param_list, ret_node, body)
+        var from: Buf(types.TypeId) = .empty
+        defer a.free(from)
+        for (self.body_type_params) |tp| {
+            a.push(&from, tp)
+        }
+        const sig = self.build_signature_ex(a, f, tp_list, param_list, ret_node, ret, tf.SIGNATURE_KIND_CALL)
+        const si = @as(i64, @as(u32, sig))
+        var to: Buf(types.TypeId) = .empty
+        defer a.free(to)
+        for (self.ts.type_ids_of(self.ts.signatures[si].type_params)) |tp| {
+            a.push(&to, tp)
+        }
+        if (ret_node == ast.NODE_ID_NONE and ret != types.TYPE_ID_NONE and @len(from) != 0 and @len(from) == @len(to)) {
+            self.ts.signatures[si].return_type = self.instantiate_type(a, ret, from[0..], to[0..])
+        }
+        self.ts.signatures[si].is_method = is_method
+        return self.ts.new_function_type(a, sig)
     }
 
     fn check_assignable(inout self: Checker, a: Allocator, f: ast.AstStore, source: types.TypeId, target: types.TypeId, error_node: ast.NodeId) void {
@@ -6188,15 +6246,11 @@ const Checker = struct {
             }
             kind_gen.KIND_ARROW_FUNCTION => {
                 const af = f.arrow_function(n)
-                const ret = self.check_function_body(a, f, af.type_parameters, af.parameters, af.type_, af.body)
-                const sig = self.build_signature_ex(a, f, af.type_parameters, af.parameters, af.type_, ret, tf.SIGNATURE_KIND_CALL)
-                return self.ts.new_function_type(a, sig)
+                return self.function_expression_type(a, f, af.type_parameters, af.parameters, af.type_, af.body, false)
             }
             kind_gen.KIND_FUNCTION_EXPRESSION => {
                 const fe = f.function_expression(n)
-                const ret = self.check_function_body(a, f, fe.type_parameters, fe.parameters, fe.type_, fe.body)
-                const sig = self.build_signature_ex(a, f, fe.type_parameters, fe.parameters, fe.type_, ret, tf.SIGNATURE_KIND_CALL)
-                return self.ts.new_function_type(a, sig)
+                return self.function_expression_type(a, f, fe.type_parameters, fe.parameters, fe.type_, fe.body, false)
             }
             else => {
                 return self.ts.any_type
@@ -6208,9 +6262,7 @@ const Checker = struct {
     // return type comes from the annotation or the body.
     fn check_object_literal_method(inout self: Checker, a: Allocator, f: ast.AstStore, n: ast.NodeId) types.TypeId {
         const md = f.method_declaration(n)
-        const ret = self.check_function_body(a, f, md.type_parameters, md.parameters, md.type_, md.body)
-        const sig = self.build_signature_ex(a, f, md.type_parameters, md.parameters, md.type_, ret, tf.SIGNATURE_KIND_CALL)
-        return self.ts.new_function_type(a, sig)
+        return self.function_expression_type(a, f, md.type_parameters, md.parameters, md.type_, md.body, true)
     }
 
     fn check_binary_expression(inout self: Checker, a: Allocator, f: ast.AstStore, n: ast.NodeId) types.TypeId {
@@ -6494,6 +6546,9 @@ const Checker = struct {
         self.global_symbol_type = self.lookup_type(a, f, "Symbol")
         self.global_function_type = self.lookup_type(a, f, "Function")
         self.global_object_type = self.lookup_type(a, f, "Object")
+        self.global_promise_type = self.lookup_type(a, f, "Promise")
+        const old_apparent = @replace(&self.array_apparent, map.HashMap(types.TypeId, types.TypeId).init())
+        a.free(old_apparent)
     }
 
     // A property of an apparent type's global interface, or none.
@@ -6507,6 +6562,17 @@ const Checker = struct {
     // An array's or tuple's apparent type, Array<T> (ReadonlyArray<T>) of
     // its element types' union; TYPE_ID_NONE without the lib's Array.
     fn array_apparent_type(inout self: Checker, a: Allocator, obj_t: types.TypeId) types.TypeId {
+        if (self.array_apparent.get(obj_t)) |t| {
+            return t
+        }
+        const t = self.array_apparent_type_uncached(a, obj_t)
+        if (t != types.TYPE_ID_NONE) {
+            self.array_apparent.put(a, obj_t, t)
+        }
+        return t
+    }
+
+    fn array_apparent_type_uncached(inout self: Checker, a: Allocator, obj_t: types.TypeId) types.TypeId {
         if (self.global_array_type == types.TYPE_ID_NONE) {
             return types.TYPE_ID_NONE
         }
@@ -7483,6 +7549,9 @@ fn check_program(a: Allocator, f: ast.AstStore, sink symbols: sym.SymbolStore, s
         .global_symbol_type = types.TYPE_ID_NONE,
         .global_function_type = types.TYPE_ID_NONE,
         .global_object_type = types.TYPE_ID_NONE,
+        .global_promise_type = types.TYPE_ID_NONE,
+        .body_type_params = .empty,
+        .array_apparent = map.HashMap(types.TypeId, types.TypeId).init(),
         .deferred_files = .empty,
         .import_edges = .empty,
         .flow_depth = 0,
@@ -7601,6 +7670,8 @@ fn check_program(a: Allocator, f: ast.AstStore, sink symbols: sym.SymbolStore, s
     a.free(c.type_bindings)
     a.free(c.resolved_symbols)
     a.free(c.node_types)
+    a.free(c.array_apparent)
+    a.free(c.body_type_params)
     a.free(c.reduce_labels)
     a.free(c.flow_loop_stack)
     a.free(c.flow_loop_types)

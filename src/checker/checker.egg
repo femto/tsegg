@@ -261,6 +261,8 @@ const Checker = struct {
     global_function_type: types.TypeId
     global_object_type: types.TypeId
     global_promise_type: types.TypeId
+    global_generator_type: types.TypeId
+    global_async_generator_type: types.TypeId
     body_type_params: Buf(types.TypeId) // the last check_function_body's type parameters
     array_apparent: map.HashMap(types.TypeId, types.TypeId) // array_apparent_type memo, by array or tuple type
     deferred_files: Buf(ast.NodeId) // modules that imported from a module not checked yet
@@ -279,6 +281,7 @@ const Checker = struct {
     infer_type_params: Buf(types.TypeId)
     // Return expression types of the function bodies being checked without a return type annotation.
     inferred_returns: Buf(types.TypeId)
+    inferred_yields: Buf(types.TypeId) // the yielded types of the generator bodies being checked
     instantiation_depth: i64
     alias_refs: Buf(AliasRef)
     variances: Buf(VarianceEntry) // measured variances of declared types' type parameters
@@ -342,6 +345,7 @@ const Checker = struct {
         a.free(self.import_edges)
         a.free(self.infer_type_params)
         a.free(self.inferred_returns)
+        a.free(self.inferred_yields)
         a.free(self.module_links)
         a.free(self.file_exports)
         a.free(self.export_entries)
@@ -4966,7 +4970,7 @@ const Checker = struct {
                     var expr_t = self.check_expression_with_contextual_type(a, f, rs.expression, self.current_return_type)
                     // checkReturnExpression awaits the value in an async function.
                     if (self.current_function_async) {
-                        expr_t = self.get_promised_type(expr_t)
+                        expr_t = self.get_awaited_type(a, expr_t)
                     }
                     if (self.current_return_type == types.TYPE_ID_NONE) {
                         a.push(&self.inferred_returns, expr_t)
@@ -5142,6 +5146,8 @@ const Checker = struct {
         const fn_node = f.parent(body)
         const saved_async = self.current_function_async
         self.current_function_async = fn_node != ast.NODE_ID_NONE and ast_util.has_syntactic_modifier(f, fn_node, mf.MODIFIER_FLAGS_ASYNC)
+        const is_generator = is_generator_function(f, fn_node)
+        const saved_yields = @len(self.inferred_yields)
         if (self.current_return_type != types.TYPE_ID_NONE and self.current_function_async) {
             self.current_return_type = self.get_promised_type(self.current_return_type)
         }
@@ -5167,7 +5173,7 @@ const Checker = struct {
         } else {
             var expr_t = self.check_expression(a, f, body)
             if (self.current_function_async) {
-                expr_t = self.get_promised_type(expr_t)
+                expr_t = self.get_awaited_type(a, expr_t)
             }
             if (self.current_return_type != types.TYPE_ID_NONE) {
                 self.check_assignable_and_elaborate(a, f, expr_t, self.current_return_type, body, body)
@@ -5179,10 +5185,36 @@ const Checker = struct {
         while (@len(self.inferred_returns) > saved_returns) {
             _ = a.pop(&self.inferred_returns)
         }
-        if (inferred != types.TYPE_ID_NONE and self.current_function_async) {
+        if (is_generator) {
+            // createGeneratorReturnType: Generator<yielded, returned,
+            // unknown>, or AsyncGenerator for an async generator.
+            var ys: Buf(types.TypeId) = .empty
+            defer a.free(ys)
+            var k = saved_yields
+            while (k < @len(self.inferred_yields)) {
+                a.push(&ys, self.inferred_yields[k])
+                k = k + 1
+            }
+            if (inferred != types.TYPE_ID_NONE) {
+                // getWidenedLiteralLikeTypeForContextualIterationTypeIfNeeded
+                // widens only a unit type ("a" | 1 stays).
+                var y = if (@len(ys) == 0) self.ts.never_type else self.ts.get_union_type(a, ys[0..])
+                if (flow.is_unit_type(self, y)) {
+                    y = self.widen_literal_type(y)
+                }
+                const g = if (self.current_function_async) self.global_async_generator_type else self.global_generator_type
+                const gt = self.global_instance(a, g, [_]types.TypeId{ y, inferred, self.ts.unknown_type }[0..])
+                if (gt != types.TYPE_ID_NONE) {
+                    inferred = gt
+                }
+            }
+        } else if (inferred != types.TYPE_ID_NONE and self.current_function_async) {
             // createPromiseReturnType: an async function returns a Promise
             // of its awaited return type.
-            inferred = self.create_promise_type(a, self.get_promised_type(inferred))
+            inferred = self.create_promise_type(a, self.get_awaited_type(a, inferred))
+        }
+        while (@len(self.inferred_yields) > saved_yields) {
+            _ = a.pop(&self.inferred_yields)
         }
         self.current_return_type = saved_ret
         self.current_function_async = saved_async
@@ -5199,19 +5231,25 @@ const Checker = struct {
 
     // createPromiseType: Promise<t>, or t when there is no global Promise.
     fn create_promise_type(inout self: Checker, a: Allocator, t: types.TypeId) types.TypeId {
-        const g = self.global_promise_type
+        const p = self.global_instance(a, self.global_promise_type, [_]types.TypeId{ t }[0..])
+        return if (p == types.TYPE_ID_NONE) t else p
+    }
+
+    // A global generic interface instantiated with targs, or none when the
+    // program does not have it.
+    fn global_instance(inout self: Checker, a: Allocator, g: types.TypeId, targs: []types.TypeId) types.TypeId {
         if (g == types.TYPE_ID_NONE or self.ts.kind(g) != types.TYPE_KIND_OBJECT) {
-            return t
+            return types.TYPE_ID_NONE
         }
         var tps: Buf(types.TypeId) = .empty
         defer a.free(tps)
         for (self.ts.type_ids_of(self.ts.objects[self.ts.data_idx(g)].type_params)) |tp| {
             a.push(&tps, tp)
         }
-        if (@len(tps) != 1) {
-            return t
+        if (@len(tps) != @len(targs)) {
+            return types.TYPE_ID_NONE
         }
-        return self.instantiate_declared_type(a, g, tps[0..], [_]types.TypeId{ t }[0..])
+        return self.instantiate_declared_type(a, g, tps[0..], targs)
     }
 
     // A function expression's signature with its inferred return type, which
@@ -5989,8 +6027,12 @@ const Checker = struct {
                     .written_name = "",
                 })
             } else if (f.kind(p) == kind_gen.KIND_METHOD_DECLARATION) {
+                // this is the contextual type (getContextualThisParameterType).
                 const md = f.method_declaration(p)
+                const saved_this = self.current_this_type
+                self.current_this_type = self.remove_nullish(a, contextual_type)
                 const mt = self.check_object_literal_method(a, f, p)
+                self.current_this_type = saved_this
                 if (has_literal_property_name(f, md.name)) {
                     a.push(&props, types.PropertyInfo{
                         .name = literal_property_name(f, md.name),
@@ -6140,6 +6182,25 @@ const Checker = struct {
                 const nodes = f.node_list_nodes(ol.properties)
                 var props: Buf(types.PropertyInfo) = .empty
                 defer a.free(props)
+                // this in a method is the literal's own type (Go:
+                // getContextualThisParameterType, checkExpressionCached of
+                // the literal): the methods are typed first with an any this
+                // and their diagnostics held back, then again with this as
+                // the literal's type.
+                var method_nodes: Buf(ast.NodeId) = .empty
+                defer a.free(method_nodes)
+                var method_slots: Buf(i64) = .empty
+                defer a.free(method_slots)
+                for (nodes) |mp| {
+                    if (f.kind(mp) == kind_gen.KIND_METHOD_DECLARATION) {
+                        a.push(&method_nodes, mp)
+                    }
+                }
+                const saved_this = self.current_this_type
+                if (@len(method_nodes) != 0) {
+                    self.suppress_diags = self.suppress_diags + 1
+                    self.current_this_type = self.ts.any_type
+                }
                 var i: i64 = 0
                 while (i < @len(nodes)) {
                     const p = nodes[i]
@@ -6173,6 +6234,7 @@ const Checker = struct {
                     } else if (f.kind(p) == kind_gen.KIND_METHOD_DECLARATION) {
                         const md = f.method_declaration(p)
                         const mt = self.check_object_literal_method(a, f, p)
+                        a.push(&method_slots, if (has_literal_property_name(f, md.name)) @len(props) else -1)
                         if (has_literal_property_name(f, md.name)) {
                             a.push(&props, types.PropertyInfo{
                                 .name = literal_property_name(f, md.name),
@@ -6186,17 +6248,21 @@ const Checker = struct {
                     }
                     i = i + 1
                 }
-                return self.ts.new_object_type(
-                    a,
-                    tf.OBJECT_FLAGS_ANONYMOUS | tf.OBJECT_FLAGS_OBJECT_LITERAL,
-                    "",
-                    [_]types.TypeId{ types.TYPE_ID_NONE }[0..0],
-                    [_]types.TypeId{ types.TYPE_ID_NONE }[0..0],
-                    props[0..],
-                    [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0],
-                    [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0],
-                    [_]types.IndexInfo{ types.IndexInfo{ .param_name = "", .key_type = types.TYPE_ID_NONE, .value_type = types.TYPE_ID_NONE, .is_readonly = false } }[0..0],
-                )
+                if (@len(method_nodes) == 0) {
+                    return self.new_object_literal_type(a, props[0..])
+                }
+                self.suppress_diags = self.suppress_diags - 1
+                self.current_this_type = self.new_object_literal_type(a, props[0..])
+                var mi: i64 = 0
+                while (mi < @len(method_nodes)) {
+                    const mt = self.check_object_literal_method(a, f, method_nodes[mi])
+                    if (method_slots[mi] >= 0) {
+                        props[method_slots[mi]].type_id = mt
+                    }
+                    mi = mi + 1
+                }
+                self.current_this_type = saved_this
+                return self.new_object_literal_type(a, props[0..])
             }
             kind_gen.KIND_PREFIX_UNARY_EXPRESSION => {
                 const pu = f.prefix_unary_expression(n)
@@ -6244,6 +6310,20 @@ const Checker = struct {
             kind_gen.KIND_NEW_EXPRESSION => {
                 return self.check_new_expression(a, f, n)
             }
+            kind_gen.KIND_YIELD_EXPRESSION => {
+                // getYieldedTypeOfYieldExpression, simplified: the operand's
+                // type, undefined without one, an array's element for yield*.
+                const ye = f.yield_expression(n)
+                var yt = self.ts.undefined_type
+                if (ye.expression != ast.NODE_ID_NONE) {
+                    yt = self.check_expression(a, f, ye.expression)
+                    if (ye.asterisk_token != ast.NODE_ID_NONE) {
+                        yt = if (self.ts.kind(yt) == types.TYPE_KIND_ARRAY) self.ts.arrays[self.ts.data_idx(yt)].element_type else self.ts.any_type
+                    }
+                }
+                a.push(&self.inferred_yields, yt)
+                return self.ts.any_type
+            }
             kind_gen.KIND_ARROW_FUNCTION => {
                 const af = f.arrow_function(n)
                 return self.function_expression_type(a, f, af.type_parameters, af.parameters, af.type_, af.body, false)
@@ -6256,6 +6336,20 @@ const Checker = struct {
                 return self.ts.any_type
             }
         }
+    }
+
+    fn new_object_literal_type(inout self: Checker, a: Allocator, props: []types.PropertyInfo) types.TypeId {
+        return self.ts.new_object_type(
+            a,
+            tf.OBJECT_FLAGS_ANONYMOUS | tf.OBJECT_FLAGS_OBJECT_LITERAL,
+            "",
+            [_]types.TypeId{ types.TYPE_ID_NONE }[0..0],
+            [_]types.TypeId{ types.TYPE_ID_NONE }[0..0],
+            props,
+            [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0],
+            [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0],
+            [_]types.IndexInfo{ types.IndexInfo{ .param_name = "", .key_type = types.TYPE_ID_NONE, .value_type = types.TYPE_ID_NONE, .is_readonly = false } }[0..0],
+        )
     }
 
     // An object-literal method is typed like a function expression: its
@@ -6547,6 +6641,8 @@ const Checker = struct {
         self.global_function_type = self.lookup_type(a, f, "Function")
         self.global_object_type = self.lookup_type(a, f, "Object")
         self.global_promise_type = self.lookup_type(a, f, "Promise")
+        self.global_generator_type = self.lookup_type(a, f, "Generator")
+        self.global_async_generator_type = self.lookup_type(a, f, "AsyncGenerator")
         const old_apparent = @replace(&self.array_apparent, map.HashMap(types.TypeId, types.TypeId).init())
         a.free(old_apparent)
     }
@@ -7071,6 +7167,86 @@ const Checker = struct {
         return return_type
     }
 
+    // getAwaitedType, simplified: T of Promise<T>, the value type of a
+    // thenable's onfulfilled callback, recursively; each member of a union.
+    fn get_awaited_type(inout self: Checker, a: Allocator, t: types.TypeId) types.TypeId {
+        return self.get_awaited_type_depth(a, t, 0)
+    }
+
+    fn get_awaited_type_depth(inout self: Checker, a: Allocator, t: types.TypeId, depth: i64) types.TypeId {
+        if (t == types.TYPE_ID_NONE or depth > 16) {
+            return t
+        }
+        if (self.ts.kind(t) == types.TYPE_KIND_UNION) {
+            const ms = self.type_members_copy(a, t)
+            defer a.free(ms)
+            var out: Buf(types.TypeId) = .empty
+            defer a.free(out)
+            for (ms[0..]) |m| {
+                a.push(&out, self.get_awaited_type_depth(a, m, depth + 1))
+            }
+            return self.ts.get_union_type(a, out[0..])
+        }
+        const p = self.get_promised_type(t)
+        if (p != t) {
+            return self.get_awaited_type_depth(a, p, depth + 1)
+        }
+        if (self.ts.kind(t) != types.TYPE_KIND_OBJECT) {
+            return t
+        }
+        const v = self.promised_type_of_thenable(a, t)
+        if (v == types.TYPE_ID_NONE) {
+            return t
+        }
+        return self.get_awaited_type_depth(a, v, depth + 1)
+    }
+
+    // getPromisedTypeOfPromise: the first parameter type of the onfulfilled
+    // callback of t's then method, or none when t is not a thenable.
+    fn promised_type_of_thenable(inout self: Checker, a: Allocator, t: types.TypeId) types.TypeId {
+        const then_t = self.get_property_type(a, t, "then")
+        if (then_t == types.TYPE_ID_NONE or tf.type_flags_has(self.ts.flags(then_t), tf.TYPE_FLAGS_ANY)) {
+            return types.TYPE_ID_NONE
+        }
+        const fn_t = self.remove_nullish(a, then_t)
+        var cbs: Buf(types.TypeId) = .empty
+        defer a.free(cbs)
+        for (self.object_signatures(fn_t, tf.SIGNATURE_KIND_CALL)) |sg| {
+            const ps = self.ts.params_of(self.ts.signature(sg).params)
+            if (@len(ps) != 0) {
+                a.push(&cbs, ps[0].type_id)
+            }
+        }
+        var vals: Buf(types.TypeId) = .empty
+        defer a.free(vals)
+        for (cbs) |cb| {
+            const cb_t = self.remove_nullish(a, cb)
+            var cb_members: Buf(types.TypeId) = .empty
+            defer a.free(cb_members)
+            if (self.ts.kind(cb_t) == types.TYPE_KIND_UNION) {
+                const cms = self.type_members_copy(a, cb_t)
+                defer a.free(cms)
+                for (cms[0..]) |m| {
+                    a.push(&cb_members, m)
+                }
+            } else {
+                a.push(&cb_members, cb_t)
+            }
+            for (cb_members) |m| {
+                for (self.object_signatures(m, tf.SIGNATURE_KIND_CALL)) |sg| {
+                    const ps = self.ts.params_of(self.ts.signature(sg).params)
+                    if (@len(ps) != 0) {
+                        a.push(&vals, ps[0].type_id)
+                    }
+                }
+            }
+        }
+        if (@len(vals) == 0) {
+            return types.TYPE_ID_NONE
+        }
+        return self.ts.get_union_type(a, vals[0..])
+    }
+
     // T of Promise<T> (a global Promise reference), else the type itself.
     fn get_promised_type(self: Checker, t: types.TypeId) types.TypeId {
         if (t == types.TYPE_ID_NONE or self.ts.kind(t) != types.TYPE_KIND_OBJECT) {
@@ -7340,6 +7516,23 @@ fn has_literal_type_parameter(f: ast.AstStore, params: ast.NodeListId) bool {
 
 // An object literal property's name when it is an identifier, a string
 // literal or a numeric literal ("" for a computed or missing name).
+fn is_generator_function(f: ast.AstStore, n: ast.NodeId) bool {
+    if (n == ast.NODE_ID_NONE) {
+        return false
+    }
+    const k = f.kind(n)
+    if (k == kind_gen.KIND_FUNCTION_EXPRESSION) {
+        return f.function_expression(n).asterisk_token != ast.NODE_ID_NONE
+    }
+    if (k == kind_gen.KIND_FUNCTION_DECLARATION) {
+        return f.function_declaration(n).asterisk_token != ast.NODE_ID_NONE
+    }
+    if (k == kind_gen.KIND_METHOD_DECLARATION) {
+        return f.method_declaration(n).asterisk_token != ast.NODE_ID_NONE
+    }
+    return false
+}
+
 fn has_literal_property_name(f: ast.AstStore, name: ast.NodeId) bool {
     if (name == ast.NODE_ID_NONE) {
         return false
@@ -7550,6 +7743,8 @@ fn check_program(a: Allocator, f: ast.AstStore, sink symbols: sym.SymbolStore, s
         .global_function_type = types.TYPE_ID_NONE,
         .global_object_type = types.TYPE_ID_NONE,
         .global_promise_type = types.TYPE_ID_NONE,
+        .global_generator_type = types.TYPE_ID_NONE,
+        .global_async_generator_type = types.TYPE_ID_NONE,
         .body_type_params = .empty,
         .array_apparent = map.HashMap(types.TypeId, types.TypeId).init(),
         .deferred_files = .empty,
@@ -7564,6 +7759,7 @@ fn check_program(a: Allocator, f: ast.AstStore, sink symbols: sym.SymbolStore, s
         .last_alias_tps_len = 0,
         .infer_type_params = .empty,
         .inferred_returns = .empty,
+        .inferred_yields = .empty,
         .instantiation_depth = 0,
         .alias_refs = .empty,
         .variances = .empty,
@@ -7691,6 +7887,7 @@ fn check_program(a: Allocator, f: ast.AstStore, sink symbols: sym.SymbolStore, s
     a.free(c.instantiation_pool)
     a.free(c.infer_type_params)
     a.free(c.inferred_returns)
+    a.free(c.inferred_yields)
     a.free(c.module_links)
     a.free(c.file_exports)
     a.free(c.export_entries)

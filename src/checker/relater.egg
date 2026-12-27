@@ -651,7 +651,7 @@ const Relater = struct {
         if ((sk == types.TYPE_KIND_ARRAY or sk == types.TYPE_KIND_TUPLE) and tk == types.TYPE_KIND_OBJECT) {
             const to = ts.objects[ts.data_idx(target)]
             const len_prop = [_]types.PropertyInfo{
-                types.PropertyInfo{ .name = "length", .type_id = ts.number_type, .is_optional = false, .is_readonly = false, .is_method = false },
+                types.PropertyInfo{ .name = "length", .type_id = ts.number_type, .is_optional = false, .is_readonly = false, .is_method = false, .written_name = "" },
             }
             if (sk == types.TYPE_KIND_ARRAY) {
                 const sa = ts.arrays[ts.data_idx(source)]
@@ -847,11 +847,11 @@ const Relater = struct {
             } else if (ts.kind(m) == types.TYPE_KIND_ARRAY) {
                 all_anonymous = false
                 const sa = ts.arrays[ts.data_idx(m)]
-                a.push(&merged_props, types.PropertyInfo{ .name = "length", .type_id = ts.number_type, .is_optional = false, .is_readonly = false, .is_method = false })
+                a.push(&merged_props, types.PropertyInfo{ .name = "length", .type_id = ts.number_type, .is_optional = false, .is_readonly = false, .is_method = false, .written_name = "" })
                 a.push(&merged_idx, types.IndexInfo{ .param_name = "n", .key_type = ts.number_type, .value_type = sa.element_type, .is_readonly = sa.is_readonly })
             } else if (ts.kind(m) == types.TYPE_KIND_TUPLE) {
                 all_anonymous = false
-                a.push(&merged_props, types.PropertyInfo{ .name = "length", .type_id = ts.number_type, .is_optional = false, .is_readonly = false, .is_method = false })
+                a.push(&merged_props, types.PropertyInfo{ .name = "length", .type_id = ts.number_type, .is_optional = false, .is_readonly = false, .is_method = false, .written_name = "" })
                 push_tuple_element_props(a, ts, m, &merged_props)
             }
             i = i + 1
@@ -1264,7 +1264,7 @@ fn push_tuple_element_props(a: Allocator, ts: types.TypeStore, tuple: types.Type
         defer a.free(name)
         append_decimal(a, &name, i)
         const leaked = a.leak(name)
-        a.push(&props, types.PropertyInfo{ .name = leaked, .type_id = elems[i], .is_optional = (fl & tf.ELEMENT_FLAGS_OPTIONAL) != 0, .is_readonly = td.is_readonly, .is_method = false })
+        a.push(&props, types.PropertyInfo{ .name = leaked, .type_id = elems[i], .is_optional = (fl & tf.ELEMENT_FLAGS_OPTIONAL) != 0, .is_readonly = td.is_readonly, .is_method = false, .written_name = "" })
         i = i + 1
     }
 }

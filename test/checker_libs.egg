@@ -122,6 +122,8 @@ fn make_fs(a: Allocator, files: Fs) !vfs.MemFS {
     fs.add_file(a, "/missingprops4/a.ts", "declare const e0: {};\nconst q1: { \"a-b\": number } = e0;\nconst q2: { \"it's\": number; 'x\"y': string } = e0;\ndeclare const tup1: [number];\nconst q3: { 0: number } = tup1;\nconst q4: { 0: string } = tup1;\ndeclare const tup2: [number, string?];\nconst q5: { 0: number; 1?: string } = tup2;\ndeclare const tupx: [number] & { z: 1 };\nconst q6: { 0: number; z: 1 } = tupx;\nexport {};\n")
     fs.add_file(a, "/missingprops5/tsconfig.json", "{ \"compilerOptions\": { \"strict\": true, \"noEmit\": true }, \"files\": [\"a.ts\"] }")
     fs.add_file(a, "/missingprops5/a.ts", "declare const e1: {};\nconst w1: { \"a\\nb\": number } = e1;\nconst w2: { \"t\\tb\": number; \"c\\\\d\": number } = e1;\nexport {};\n")
+    fs.add_file(a, "/missingprops6/tsconfig.json", "{ \"compilerOptions\": { \"strict\": true, \"noEmit\": true }, \"files\": [\"a.ts\"] }")
+    fs.add_file(a, "/missingprops6/a.ts", "declare const e2: {};\nconst v1: { \"a\\u2028b\": number } = e2;\nconst v2: { \"a\\u2029b\": number } = e2;\nconst v3: { \"a\\u0085b\": number } = e2;\nconst v4: { \"caf\\u00e9\": number } = e2;\nexport {};\n")
     fs.add_file(a, "/recursive/tsconfig.json", "{ \"compilerOptions\": { \"strict\": true, \"noEmit\": true }, \"files\": [\"a.ts\"] }")
     fs.add_file(a, "/recursive/a.ts", "type Json = string | number | boolean | null | Json[] | { [k: string]: Json };\nconst ok: Json = { a: [1, \"x\", { b: true }] };\nconst bad: Json = { a: [1, undefined] };\ntype Tree<T> = { value: T; children: Tree<T>[] };\nconst t: Tree<number> = { value: 1, children: [{ value: \"x\", children: [] }] };\ndeclare const p: Promise<Promise<number>>;\nconst a: Awaited<typeof p> = 1;\nconst b: string = null as any as Awaited<Promise<number>>;\nexport {};\n")
     fs.add_file(a, "/use/tsconfig.json", "{ \"compilerOptions\": { \"strict\": true, \"noEmit\": true }, \"files\": [\"a.ts\"] }")
@@ -223,4 +225,5 @@ fn main(a: Allocator, io: Io, files: Fs) !void {
     try run(a, io, files, "/missingprops3/tsconfig.json")
     try run(a, io, files, "/missingprops4/tsconfig.json")
     try run(a, io, files, "/missingprops5/tsconfig.json")
+    try run(a, io, files, "/missingprops6/tsconfig.json")
 }

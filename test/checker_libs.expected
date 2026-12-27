@@ -196,3 +196,9 @@ file /missingprops4/a.ts
 file /missingprops5/a.ts
   semantic TS2741 /missingprops5/a.ts(28,30): Property '"a\nb"' is missing in type '{}' but required in type '{ "a\nb": number; }'.
   semantic TS2739 /missingprops5/a.ts(63,65): Type '{}' is missing the following properties from type '{ "t\tb": number; "c\\d": number; }': "t\tb", "c\\d"
+=== /missingprops6/tsconfig.json
+file /missingprops6/a.ts
+  semantic TS2741 /missingprops6/a.ts(28,30): Property '"a\u2028b"' is missing in type '{}' but required in type '{ "a\u2028b": number; }'.
+  semantic TS2741 /missingprops6/a.ts(67,69): Property '"a\u2029b"' is missing in type '{}' but required in type '{ "a\u2029b": number; }'.
+  semantic TS2741 /missingprops6/a.ts(106,108): Property '"a\u0085b"' is missing in type '{}' but required in type '{ "a\u0085b": number; }'.
+  semantic TS2741 /missingprops6/a.ts(145,147): Property '"caf\u00e9"' is missing in type '{}' but required in type '{ café: number; }'.

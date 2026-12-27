@@ -5,6 +5,8 @@ uses alloc
 const tf = @import("typeflags.egg")
 const jsnum = @import("../jsnum/jsnum.egg")
 const jsnum_str = @import("../jsnum/string.egg")
+const scan_tokens = @import("../scanner/tokens.egg")
+const su_util = @import("../stringutil/util.egg")
 
 const TypeId = distinct u32
 const TYPE_ID_NONE: TypeId = 0
@@ -45,6 +47,7 @@ const PropertyInfo = struct {
     is_optional: bool
     is_readonly: bool
     is_method: bool // declared as a method (printed name(params): ret)
+    written_name: str // a string literal name as written in its declaration ("" otherwise)
 }
 
 const IndexInfo = struct {
@@ -860,7 +863,7 @@ const TypeStore = struct {
                 "",
                 [_]TypeId{ TYPE_ID_NONE }[0..0],
                 [_]TypeId{ TYPE_ID_NONE }[0..0],
-                [_]PropertyInfo{ PropertyInfo{ .name = "", .type_id = TYPE_ID_NONE, .is_optional = false, .is_readonly = false, .is_method = false } }[0..0],
+                [_]PropertyInfo{ PropertyInfo{ .name = "", .type_id = TYPE_ID_NONE, .is_optional = false, .is_readonly = false, .is_method = false, .written_name = "" } }[0..0],
                 [_]SignatureId{ SIGNATURE_ID_NONE }[0..0],
                 sigs[0..],
                 [_]IndexInfo{ IndexInfo{ .param_name = "", .key_type = TYPE_ID_NONE, .value_type = TYPE_ID_NONE, .is_readonly = false } }[0..0],
@@ -872,7 +875,7 @@ const TypeStore = struct {
             "",
             [_]TypeId{ TYPE_ID_NONE }[0..0],
             [_]TypeId{ TYPE_ID_NONE }[0..0],
-            [_]PropertyInfo{ PropertyInfo{ .name = "", .type_id = TYPE_ID_NONE, .is_optional = false, .is_readonly = false, .is_method = false } }[0..0],
+            [_]PropertyInfo{ PropertyInfo{ .name = "", .type_id = TYPE_ID_NONE, .is_optional = false, .is_readonly = false, .is_method = false, .written_name = "" } }[0..0],
             sigs[0..],
             [_]SignatureId{ SIGNATURE_ID_NONE }[0..0],
             [_]IndexInfo{ IndexInfo{ .param_name = "", .key_type = TYPE_ID_NONE, .value_type = TYPE_ID_NONE, .is_readonly = false } }[0..0],
@@ -1329,7 +1332,7 @@ fn new_type_store(a: Allocator) TypeStore {
         "",
         [_]TypeId{ TYPE_ID_NONE }[0..0],
         [_]TypeId{ TYPE_ID_NONE }[0..0],
-        [_]PropertyInfo{ PropertyInfo{ .name = "", .type_id = TYPE_ID_NONE, .is_optional = false, .is_readonly = false, .is_method = false } }[0..0],
+        [_]PropertyInfo{ PropertyInfo{ .name = "", .type_id = TYPE_ID_NONE, .is_optional = false, .is_readonly = false, .is_method = false, .written_name = "" } }[0..0],
         [_]SignatureId{ SIGNATURE_ID_NONE }[0..0],
         [_]SignatureId{ SIGNATURE_ID_NONE }[0..0],
         [_]IndexInfo{ IndexInfo{ .param_name = "", .key_type = TYPE_ID_NONE, .value_type = TYPE_ID_NONE, .is_readonly = false } }[0..0],
@@ -1946,7 +1949,8 @@ fn hex_digit(v: u8) u8 {
     return if (v < 10) '0' + v else 'a' + v - 10
 }
 
-// A member name written without quotes: an identifier or a decimal number.
+// A member name written without quotes: identifier text (Unicode-aware,
+// isIdentifierText) or a decimal number.
 fn is_plain_member_name(name: str) bool {
     if (@len(name) == 0) {
         return false
@@ -1961,20 +1965,31 @@ fn is_plain_member_name(name: str) bool {
         return @len(name) == 1 or name[0] != '0'
     }
     var i: i64 = 0
+    var first = true
     while (i < @len(name)) {
-        const c = name[i]
-        const letter = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_' or c == '$' or c >= 128
-        const digit = c >= '0' and c <= '9'
-        if (!letter and !(digit and i > 0)) {
+        const d = su_util.decode_rune(name[i..])
+        if (d.size == 0) {
             return false
         }
-        i = i + 1
+        if (first) {
+            if (!scan_tokens.is_identifier_start(d.r)) {
+                return false
+            }
+        } else if (!scan_tokens.is_identifier_part(d.r)) {
+            return false
+        }
+        first = false
+        i = i + d.size
     }
     return true
 }
 
-// A member name for a message: quoted as in a type when it must be.
-fn member_name_for_display(a: Allocator, name: str) str {
+// A member name for a message: as written when its declaration is a
+// string literal (symbolToString), else quoted as in a type when it must be.
+fn member_name_for_display(a: Allocator, name: str, written: str) str {
+    if (@len(written) != 0) {
+        return written
+    }
     if (is_plain_member_name(name)) {
         return name
     }

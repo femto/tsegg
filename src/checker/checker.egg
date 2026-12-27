@@ -6197,10 +6197,6 @@ const Checker = struct {
                     }
                 }
                 const saved_this = self.current_this_type
-                if (@len(method_nodes) != 0) {
-                    self.suppress_diags = self.suppress_diags + 1
-                    self.current_this_type = self.ts.any_type
-                }
                 var i: i64 = 0
                 while (i < @len(nodes)) {
                     const p = nodes[i]
@@ -6233,7 +6229,11 @@ const Checker = struct {
                         })
                     } else if (f.kind(p) == kind_gen.KIND_METHOD_DECLARATION) {
                         const md = f.method_declaration(p)
+                        self.suppress_diags = self.suppress_diags + 1
+                        self.current_this_type = self.ts.any_type
                         const mt = self.check_object_literal_method(a, f, p)
+                        self.suppress_diags = self.suppress_diags - 1
+                        self.current_this_type = saved_this
                         a.push(&method_slots, if (has_literal_property_name(f, md.name)) @len(props) else -1)
                         if (has_literal_property_name(f, md.name)) {
                             a.push(&props, types.PropertyInfo{
@@ -6251,7 +6251,6 @@ const Checker = struct {
                 if (@len(method_nodes) == 0) {
                     return self.new_object_literal_type(a, props[0..])
                 }
-                self.suppress_diags = self.suppress_diags - 1
                 self.current_this_type = self.new_object_literal_type(a, props[0..])
                 var mi: i64 = 0
                 while (mi < @len(method_nodes)) {

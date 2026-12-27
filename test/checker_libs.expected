@@ -192,3 +192,7 @@ file /missingprops4/a.ts
   semantic TS2741 /missingprops4/a.ts(28,30): Property '"a-b"' is missing in type '{}' but required in type '{ "a-b": number; }'.
   semantic TS2739 /missingprops4/a.ts(62,64): Type '{}' is missing the following properties from type '{ "it's": number; 'x"y': string; }': "it's", 'x"y'
   semantic TS2322 /missingprops4/a.ts(174,176): Type '[number]' is not assignable to type '{ 0: string; }'.
+=== /missingprops5/tsconfig.json
+file /missingprops5/a.ts
+  semantic TS2741 /missingprops5/a.ts(28,30): Property '"a\nb"' is missing in type '{}' but required in type '{ "a\nb": number; }'.
+  semantic TS2739 /missingprops5/a.ts(63,65): Type '{}' is missing the following properties from type '{ "t\tb": number; "c\\d": number; }': "t\tb", "c\\d"

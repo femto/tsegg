@@ -1902,13 +1902,48 @@ fn append_member_name(a: Allocator, inout out: Buf(u8), name: str) void {
     }
     const q: u8 = if (has_double) '\'' else '"'
     a.push(&out, q)
-    for (name) |c| {
+    // escapeString: control characters, the quote and the backslash, and
+    // the line and paragraph separators and next line.
+    var i: i64 = 0
+    while (i < @len(name)) {
+        const c = name[i]
+        i = i + 1
         if (c == q or c == '\\') {
             a.push(&out, '\\')
+            a.push(&out, c)
+        } else if (c == '\n') {
+            a.append_str(&out, "\\n")
+        } else if (c == '\t') {
+            a.append_str(&out, "\\t")
+        } else if (c == '\r') {
+            a.append_str(&out, "\\r")
+        } else if (c == 8) {
+            a.append_str(&out, "\\b")
+        } else if (c == 11) {
+            a.append_str(&out, "\\v")
+        } else if (c == 12) {
+            a.append_str(&out, "\\f")
+        } else if (c == 0) {
+            a.append_str(&out, "\\0")
+        } else if (c < 32) {
+            a.append_str(&out, "\\u00")
+            a.push(&out, hex_digit(c >> 4))
+            a.push(&out, hex_digit(c & 15))
+        } else if (c == 0xE2 and i + 1 < @len(name) and name[i] == 0x80 and (name[i + 1] == 0xA8 or name[i + 1] == 0xA9)) {
+            a.append_str(&out, if (name[i + 1] == 0xA8) "\\u2028" else "\\u2029")
+            i = i + 2
+        } else if (c == 0xC2 and i < @len(name) and name[i] == 0x85) {
+            a.append_str(&out, "\\u0085")
+            i = i + 1
+        } else {
+            a.push(&out, c)
         }
-        a.push(&out, c)
     }
     a.push(&out, q)
+}
+
+fn hex_digit(v: u8) u8 {
+    return if (v < 10) '0' + v else 'a' + v - 10
 }
 
 // A member name written without quotes: an identifier or a decimal number.

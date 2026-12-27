@@ -226,6 +226,7 @@ const Checker = struct {
     current_this_type: types.TypeId
     pending_lit_node: ast.NodeId // a variable's object-literal initializer, bound by bind_pending_literal
     pending_lit_name: str
+    literal_binding_name: str // the variable the literal whose methods are being ordered initializes
     pending_lit_const: bool
     pending_lit_decl: ast.NodeId
     current_this_param: types.TypeId // the this type `this` type nodes resolve to, while members are made
@@ -5181,7 +5182,7 @@ const Checker = struct {
             // A generator's returns are checked against the annotation's
             // TReturn (getIterationTypesOfGeneratorFunctionReturnType); any
             // when the annotation has none.
-            self.current_return_type = self.generator_return_of(a, self.current_return_type)
+            self.current_return_type = self.generator_return_of(a, self.current_return_type, self.current_function_async)
         } else if (self.current_return_type != types.TYPE_ID_NONE and self.current_function_async) {
             self.current_return_type = self.get_promised_type(self.current_return_type)
         }
@@ -5264,10 +5265,23 @@ const Checker = struct {
         return inferred
     }
 
+    // T of a Generator or AsyncGenerator delegate, else any.
+    fn generator_yield_of(self: Checker, t: types.TypeId) types.TypeId {
+        if (self.ts.kind(t) == types.TYPE_KIND_OBJECT) {
+            const obj = self.ts.objects[self.ts.data_idx(t)]
+            const targs = self.ts.type_ids_of(obj.type_args)
+            if ((obj.name == "Generator" or obj.name == "AsyncGenerator") and @len(targs) >= 1) {
+                return targs[0]
+            }
+        }
+        return self.ts.any_type
+    }
+
     // TReturn of a Generator or AsyncGenerator annotation, else any. A type
     // extending one has it as its return method's parameter (TReturn, or
-    // TReturn | PromiseLike<TReturn> for AsyncGenerator, awaited).
-    fn generator_return_of(inout self: Checker, a: Allocator, t: types.TypeId) types.TypeId {
+    // TReturn | PromiseLike<TReturn> for AsyncGenerator, awaited in an async
+    // generator).
+    fn generator_return_of(inout self: Checker, a: Allocator, t: types.TypeId, is_async: bool) types.TypeId {
         if (self.ts.kind(t) == types.TYPE_KIND_OBJECT) {
             const obj = self.ts.objects[self.ts.data_idx(t)]
             const targs = self.ts.type_ids_of(obj.type_args)
@@ -5285,7 +5299,7 @@ const Checker = struct {
                         }
                     }
                     if (first != types.TYPE_ID_NONE) {
-                        return self.get_awaited_type(a, first)
+                        return if (is_async) self.get_awaited_type(a, first) else first
                     }
                 }
             }
@@ -6338,6 +6352,8 @@ const Checker = struct {
                     return lit_t
                 }
                 const pr_start = @as(i64, self.ts.objects[self.ts.data_idx(lit_t)].props.start)
+                const saved_binding = self.literal_binding_name
+                self.literal_binding_name = ""
                 self.bind_pending_literal(a, n, lit_t)
                 self.current_this_type = lit_t
                 var state: Buf(i64) = .empty
@@ -6353,6 +6369,7 @@ const Checker = struct {
                     mi = mi + 1
                 }
                 self.current_this_type = saved_this
+                self.literal_binding_name = saved_binding
                 return lit_t
             }
             kind_gen.KIND_PREFIX_UNARY_EXPRESSION => {
@@ -6420,7 +6437,7 @@ const Checker = struct {
                             }
                             yt = if (@len(tes) == 0) self.ts.never_type else self.ts.get_union_type(a, tes[0..])
                         } else {
-                            yt = self.ts.any_type
+                            yt = self.generator_yield_of(yt)
                         }
                         if (self.current_function_async) {
                             yt = self.get_awaited_type(a, yt)
@@ -6455,6 +6472,7 @@ const Checker = struct {
             return
         }
         self.update_or_define_value(a, self.pending_lit_name, t, self.pending_lit_const, self.pending_lit_decl)
+        self.literal_binding_name = self.pending_lit_name
         self.pending_lit_node = ast.NODE_ID_NONE
     }
 
@@ -6466,7 +6484,7 @@ const Checker = struct {
         var refs: Buf(str) = .empty
         defer a.free(refs)
         if (md.body != ast.NODE_ID_NONE) {
-            this_member_refs(a, f, md.body, &refs)
+            this_member_refs(a, f, md.body, self.literal_binding_name, &refs)
         }
         for (refs) |r| {
             var j: i64 = 0
@@ -7351,6 +7369,21 @@ const Checker = struct {
         if (self.ts.kind(t) != types.TYPE_KIND_OBJECT and self.ts.kind(t) != types.TYPE_KIND_INTERSECTION) {
             return t
         }
+        if (self.ts.kind(t) == types.TYPE_KIND_INTERSECTION) {
+            // An intersection with a type parameter keeps its identity (Go
+            // makes Awaited<T & U>, which the port does not have).
+            const ims = self.type_members_copy(a, t)
+            var generic = false
+            for (ims[0..]) |m| {
+                if (self.ts.kind(m) == types.TYPE_KIND_TYPE_PARAMETER) {
+                    generic = true
+                }
+            }
+            a.free(ims)
+            if (generic) {
+                return t
+            }
+        }
         const v = self.promised_type_of_thenable(a, t)
         if (v == types.TYPE_ID_NONE) {
             return t
@@ -7675,34 +7708,59 @@ fn has_literal_type_parameter(f: ast.AstStore, params: ast.NodeListId) bool {
 // literal or a numeric literal ("" for a computed or missing name).
 // The names of this.name accesses in body whose this is the enclosing
 // method's: functions other than arrows, and classes, bind their own.
-fn this_member_refs(a: Allocator, f: ast.AstStore, body: ast.NodeId, inout out: Buf(str)) void {
+// Also binding.name accesses when the literal initializes a variable named
+// binding; those are followed into nested functions too.
+fn this_member_refs(a: Allocator, f: ast.AstStore, body: ast.NodeId, binding: str, inout out: Buf(str)) void {
     var stack: Buf(ast.NodeId) = .empty
     defer a.free(stack)
+    var live: Buf(bool) = .empty // whether this is still the method's
+    defer a.free(live)
     a.push(&stack, body)
+    a.push(&live, true)
     while (a.pop(&stack)) |node| {
+        var this_live = false
+        if (a.pop(&live)) |l| {
+            this_live = l
+        }
         const k = f.kind(node)
         if (node != body and (k == kind_gen.KIND_FUNCTION_EXPRESSION or k == kind_gen.KIND_FUNCTION_DECLARATION or
             k == kind_gen.KIND_METHOD_DECLARATION or k == kind_gen.KIND_GET_ACCESSOR or k == kind_gen.KIND_SET_ACCESSOR or
             k == kind_gen.KIND_CONSTRUCTOR or k == kind_gen.KIND_CLASS_DECLARATION or k == kind_gen.KIND_CLASS_EXPRESSION)) {
-            continue
+            this_live = false
+            if (@len(binding) == 0) {
+                continue
+            }
         }
         if (k == kind_gen.KIND_PROPERTY_ACCESS_EXPRESSION) {
             const pa = f.property_access_expression(node)
-            if (is_this_expression(f, pa.expression) and f.kind(pa.name) == kind_gen.KIND_IDENTIFIER) {
+            if ((this_live and is_this_expression(f, pa.expression) or is_binding_reference(f, pa.expression, binding)) and f.kind(pa.name) == kind_gen.KIND_IDENTIFIER) {
                 a.push(&out, f.identifier(pa.name).text)
             }
         } else if (k == kind_gen.KIND_ELEMENT_ACCESS_EXPRESSION) {
             const ea = f.element_access_expression(node)
-            if (is_this_expression(f, ea.expression) and ea.argument_expression != ast.NODE_ID_NONE and
+            if ((this_live and is_this_expression(f, ea.expression) or is_binding_reference(f, ea.expression, binding)) and ea.argument_expression != ast.NODE_ID_NONE and
                 (f.kind(ea.argument_expression) == kind_gen.KIND_STRING_LITERAL or f.kind(ea.argument_expression) == kind_gen.KIND_NO_SUBSTITUTION_TEMPLATE_LITERAL or f.kind(ea.argument_expression) == kind_gen.KIND_NUMERIC_LITERAL)) {
                 a.push(&out, literal_name_text(f, ea.argument_expression))
             }
         }
         _ = f.for_each_child(node, fn(c: ast.NodeId) bool {
             a.push(&stack, c)
+            a.push(&live, this_live)
             return false
         })
     }
+}
+
+// The identifier binding, possibly parenthesized.
+fn is_binding_reference(f: ast.AstStore, n: ast.NodeId, binding: str) bool {
+    if (@len(binding) == 0) {
+        return false
+    }
+    var e = n
+    while (e != ast.NODE_ID_NONE and f.kind(e) == kind_gen.KIND_PARENTHESIZED_EXPRESSION) {
+        e = f.parenthesized_expression(e).expression
+    }
+    return e != ast.NODE_ID_NONE and f.kind(e) == kind_gen.KIND_IDENTIFIER and f.identifier(e).text == binding
 }
 
 // this, possibly parenthesized.
@@ -7921,6 +7979,7 @@ fn check_program(a: Allocator, f: ast.AstStore, sink symbols: sym.SymbolStore, s
         .current_this_type = types.TYPE_ID_NONE,
         .pending_lit_node = ast.NODE_ID_NONE,
         .pending_lit_name = "",
+        .literal_binding_name = "",
         .pending_lit_const = false,
         .pending_lit_decl = ast.NODE_ID_NONE,
         .current_this_param = types.TYPE_ID_NONE,

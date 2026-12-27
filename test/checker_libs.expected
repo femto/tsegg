@@ -246,3 +246,9 @@ file /missingprops13/a.ts
   semantic TS2322 /missingprops13/a.ts(764,768): Type 'number' is not assignable to type 'string'.
   semantic TS2322 /missingprops13/a.ts(876,881): Type 'number' is not assignable to type 'string'.
   semantic TS2322 /missingprops13/a.ts(925,926): Type 'number' is not assignable to type 'string'.
+=== /missingprops14/tsconfig.json
+file /missingprops14/a.ts
+  semantic TS2322 /missingprops14/a.ts(213,219): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /missingprops14/a.ts(390,396): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /missingprops14/a.ts(741,746): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /missingprops14/a.ts(833,838): Type 'number' is not assignable to type 'string'.

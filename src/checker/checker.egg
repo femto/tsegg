@@ -224,7 +224,6 @@ const Checker = struct {
     scope_depth: i64
     current_return_type: types.TypeId
     current_this_type: types.TypeId
-    this_used: bool // a this expression was checked (object-literal methods)
     current_this_param: types.TypeId // the this type `this` type nodes resolve to, while members are made
     skip_this_defaults: bool // this defaults stay, except while an instantiated base's members are inherited
     named_members_only: bool // property lookups do not fall back to index signatures (member presence)
@@ -6131,7 +6130,6 @@ const Checker = struct {
             kind_gen.KIND_FALSE_KEYWORD => { return self.ts.false_type }
             kind_gen.KIND_NULL_KEYWORD => { return self.ts.null_type }
             kind_gen.KIND_THIS_KEYWORD => {
-                self.this_used = true
                 return if (self.current_this_type != types.TYPE_ID_NONE) self.current_this_type else self.ts.any_type
             }
             kind_gen.KIND_IDENTIFIER => {
@@ -6216,10 +6214,10 @@ const Checker = struct {
                 // signature from its annotations (an unannotated return is
                 // any); each body is then checked once with that type as
                 // this, and the method's member is updated in place, so a
-                // later method sees an earlier one's inferred return. A
-                // method that used this before a later unannotated method was
-                // inferred is checked once more (its diagnostics again, which
-                // are dropped as duplicates).
+                // later method sees an earlier one's inferred return. The
+                // methods are checked in dependency order (a this.m reference
+                // to an unannotated sibling checks that sibling first), each
+                // once; a cycle leaves the provisional any.
                 var method_nodes: Buf(ast.NodeId) = .empty
                 defer a.free(method_nodes)
                 var method_slots: Buf(i64) = .empty
@@ -6285,28 +6283,18 @@ const Checker = struct {
                 }
                 const pr_start = @as(i64, self.ts.objects[self.ts.data_idx(lit_t)].props.start)
                 self.current_this_type = lit_t
-                const saved_used = self.this_used
-                var used: Buf(bool) = .empty
-                defer a.free(used)
+                var state: Buf(i64) = .empty
+                defer a.free(state)
+                for (method_nodes) |_| {
+                    a.push(&state, 0)
+                }
                 var mi: i64 = 0
                 while (mi < @len(method_nodes)) {
-                    self.this_used = false
-                    self.check_literal_method_into(a, f, method_nodes[mi], method_slots[mi], pr_start)
-                    a.push(&used, self.this_used)
+                    if (state[mi] == 0) {
+                        self.check_literal_method_ordered(a, f, method_nodes[0..], method_slots[0..], &state, mi, pr_start)
+                    }
                     mi = mi + 1
                 }
-                var later_inferred = false
-                mi = @len(method_nodes) - 1
-                while (mi >= 0) {
-                    if (used[mi] and later_inferred) {
-                        self.check_literal_method_into(a, f, method_nodes[mi], method_slots[mi], pr_start)
-                    }
-                    if (f.method_declaration(method_nodes[mi]).type_ == ast.NODE_ID_NONE) {
-                        later_inferred = true
-                    }
-                    mi = mi - 1
-                }
-                self.this_used = saved_used
                 self.current_this_type = saved_this
                 return lit_t
             }
@@ -6397,6 +6385,32 @@ const Checker = struct {
                 return self.ts.any_type
             }
         }
+    }
+
+    // Checks method mi after the unannotated siblings its body reaches through
+    // this.name (state: 0 unchecked, 1 in progress, 2 done).
+    fn check_literal_method_ordered(inout self: Checker, a: Allocator, f: ast.AstStore, methods: []ast.NodeId, slots: []i64, inout state: Buf(i64), mi: i64, pr_start: i64) void {
+        state[mi] = 1
+        const md = f.method_declaration(methods[mi])
+        var refs: Buf(str) = .empty
+        defer a.free(refs)
+        if (md.body != ast.NODE_ID_NONE) {
+            this_member_refs(a, f, md.body, &refs)
+        }
+        for (refs) |r| {
+            var j: i64 = 0
+            while (j < @len(methods)) {
+                if (state[j] == 0) {
+                    const mj = f.method_declaration(methods[j])
+                    if (mj.type_ == ast.NODE_ID_NONE and has_literal_property_name(f, mj.name) and literal_property_name(f, mj.name) == r) {
+                        self.check_literal_method_ordered(a, f, methods, slots, &state, j, pr_start)
+                    }
+                }
+                j = j + 1
+            }
+        }
+        self.check_literal_method_into(a, f, methods[mi], slots[mi], pr_start)
+        state[mi] = 2
     }
 
     // Checks an object-literal method and stores its type in the literal's
@@ -7588,6 +7602,32 @@ fn has_literal_type_parameter(f: ast.AstStore, params: ast.NodeListId) bool {
 
 // An object literal property's name when it is an identifier, a string
 // literal or a numeric literal ("" for a computed or missing name).
+// The names of this.name accesses in body whose this is the enclosing
+// method's: functions other than arrows, and classes, bind their own.
+fn this_member_refs(a: Allocator, f: ast.AstStore, body: ast.NodeId, inout out: Buf(str)) void {
+    var stack: Buf(ast.NodeId) = .empty
+    defer a.free(stack)
+    a.push(&stack, body)
+    while (a.pop(&stack)) |node| {
+        const k = f.kind(node)
+        if (node != body and (k == kind_gen.KIND_FUNCTION_EXPRESSION or k == kind_gen.KIND_FUNCTION_DECLARATION or
+            k == kind_gen.KIND_METHOD_DECLARATION or k == kind_gen.KIND_GET_ACCESSOR or k == kind_gen.KIND_SET_ACCESSOR or
+            k == kind_gen.KIND_CONSTRUCTOR or k == kind_gen.KIND_CLASS_DECLARATION or k == kind_gen.KIND_CLASS_EXPRESSION)) {
+            continue
+        }
+        if (k == kind_gen.KIND_PROPERTY_ACCESS_EXPRESSION) {
+            const pa = f.property_access_expression(node)
+            if (f.kind(pa.expression) == kind_gen.KIND_THIS_KEYWORD and f.kind(pa.name) == kind_gen.KIND_IDENTIFIER) {
+                a.push(&out, f.identifier(pa.name).text)
+            }
+        }
+        _ = f.for_each_child(node, fn(c: ast.NodeId) bool {
+            a.push(&stack, c)
+            return false
+        })
+    }
+}
+
 fn is_generator_function(f: ast.AstStore, n: ast.NodeId) bool {
     if (n == ast.NODE_ID_NONE) {
         return false
@@ -7782,7 +7822,6 @@ fn check_program(a: Allocator, f: ast.AstStore, sink symbols: sym.SymbolStore, s
         .scope_depth = 0,
         .current_return_type = types.TYPE_ID_NONE,
         .current_this_type = types.TYPE_ID_NONE,
-        .this_used = false,
         .current_this_param = types.TYPE_ID_NONE,
         .skip_this_defaults = true,
         .named_members_only = false,

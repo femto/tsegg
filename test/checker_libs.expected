@@ -257,3 +257,16 @@ file /missingprops15/a.ts
   semantic TS2322 /missingprops15/a.ts(194,200): Type 'string' is not assignable to type 'number'.
   semantic TS2322 /missingprops15/a.ts(325,329): Type 'Generator<number, void, unknown>' is not assignable to type 'Generator<string, void, unknown>'.
   semantic TS2322 /missingprops15/a.ts(470,475): Type 'AsyncGenerator<number, void, unknown>' is not assignable to type 'AsyncGenerator<string, void, unknown>'.
+=== /missingprops16/tsconfig.json
+file /missingprops16/a.ts
+  semantic TS2322 /missingprops16/a.ts(264,267): Type 'Generator<number, void, any>' is not assignable to type 'Generator<string, void, unknown>'.
+  semantic TS2322 /missingprops16/a.ts(357,360): Type 'Generator<number, void, any>' is not assignable to type 'Generator<string, void, unknown>'.
+  semantic TS2322 /missingprops16/a.ts(449,452): Type 'Generator<number, void, unknown>' is not assignable to type 'Generator<string, void, unknown>'.
+  semantic TS2322 /missingprops16/a.ts(541,544): Type 'Generator<[string, number], void, unknown>' is not assignable to type 'Generator<string, void, unknown>'.
+  semantic TS2322 /missingprops16/a.ts(632,635): Type 'Generator<string, void, unknown>' is not assignable to type 'Generator<number, void, unknown>'.
+  semantic TS2322 /missingprops16/a.ts(731,734): Type 'AsyncGenerator<number, void, any>' is not assignable to type 'AsyncGenerator<string, void, unknown>'.
+  semantic TS2322 /missingprops16/a.ts(834,837): Type 'AsyncGenerator<number, void, any>' is not assignable to type 'AsyncGenerator<string, void, unknown>'.
+=== /missingprops17/tsconfig.json
+file /missingprops17/a.ts
+  semantic TS2322 /missingprops17/a.ts(128,133): Type 'string' is not assignable to type 'number'.
+  semantic TS2322 /missingprops17/a.ts(190,196): Type 'string' is not assignable to type 'number'.

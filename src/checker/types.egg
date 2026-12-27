@@ -1703,7 +1703,7 @@ fn write_type_in(a: Allocator, ts: TypeStore, id: TypeId, infer: []TypeId, inout
                     var mi: i64 = 0
                     while (mi < @len(msigs)) {
                         if (mi > 0) { a.push(&out, ' ') }
-                        a.append_str(&out, p.name)
+                        append_member_name(a, &out, p.name)
                         if (p.is_optional) {
                             a.push(&out, '?')
                         }
@@ -1717,7 +1717,7 @@ fn write_type_in(a: Allocator, ts: TypeStore, id: TypeId, infer: []TypeId, inout
                 if (p.is_readonly) {
                     a.append_str(&out, "readonly ")
                 }
-                a.append_str(&out, p.name)
+                append_member_name(a, &out, p.name)
                 if (p.is_optional) {
                     a.push(&out, '?')
                 }
@@ -1885,4 +1885,66 @@ fn method_object_of(ts: TypeStore, t: TypeId) TypeId {
         return TYPE_ID_NONE
     }
     return t
+}
+
+// A member's name as written: an identifier or a number as it is, another
+// name quoted (double quotes, single when it holds a double quote).
+fn append_member_name(a: Allocator, inout out: Buf(u8), name: str) void {
+    if (is_plain_member_name(name)) {
+        a.append_str(&out, name)
+        return
+    }
+    var has_double = false
+    for (name) |c| {
+        if (c == '"') {
+            has_double = true
+        }
+    }
+    const q: u8 = if (has_double) '\'' else '"'
+    a.push(&out, q)
+    for (name) |c| {
+        if (c == q or c == '\\') {
+            a.push(&out, '\\')
+        }
+        a.push(&out, c)
+    }
+    a.push(&out, q)
+}
+
+// A member name written without quotes: an identifier or a decimal number.
+fn is_plain_member_name(name: str) bool {
+    if (@len(name) == 0) {
+        return false
+    }
+    var all_digits = true
+    for (name) |c| {
+        if (c < '0' or c > '9') {
+            all_digits = false
+        }
+    }
+    if (all_digits) {
+        return @len(name) == 1 or name[0] != '0'
+    }
+    var i: i64 = 0
+    while (i < @len(name)) {
+        const c = name[i]
+        const letter = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_' or c == '$' or c >= 128
+        const digit = c >= '0' and c <= '9'
+        if (!letter and !(digit and i > 0)) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// A member name for a message: quoted as in a type when it must be.
+fn member_name_for_display(a: Allocator, name: str) str {
+    if (is_plain_member_name(name)) {
+        return name
+    }
+    var out: Buf(u8) = .empty
+    defer a.free(out)
+    append_member_name(a, &out, name)
+    return a.leak(out)
 }

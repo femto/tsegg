@@ -684,9 +684,14 @@ const Relater = struct {
                 }
                 ti_i = ti_i + 1
             }
+            // Its fixed elements are its members "0", "1", ... (optional ones optional).
+            var tprops: Buf(types.PropertyInfo) = .empty
+            defer a.free(tprops)
+            a.push(&tprops, len_prop[0])
+            push_tuple_element_props(a, ts, source, &tprops)
             return self.check_structural_members(
                 a, ts, tf.OBJECT_FLAGS_INTERFACE,
-                len_prop[0..], [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0], [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0],
+                tprops[0..], [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0], [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0],
                 [_]types.IndexInfo{ types.IndexInfo{ .param_name = "", .key_type = types.TYPE_ID_NONE, .value_type = types.TYPE_ID_NONE, .is_readonly = false } }[0..0],
                 ts.props_of(to.props), ts.sig_ids_of(to.call_sigs), ts.sig_ids_of(to.construct_sigs),
                 [_]types.IndexInfo{ types.IndexInfo{ .param_name = "", .key_type = types.TYPE_ID_NONE, .value_type = types.TYPE_ID_NONE, .is_readonly = false } }[0..0],
@@ -847,6 +852,7 @@ const Relater = struct {
             } else if (ts.kind(m) == types.TYPE_KIND_TUPLE) {
                 all_anonymous = false
                 a.push(&merged_props, types.PropertyInfo{ .name = "length", .type_id = ts.number_type, .is_optional = false, .is_readonly = false, .is_method = false })
+                push_tuple_element_props(a, ts, m, &merged_props)
             }
             i = i + 1
         }
@@ -1240,4 +1246,32 @@ fn new_relater(opts: RelaterOptions) Relater {
         .tp_dst = .empty,
         .used_assumption = false,
     }
+}
+
+// A tuple's fixed elements as its members "0", "1", ... (an optional
+// element an optional member); rest and variadic ones are not members.
+fn push_tuple_element_props(a: Allocator, ts: types.TypeStore, tuple: types.TypeId, inout props: Buf(types.PropertyInfo)) void {
+    const td = ts.tuples[ts.data_idx(tuple)]
+    const elems = ts.type_ids_of(td.element_types)
+    const flags = ts.elem_flags_of(td.element_flags)
+    var i: i64 = 0
+    while (i < @len(elems)) {
+        const fl = if (i < @len(flags)) flags[i] else tf.ELEMENT_FLAGS_REQUIRED
+        if ((fl & (tf.ELEMENT_FLAGS_REST | tf.ELEMENT_FLAGS_VARIADIC)) != 0) {
+            break
+        }
+        var name: Buf(u8) = .empty
+        defer a.free(name)
+        append_decimal(a, &name, i)
+        const leaked = a.leak(name)
+        a.push(&props, types.PropertyInfo{ .name = leaked, .type_id = elems[i], .is_optional = (fl & tf.ELEMENT_FLAGS_OPTIONAL) != 0, .is_readonly = td.is_readonly, .is_method = false })
+        i = i + 1
+    }
+}
+
+fn append_decimal(a: Allocator, inout out: Buf(u8), n: i64) void {
+    if (n >= 10) {
+        append_decimal(a, &out, n / 10)
+    }
+    a.push(&out, @as(u8, '0' + @as(u8, n % 10)))
 }

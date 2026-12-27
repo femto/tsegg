@@ -5252,7 +5252,7 @@ const Checker = struct {
                 continue
             }
             if (!p.is_optional and self.get_property_type(a, lookup, p.name) == types.TYPE_ID_NONE) {
-                a.push(&names, p.name)
+                a.push(&names, types.member_name_for_display(a, p.name))
             }
         }
         self.named_members_only = saved_named

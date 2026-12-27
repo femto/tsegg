@@ -214,3 +214,10 @@ file /missingprops8/a.ts
   semantic TS2741 /missingprops8/a.ts(138,139): Property '""' is missing in type '{}' but required in type '{ "": number; }'.
   semantic TS2741 /missingprops8/a.ts(188,190): Property '""' is missing in type '{}' but required in type 'E'.
   semantic TS2741 /missingprops8/a.ts(233,234): Property '""' is missing in type '{}' but required in type 'I'.
+=== /missingprops9/tsconfig.json
+file /missingprops9/a.ts
+  semantic TS2304 /missingprops9/a.ts(32,39): Cannot find name 'Missing'.
+  semantic TS2304 /missingprops9/a.ts(57,64): Cannot find name 'Missing'.
+  semantic TS2304 /missingprops9/a.ts(67,74): Cannot find name 'Missing'.
+  semantic TS2322 /missingprops9/a.ts(365,366): Type '() => string' is not assignable to type '() => number'.
+  semantic TS2739 /missingprops9/a.ts(393,395): Type '{}' is missing the following properties from type '{ m(): number; k: number; }': m, k

@@ -3890,7 +3890,13 @@ const Checker = struct {
             switch (f.kind(m)) {
                 kind_gen.KIND_PROPERTY_DECLARATION => {
                     const pd = f.property_declaration(m)
-                    if (has_literal_property_name(f, pd.name) and !te.has_any_modifier(f, pd.modifiers, mf.MODIFIER_FLAGS_STATIC)) {
+                    if (te.has_any_modifier(f, pd.modifiers, mf.MODIFIER_FLAGS_STATIC)) {
+                        // Static members belong to the constructor type, but
+                        // their annotations still resolve (TS2304 etc.).
+                        if (pd.type_ != ast.NODE_ID_NONE) {
+                            _ = self.get_type_from_type_node(a, f, pd.type_)
+                        }
+                    } else if (has_literal_property_name(f, pd.name)) {
                         const is_opt = pd.postfix_token != ast.NODE_ID_NONE and f.kind(pd.postfix_token) == kind_gen.KIND_QUESTION_TOKEN
                         const is_ro = te.has_any_modifier(f, pd.modifiers, mf.MODIFIER_FLAGS_READONLY)
                         var pt = self.ts.any_type
@@ -3916,7 +3922,9 @@ const Checker = struct {
                 }
                 kind_gen.KIND_METHOD_DECLARATION => {
                     const md = f.method_declaration(m)
-                    if (has_literal_property_name(f, md.name) and !te.has_any_modifier(f, md.modifiers, mf.MODIFIER_FLAGS_STATIC)) {
+                    if (te.has_any_modifier(f, md.modifiers, mf.MODIFIER_FLAGS_STATIC)) {
+                        _ = self.get_method_type(a, f, md.type_parameters, md.parameters, md.type_)
+                    } else if (has_literal_property_name(f, md.name)) {
                         const m_opt = md.postfix_token != ast.NODE_ID_NONE and f.kind(md.postfix_token) == kind_gen.KIND_QUESTION_TOKEN
                         var fn_t = self.get_method_type(a, f, md.type_parameters, md.parameters, md.type_)
                         if (m_opt) {
@@ -5415,12 +5423,19 @@ const Checker = struct {
             if (f.kind(p) == kind_gen.KIND_PROPERTY_ASSIGNMENT) {
                 const pa = f.property_assignment(p)
                 const name = literal_property_name(f, pa.name)
-                if (@len(name) != 0) {
+                if (has_literal_property_name(f, pa.name)) {
                     reported = self.elaborate_element(a, f, source, target, pa.name, pa.initializer, name, -1) or reported
                 }
             } else if (f.kind(p) == kind_gen.KIND_SHORTHAND_PROPERTY_ASSIGNMENT) {
                 const spa = f.shorthand_property_assignment(p)
                 reported = self.elaborate_element(a, f, source, target, spa.name, ast.NODE_ID_NONE, f.identifier(spa.name).text, -1) or reported
+            } else if (f.kind(p) == kind_gen.KIND_METHOD_DECLARATION) {
+                // Like a shorthand: no expression to dig into (Go:
+                // generateObjectLiteralElements).
+                const md = f.method_declaration(p)
+                if (has_literal_property_name(f, md.name)) {
+                    reported = self.elaborate_element(a, f, source, target, md.name, ast.NODE_ID_NONE, literal_property_name(f, md.name), -1) or reported
+                }
             }
         }
         return reported
@@ -5889,7 +5904,7 @@ const Checker = struct {
             if (f.kind(p) == kind_gen.KIND_PROPERTY_ASSIGNMENT) {
                 const pa = f.property_assignment(p)
                 const name = literal_property_name(f, pa.name)
-                if (@len(name) == 0) {
+                if (!has_literal_property_name(f, pa.name)) {
                     _ = self.check_expression(a, f, pa.initializer)
                     continue
                 }
@@ -5915,6 +5930,19 @@ const Checker = struct {
                     .is_method = false,
                     .written_name = "",
                 })
+            } else if (f.kind(p) == kind_gen.KIND_METHOD_DECLARATION) {
+                const md = f.method_declaration(p)
+                const mt = self.check_object_literal_method(a, f, p)
+                if (has_literal_property_name(f, md.name)) {
+                    a.push(&props, types.PropertyInfo{
+                        .name = literal_property_name(f, md.name),
+                        .type_id = mt,
+                        .is_optional = false,
+                        .is_readonly = false,
+                        .is_method = true,
+                        .written_name = "",
+                    })
+                }
             }
         }
         const t = self.ts.new_object_type(
@@ -6062,7 +6090,7 @@ const Checker = struct {
                         const raw_val = self.check_expression(a, f, pa.initializer)
                         const val_t = self.widen_literal_type(raw_val)
                         const pname = literal_property_name(f, pa.name)
-                        if (@len(pname) != 0) {
+                        if (has_literal_property_name(f, pa.name)) {
                             a.push(&props, types.PropertyInfo{
                                 .name = pname,
                                 .type_id = val_t,
@@ -6084,6 +6112,19 @@ const Checker = struct {
                             .is_method = false,
                             .written_name = "",
                         })
+                    } else if (f.kind(p) == kind_gen.KIND_METHOD_DECLARATION) {
+                        const md = f.method_declaration(p)
+                        const mt = self.check_object_literal_method(a, f, p)
+                        if (has_literal_property_name(f, md.name)) {
+                            a.push(&props, types.PropertyInfo{
+                                .name = literal_property_name(f, md.name),
+                                .type_id = mt,
+                                .is_optional = false,
+                                .is_readonly = false,
+                                .is_method = true,
+                                .written_name = "",
+                            })
+                        }
                     }
                     i = i + 1
                 }
@@ -6161,6 +6202,15 @@ const Checker = struct {
                 return self.ts.any_type
             }
         }
+    }
+
+    // An object-literal method is typed like a function expression: its
+    // return type comes from the annotation or the body.
+    fn check_object_literal_method(inout self: Checker, a: Allocator, f: ast.AstStore, n: ast.NodeId) types.TypeId {
+        const md = f.method_declaration(n)
+        const ret = self.check_function_body(a, f, md.type_parameters, md.parameters, md.type_, md.body)
+        const sig = self.build_signature_ex(a, f, md.type_parameters, md.parameters, md.type_, ret, tf.SIGNATURE_KIND_CALL)
+        return self.ts.new_function_type(a, sig)
     }
 
     fn check_binary_expression(inout self: Checker, a: Allocator, f: ast.AstStore, n: ast.NodeId) types.TypeId {

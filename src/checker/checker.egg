@@ -3890,7 +3890,7 @@ const Checker = struct {
             switch (f.kind(m)) {
                 kind_gen.KIND_PROPERTY_DECLARATION => {
                     const pd = f.property_declaration(m)
-                    if (pd.name != ast.NODE_ID_NONE and f.kind(pd.name) == kind_gen.KIND_IDENTIFIER) {
+                    if (@len(literal_property_name(f, pd.name)) != 0) {
                         const is_opt = pd.postfix_token != ast.NODE_ID_NONE and f.kind(pd.postfix_token) == kind_gen.KIND_QUESTION_TOKEN
                         const is_ro = te.has_any_modifier(f, pd.modifiers, mf.MODIFIER_FLAGS_READONLY)
                         var pt = self.ts.any_type
@@ -3905,26 +3905,26 @@ const Checker = struct {
                             pt = self.add_undefined_if_strict(a, pt)
                         }
                         a.push(&props, types.PropertyInfo{
-                            .name = f.identifier(pd.name).text,
+                            .name = literal_property_name(f, pd.name),
                             .type_id = pt,
                             .is_optional = is_opt,
                             .is_readonly = is_ro,
                             .is_method = false,
-                            .written_name = "",
+                            .written_name = string_literal_source_text(f, pd.name),
                         })
                     }
                 }
                 kind_gen.KIND_METHOD_DECLARATION => {
                     const md = f.method_declaration(m)
-                    if (md.name != ast.NODE_ID_NONE and f.kind(md.name) == kind_gen.KIND_IDENTIFIER) {
+                    if (@len(literal_property_name(f, md.name)) != 0) {
                         const fn_t = self.get_method_type(a, f, md.type_parameters, md.parameters, md.type_)
                         a.push(&props, types.PropertyInfo{
-                            .name = f.identifier(md.name).text,
+                            .name = literal_property_name(f, md.name),
                             .type_id = fn_t,
                             .is_optional = false,
                             .is_readonly = false,
                             .is_method = true,
-                            .written_name = "",
+                            .written_name = string_literal_source_text(f, md.name),
                         })
                     }
                 }
@@ -4001,14 +4001,14 @@ const Checker = struct {
                 }
             }
             a.push(&member_types, mt)
-            if (em.name != ast.NODE_ID_NONE and f.kind(em.name) == kind_gen.KIND_IDENTIFIER) {
+            if (@len(literal_property_name(f, em.name)) != 0) {
                 a.push(&props, types.PropertyInfo{
-                    .name = f.identifier(em.name).text,
+                    .name = literal_property_name(f, em.name),
                     .type_id = mt,
                     .is_optional = false,
                     .is_readonly = true,
                     .is_method = false,
-                    .written_name = "",
+                    .written_name = string_literal_source_text(f, em.name),
                 })
             }
             i = i + 1
@@ -4066,9 +4066,9 @@ const Checker = struct {
                 }
                 kind_gen.KIND_METHOD_SIGNATURE => {
                     const ms = f.method_signature_declaration(m)
-                    if (ms.name != ast.NODE_ID_NONE and f.kind(ms.name) == kind_gen.KIND_IDENTIFIER) {
+                    if (@len(literal_property_name(f, ms.name)) != 0) {
                         const is_opt = ms.postfix_token != ast.NODE_ID_NONE and f.kind(ms.postfix_token) == kind_gen.KIND_QUESTION_TOKEN
-                        const mname = f.identifier(ms.name).text
+                        const mname = literal_property_name(f, ms.name)
                         // Overloads: one property whose type has every
                         // signature, in declaration order.
                         const prev = rel.find_prop_by_name(props[0..], mname)
@@ -4104,12 +4104,12 @@ const Checker = struct {
                                 fn_t = self.add_undefined_if_strict(a, fn_t)
                             }
                             a.push(&props, types.PropertyInfo{
-                                .name = f.identifier(ms.name).text,
+                                .name = mname,
                                 .type_id = fn_t,
                                 .is_optional = is_opt,
                                 .is_readonly = false,
                                 .is_method = true,
-                                .written_name = "",
+                                .written_name = string_literal_source_text(f, ms.name),
                             })
                         }
                     }
@@ -5250,13 +5250,10 @@ const Checker = struct {
         }
         const saved_named = self.named_members_only
         self.named_members_only = true
-        var tuple_len: i64 = -1
-        if (src_kind == types.TYPE_KIND_TUPLE) {
-            tuple_len = @as(i64, self.ts.tuples[self.ts.data_idx(source)].element_types.len)
-        }
         for (tprops[0..]) |p| {
-            // A tuple's elements are its members "0", "1", ...
-            if (tuple_len >= 0 and is_index_below(p.name, tuple_len)) {
+            // A tuple's fixed elements are its members "0", "1", ..., also
+            // as an intersection's constituent.
+            if (self.tuple_has_member(source, p.name)) {
                 continue
             }
             if (!p.is_optional and self.get_property_type(a, lookup, p.name) == types.TYPE_ID_NONE) {
@@ -5296,6 +5293,34 @@ const Checker = struct {
             self.error_at_node(a, f, error_node, dg.TYPE_0_IS_MISSING_THE_FOLLOWING_PROPERTIES_FROM_TYPE_1_COLON_2, [_]str{ s_str, t_str, joined }[0..])
         }
         return true
+    }
+
+    // Whether t (a tuple, or an intersection with one) has the member name
+    // as one of its fixed elements, before any rest or variadic one.
+    fn tuple_has_member(self: Checker, t: types.TypeId, name: str) bool {
+        const k = self.ts.kind(t)
+        if (k == types.TYPE_KIND_INTERSECTION) {
+            for (self.ts.union_or_intersection_types(t)) |m| {
+                if (self.tuple_has_member(m, name)) {
+                    return true
+                }
+            }
+            return false
+        }
+        if (k != types.TYPE_KIND_TUPLE) {
+            return false
+        }
+        const td = self.ts.tuples[self.ts.data_idx(t)]
+        const flags = self.ts.elem_flags_of(td.element_flags)
+        var fixed: i64 = 0
+        while (fixed < @as(i64, td.element_types.len)) {
+            const fl = if (fixed < @len(flags)) flags[fixed] else tf.ELEMENT_FLAGS_REQUIRED
+            if ((fl & (tf.ELEMENT_FLAGS_REST | tf.ELEMENT_FLAGS_VARIADIC)) != 0) {
+                break
+            }
+            fixed = fixed + 1
+        }
+        return is_index_below(name, fixed)
     }
 
     fn elaborate_error(inout self: Checker, a: Allocator, f: ast.AstStore, node: ast.NodeId, source: types.TypeId, target: types.TypeId, is_argument: bool) bool {

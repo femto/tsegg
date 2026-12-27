@@ -202,3 +202,10 @@ file /missingprops6/a.ts
   semantic TS2741 /missingprops6/a.ts(67,69): Property '"a\u2029b"' is missing in type '{}' but required in type '{ "a\u2029b": number; }'.
   semantic TS2741 /missingprops6/a.ts(106,108): Property '"a\u0085b"' is missing in type '{}' but required in type '{ "a\u0085b": number; }'.
   semantic TS2741 /missingprops6/a.ts(145,147): Property '"caf\u00e9"' is missing in type '{}' but required in type '{ café: number; }'.
+=== /missingprops7/tsconfig.json
+file /missingprops7/a.ts
+  semantic TS2741 /missingprops7/a.ts(28,30): Property '1.5' is missing in type '{}' but required in type '{ 1.5: number; }'.
+  semantic TS2739 /missingprops7/a.ts(60,62): Type '{}' is missing the following properties from type '{ 1e+21: number; 0.5: string; }': 1e+21, 0.5
+  semantic TS2741 /missingprops7/a.ts(107,109): Property '"-1"' is missing in type '{}' but required in type '{ "-1": number; }'.
+  semantic TS2322 /missingprops7/a.ts(181,184): Type '[number, ...string[]]' is not assignable to type '{ 0: number; 1: string; tag: string; }'.
+  semantic TS2741 /missingprops7/a.ts(275,278): Property 'tag' is missing in type '[number] & { z: 1; }' but required in type '{ 0: number; z: 1; tag: string; }'.

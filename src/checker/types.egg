@@ -1893,7 +1893,7 @@ fn method_object_of(ts: TypeStore, t: TypeId) TypeId {
 // A member's name as written: an identifier or a number as it is, another
 // name quoted (double quotes, single when it holds a double quote).
 fn append_member_name(a: Allocator, inout out: Buf(u8), name: str) void {
-    if (is_plain_member_name(name)) {
+    if (is_plain_member_name(a, name)) {
         a.append_str(&out, name)
         return
     }
@@ -1950,19 +1950,19 @@ fn hex_digit(v: u8) u8 {
 }
 
 // A member name written without quotes: identifier text (Unicode-aware,
-// isIdentifierText) or a decimal number.
-fn is_plain_member_name(name: str) bool {
+// isIdentifierText) or a canonical non-negative number (1.5, 1e+21).
+fn is_plain_member_name(a: Allocator, name: str) bool {
     if (@len(name) == 0) {
         return false
     }
-    var all_digits = true
-    for (name) |c| {
-        if (c < '0' or c > '9') {
-            all_digits = false
+    if ((name[0] >= '0' and name[0] <= '9') or name[0] == '.') {
+        const n = jsnum_str.from_string(a, name)
+        if (@as(f64, n) != @as(f64, n) or @as(f64, n) < 0.0) {
+            return false
         }
-    }
-    if (all_digits) {
-        return @len(name) == 1 or name[0] != '0'
+        const back = jsnum_str.to_string(a, n)
+        defer a.free(back)
+        return back[0..] == name
     }
     var i: i64 = 0
     var first = true
@@ -1990,7 +1990,7 @@ fn member_name_for_display(a: Allocator, name: str, written: str) str {
     if (@len(written) != 0) {
         return written
     }
-    if (is_plain_member_name(name)) {
+    if (is_plain_member_name(a, name)) {
         return name
     }
     var out: Buf(u8) = .empty

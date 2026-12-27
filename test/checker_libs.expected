@@ -238,3 +238,11 @@ file /missingprops11/a.ts
 file /missingprops12/a.ts
   semantic TS2304 /missingprops12/a.ts(77,88): Cannot find name 'missingName'.
   semantic TS2322 /missingprops12/a.ts(114,115): Type 'number' is not assignable to type 'string'.
+=== /missingprops13/tsconfig.json
+file /missingprops13/a.ts
+  semantic TS2322 /missingprops13/a.ts(276,282): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /missingprops13/a.ts(423,426): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /missingprops13/a.ts(526,529): Type 'Generator<string, void, unknown>' is not assignable to type 'Generator<number, void, unknown>'.
+  semantic TS2322 /missingprops13/a.ts(764,768): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /missingprops13/a.ts(876,881): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /missingprops13/a.ts(925,926): Type 'number' is not assignable to type 'string'.

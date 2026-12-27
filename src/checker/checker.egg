@@ -224,6 +224,7 @@ const Checker = struct {
     scope_depth: i64
     current_return_type: types.TypeId
     current_this_type: types.TypeId
+    this_used: bool // a this expression was checked (object-literal methods)
     current_this_param: types.TypeId // the this type `this` type nodes resolve to, while members are made
     skip_this_defaults: bool // this defaults stay, except while an instantiated base's members are inherited
     named_members_only: bool // property lookups do not fall back to index signatures (member presence)
@@ -4872,8 +4873,8 @@ const Checker = struct {
             var tt = self.checked_expression_type(a, f, ce.when_true)
             var ft = self.checked_expression_type(a, f, ce.when_false)
             if (self.current_function_async) {
-                tt = self.get_promised_type(tt)
-                ft = self.get_promised_type(ft)
+                tt = self.get_awaited_type(a, tt)
+                ft = self.get_awaited_type(a, ft)
             }
             self.check_return_expression(a, f, stmt, ce.when_true, tt, true)
             self.check_return_expression(a, f, stmt, ce.when_false, ft, true)
@@ -5130,11 +5131,19 @@ const Checker = struct {
         self.bind_type_parameters(a, f, tp_list, &body_tps)
         var i: i64 = 0
         const params = f.node_list_nodes(param_list)
+        // A declared this parameter is this in the body, over a contextual
+        // or literal receiver (getThisTypeOfDeclaration).
+        const saved_this = self.current_this_type
         i = 0
         while (i < @len(params)) {
             if (!te.is_this_parameter(f, params[i])) {
                 const pinfo = self.resolve_param(a, f, params[i], true, true)
                 self.define_binding(a, pinfo.name, pinfo.type_id, false, self.scope_depth, params[i], VALUE_BINDING_PARAMETER)
+            } else {
+                const this_node = f.parameter_declaration(params[i]).type_
+                if (this_node != ast.NODE_ID_NONE) {
+                    self.current_this_type = self.get_type_from_type_node(a, f, this_node)
+                }
             }
             i = i + 1
         }
@@ -5148,7 +5157,12 @@ const Checker = struct {
         self.current_function_async = fn_node != ast.NODE_ID_NONE and ast_util.has_syntactic_modifier(f, fn_node, mf.MODIFIER_FLAGS_ASYNC)
         const is_generator = is_generator_function(f, fn_node)
         const saved_yields = @len(self.inferred_yields)
-        if (self.current_return_type != types.TYPE_ID_NONE and self.current_function_async) {
+        if (self.current_return_type != types.TYPE_ID_NONE and is_generator) {
+            // A generator's returns are checked against the annotation's
+            // TReturn (getIterationTypesOfGeneratorFunctionReturnType); any
+            // when the annotation has none.
+            self.current_return_type = self.generator_return_of(self.current_return_type)
+        } else if (self.current_return_type != types.TYPE_ID_NONE and self.current_function_async) {
             self.current_return_type = self.get_promised_type(self.current_return_type)
         }
         var inferred = types.TYPE_ID_NONE
@@ -5218,6 +5232,7 @@ const Checker = struct {
         }
         self.current_return_type = saved_ret
         self.current_function_async = saved_async
+        self.current_this_type = saved_this
         self.pop_scope(a)
         // The signature binds its type parameters afresh; the inferred return
         // refers to the body's, so it is kept with them (rebind_inferred_return).
@@ -5227,6 +5242,18 @@ const Checker = struct {
             a.push(&self.body_type_params, tp)
         }
         return inferred
+    }
+
+    // TReturn of a Generator or AsyncGenerator annotation, else any.
+    fn generator_return_of(self: Checker, t: types.TypeId) types.TypeId {
+        if (self.ts.kind(t) == types.TYPE_KIND_OBJECT) {
+            const obj = self.ts.objects[self.ts.data_idx(t)]
+            const targs = self.ts.type_ids_of(obj.type_args)
+            if ((obj.name == "Generator" or obj.name == "AsyncGenerator") and @len(targs) >= 2) {
+                return targs[1]
+            }
+        }
+        return self.ts.any_type
     }
 
     // createPromiseType: Promise<t>, or t when there is no global Promise.
@@ -6104,6 +6131,7 @@ const Checker = struct {
             kind_gen.KIND_FALSE_KEYWORD => { return self.ts.false_type }
             kind_gen.KIND_NULL_KEYWORD => { return self.ts.null_type }
             kind_gen.KIND_THIS_KEYWORD => {
+                self.this_used = true
                 return if (self.current_this_type != types.TYPE_ID_NONE) self.current_this_type else self.ts.any_type
             }
             kind_gen.KIND_IDENTIFIER => {
@@ -6184,9 +6212,14 @@ const Checker = struct {
                 defer a.free(props)
                 // this in a method is the literal's own type (Go:
                 // getContextualThisParameterType, checkExpressionCached of
-                // the literal): the methods are typed first with an any this
-                // and their diagnostics held back, then again with this as
-                // the literal's type.
+                // the literal). The literal is made with each method's
+                // signature from its annotations (an unannotated return is
+                // any); each body is then checked once with that type as
+                // this, and the method's member is updated in place, so a
+                // later method sees an earlier one's inferred return. A
+                // method that used this before a later unannotated method was
+                // inferred is checked once more (its diagnostics again, which
+                // are dropped as duplicates).
                 var method_nodes: Buf(ast.NodeId) = .empty
                 defer a.free(method_nodes)
                 var method_slots: Buf(i64) = .empty
@@ -6229,11 +6262,9 @@ const Checker = struct {
                         })
                     } else if (f.kind(p) == kind_gen.KIND_METHOD_DECLARATION) {
                         const md = f.method_declaration(p)
-                        self.suppress_diags = self.suppress_diags + 1
-                        self.current_this_type = self.ts.any_type
-                        const mt = self.check_object_literal_method(a, f, p)
-                        self.suppress_diags = self.suppress_diags - 1
-                        self.current_this_type = saved_this
+                        const sig = self.build_signature_ex(a, f, md.type_parameters, md.parameters, md.type_, self.ts.any_type, tf.SIGNATURE_KIND_CALL)
+                        self.ts.signatures[@as(i64, @as(u32, sig))].is_method = true
+                        const mt = self.ts.new_function_type(a, sig)
                         a.push(&method_slots, if (has_literal_property_name(f, md.name)) @len(props) else -1)
                         if (has_literal_property_name(f, md.name)) {
                             a.push(&props, types.PropertyInfo{
@@ -6248,20 +6279,36 @@ const Checker = struct {
                     }
                     i = i + 1
                 }
+                const lit_t = self.new_object_literal_type(a, props[0..])
                 if (@len(method_nodes) == 0) {
-                    return self.new_object_literal_type(a, props[0..])
+                    return lit_t
                 }
-                self.current_this_type = self.new_object_literal_type(a, props[0..])
+                const pr_start = @as(i64, self.ts.objects[self.ts.data_idx(lit_t)].props.start)
+                self.current_this_type = lit_t
+                const saved_used = self.this_used
+                var used: Buf(bool) = .empty
+                defer a.free(used)
                 var mi: i64 = 0
                 while (mi < @len(method_nodes)) {
-                    const mt = self.check_object_literal_method(a, f, method_nodes[mi])
-                    if (method_slots[mi] >= 0) {
-                        props[method_slots[mi]].type_id = mt
-                    }
+                    self.this_used = false
+                    self.check_literal_method_into(a, f, method_nodes[mi], method_slots[mi], pr_start)
+                    a.push(&used, self.this_used)
                     mi = mi + 1
                 }
+                var later_inferred = false
+                mi = @len(method_nodes) - 1
+                while (mi >= 0) {
+                    if (used[mi] and later_inferred) {
+                        self.check_literal_method_into(a, f, method_nodes[mi], method_slots[mi], pr_start)
+                    }
+                    if (f.method_declaration(method_nodes[mi]).type_ == ast.NODE_ID_NONE) {
+                        later_inferred = true
+                    }
+                    mi = mi - 1
+                }
+                self.this_used = saved_used
                 self.current_this_type = saved_this
-                return self.new_object_literal_type(a, props[0..])
+                return lit_t
             }
             kind_gen.KIND_PREFIX_UNARY_EXPRESSION => {
                 const pu = f.prefix_unary_expression(n)
@@ -6317,7 +6364,22 @@ const Checker = struct {
                 if (ye.expression != ast.NODE_ID_NONE) {
                     yt = self.check_expression(a, f, ye.expression)
                     if (ye.asterisk_token != ast.NODE_ID_NONE) {
-                        yt = if (self.ts.kind(yt) == types.TYPE_KIND_ARRAY) self.ts.arrays[self.ts.data_idx(yt)].element_type else self.ts.any_type
+                        const yk = self.ts.kind(yt)
+                        if (yk == types.TYPE_KIND_ARRAY) {
+                            yt = self.ts.arrays[self.ts.data_idx(yt)].element_type
+                        } else if (yk == types.TYPE_KIND_TUPLE) {
+                            var tes: Buf(types.TypeId) = .empty
+                            defer a.free(tes)
+                            for (self.ts.type_ids_of(self.ts.tuples[self.ts.data_idx(yt)].element_types)) |e| {
+                                a.push(&tes, e)
+                            }
+                            yt = if (@len(tes) == 0) self.ts.never_type else self.ts.get_union_type(a, tes[0..])
+                        } else {
+                            yt = self.ts.any_type
+                        }
+                    } else if (self.current_function_async) {
+                        // An async generator yields the awaited operand.
+                        yt = self.get_awaited_type(a, yt)
                     }
                 }
                 a.push(&self.inferred_yields, yt)
@@ -6334,6 +6396,17 @@ const Checker = struct {
             else => {
                 return self.ts.any_type
             }
+        }
+    }
+
+    // Checks an object-literal method and stores its type in the literal's
+    // member at slot (none when the name is not a literal one).
+    fn check_literal_method_into(inout self: Checker, a: Allocator, f: ast.AstStore, m: ast.NodeId, slot: i64, pr_start: i64) void {
+        const mt = self.check_object_literal_method(a, f, m)
+        if (slot >= 0) {
+            self.ts.prop_pool[pr_start + slot].type_id = mt
+            // Relations cached against the provisional member.
+            self.relater.clear_cache(a)
         }
     }
 
@@ -7709,6 +7782,7 @@ fn check_program(a: Allocator, f: ast.AstStore, sink symbols: sym.SymbolStore, s
         .scope_depth = 0,
         .current_return_type = types.TYPE_ID_NONE,
         .current_this_type = types.TYPE_ID_NONE,
+        .this_used = false,
         .current_this_param = types.TYPE_ID_NONE,
         .skip_this_defaults = true,
         .named_members_only = false,

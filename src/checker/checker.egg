@@ -1247,18 +1247,32 @@ const Checker = struct {
         }
     }
 
-    // Whether following tp's constraint through type parameters reaches tp.
+    // Whether following tp's constraint through type parameters, and the
+    // members of unions and intersections (computeBaseConstraint), reaches
+    // tp: T extends U, U extends T and T extends T | number are circular.
     fn has_circular_constraint(self: Checker, tp: types.TypeId) bool {
-        // Go reports a cycle of up to 50 type parameters (its constraint
-        // resolution stops deeper, without the error).
-        var cur = self.ts.type_params[self.ts.data_idx(tp)].constraint
-        var hops: i64 = 1
-        while (cur != types.TYPE_ID_NONE and self.ts.kind(cur) == types.TYPE_KIND_TYPE_PARAMETER and hops <= 50) {
-            if (cur == tp) {
+        return self.constraint_reaches(self.ts.type_params[self.ts.data_idx(tp)].constraint, tp, 1)
+    }
+
+    // Go reports a cycle of up to 50 type parameters (its constraint
+    // resolution stops deeper, without the error).
+    fn constraint_reaches(self: Checker, t: types.TypeId, tp: types.TypeId, hops: i64) bool {
+        if (t == types.TYPE_ID_NONE or hops > 50) {
+            return false
+        }
+        const k = self.ts.kind(t)
+        if (k == types.TYPE_KIND_TYPE_PARAMETER) {
+            if (t == tp) {
                 return true
             }
-            cur = self.ts.type_params[self.ts.data_idx(cur)].constraint
-            hops = hops + 1
+            return self.constraint_reaches(self.ts.type_params[self.ts.data_idx(t)].constraint, tp, hops + 1)
+        }
+        if (k == types.TYPE_KIND_UNION or k == types.TYPE_KIND_INTERSECTION) {
+            for (self.ts.union_or_intersection_types(t)) |m| {
+                if (self.constraint_reaches(m, tp, hops)) {
+                    return true
+                }
+            }
         }
         return false
     }
@@ -5431,6 +5445,15 @@ const Checker = struct {
 
     // isLiteralOfContextualType.
     fn is_literal_of_contextual_type(inout self: Checker, a: Allocator, candidate: types.TypeId, ctx: types.TypeId) bool {
+        var visited: Buf(types.TypeId) = .empty
+        defer a.free(visited)
+        return self.is_literal_of_contextual_type_in(a, candidate, ctx, &visited)
+    }
+
+    // visited holds the type parameters whose constraints are being
+    // followed: a constraint that reaches its own type parameter
+    // (T extends T | number) ends there.
+    fn is_literal_of_contextual_type_in(inout self: Checker, a: Allocator, candidate: types.TypeId, ctx: types.TypeId, inout visited: Buf(types.TypeId)) bool {
         if (ctx == types.TYPE_ID_NONE) {
             return false
         }
@@ -5439,7 +5462,7 @@ const Checker = struct {
             const ms = self.type_members_copy(a, ctx)
             var found = false
             for (ms[0..]) |m| {
-                if (!found and self.is_literal_of_contextual_type(a, candidate, m)) {
+                if (!found and self.is_literal_of_contextual_type_in(a, candidate, m, &visited)) {
                     found = true
                 }
             }
@@ -5448,6 +5471,12 @@ const Checker = struct {
         }
         const cf = self.ts.flags(candidate)
         if (k == types.TYPE_KIND_TYPE_PARAMETER) {
+            for (visited) |v| {
+                if (v == ctx) {
+                    return false
+                }
+            }
+            a.push(&visited, ctx)
             // A type variable constrained to a primitive is a literal
             // context for literals of that primitive.
             var c = self.get_base_constraint_of_type(a, ctx)
@@ -5458,7 +5487,7 @@ const Checker = struct {
             return tf.type_flags_has(kf, tf.TYPE_FLAGS_STRING) and tf.type_flags_has(cf, tf.TYPE_FLAGS_STRING_LITERAL) or
                 tf.type_flags_has(kf, tf.TYPE_FLAGS_NUMBER) and tf.type_flags_has(cf, tf.TYPE_FLAGS_NUMBER_LITERAL) or
                 tf.type_flags_has(kf, tf.TYPE_FLAGS_BIG_INT) and tf.type_flags_has(cf, tf.TYPE_FLAGS_BIG_INT_LITERAL) or
-                self.is_literal_of_contextual_type(a, candidate, c)
+                self.is_literal_of_contextual_type_in(a, candidate, c, &visited)
         }
         const xf = self.ts.flags(ctx)
         return tf.type_flags_has(xf, tf.TYPE_FLAGS_STRING_LITERAL | tf.TYPE_FLAGS_INDEX | tf.TYPE_FLAGS_TEMPLATE_LITERAL | tf.TYPE_FLAGS_STRING_MAPPING) and tf.type_flags_has(cf, tf.TYPE_FLAGS_STRING_LITERAL) or

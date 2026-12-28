@@ -306,3 +306,15 @@ file /ctxreturn4/a.ts
   semantic TS2322 /ctxreturn4/a.ts(250,252): Type 'number | undefined' is not assignable to type 'number'.
   semantic TS2322 /ctxreturn4/a.ts(320,322): Type 'number | undefined' is not assignable to type 'number'.
   semantic TS2322 /ctxreturn4/a.ts(373,375): Type 'void' is not assignable to type 'undefined'.
+=== /declreturn/tsconfig.json
+file /declreturn/a.ts
+  semantic TS2322 /declreturn/a.ts(60,63): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /declreturn/a.ts(196,199): Type '"a" | "b"' is not assignable to type '"a"'.
+  semantic TS2322 /declreturn/a.ts(237,240): Type 'void' is not assignable to type 'string'.
+  semantic TS2322 /declreturn/a.ts(298,301): Type 'number | undefined' is not assignable to type 'number'.
+  semantic TS2322 /declreturn/a.ts(390,393): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /declreturn/a.ts(451,454): Type 'Promise<number>' is not assignable to type 'Promise<string>'.
+  semantic TS2322 /declreturn/a.ts(514,517): Type 'Generator<number, void, unknown>' is not assignable to type 'Generator<string, void, unknown>'.
+  semantic TS2322 /declreturn/a.ts(625,628): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /declreturn/a.ts(749,752): Type 'string' is not assignable to type 'boolean'.
+  semantic TS2322 /declreturn/a.ts(855,861): Type 'number' is not assignable to type 'string'.

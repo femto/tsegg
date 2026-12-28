@@ -278,3 +278,9 @@ file /missingprops19/a.ts
   semantic TS2322 /missingprops19/a.ts(99,104): Type 'Generator<string | number, void, any>' is not assignable to type 'Generator<number, void, unknown>'.
   semantic TS2322 /missingprops19/a.ts(203,208): Type 'Generator<number, void, unknown>' is not assignable to type 'Generator<string, void, unknown>'.
   semantic TS2322 /missingprops19/a.ts(330,335): Type 'Generator<[string, number], void, unknown>' is not assignable to type 'Generator<string, void, unknown>'.
+=== /ctxreturn/tsconfig.json
+file /ctxreturn/a.ts
+  semantic TS2322 /ctxreturn/a.ts(247,250): Type '"b"' is not assignable to type '"a"'.
+  semantic TS2322 /ctxreturn/a.ts(345,348): Type '"a" | "b"' is not assignable to type '"a"'.
+  semantic TS2322 /ctxreturn/a.ts(427,430): Type '1 | 2' is not assignable to type '1'.
+  semantic TS2322 /ctxreturn/a.ts(470,473): Type 'string' is not assignable to type '"a"'.

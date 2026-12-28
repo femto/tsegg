@@ -284,3 +284,10 @@ file /ctxreturn/a.ts
   semantic TS2322 /ctxreturn/a.ts(345,348): Type '"a" | "b"' is not assignable to type '"a"'.
   semantic TS2322 /ctxreturn/a.ts(427,430): Type '1 | 2' is not assignable to type '1'.
   semantic TS2322 /ctxreturn/a.ts(470,473): Type 'string' is not assignable to type '"a"'.
+=== /ctxreturn2/tsconfig.json
+file /ctxreturn2/a.ts
+  semantic TS2322 /ctxreturn2/a.ts(59,62): Type 'string' is not assignable to type '"a"'.
+  semantic TS2313 /ctxreturn2/a.ts(120,121): Type parameter 'T' has a circular constraint.
+  semantic TS2313 /ctxreturn2/a.ts(133,134): Type parameter 'U' has a circular constraint.
+  semantic TS2322 /ctxreturn2/a.ts(169,172): Type 'string' is not assignable to type 'T'.
+  semantic TS2322 /ctxreturn2/a.ts(292,295): Type 'string' is not assignable to type '"a" | "b"'.

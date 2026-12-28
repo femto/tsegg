@@ -5154,6 +5154,9 @@ const Checker = struct {
     // Checks a function body, returning the return type inferred from it when
     // there is no return type annotation (TYPE_ID_NONE otherwise).
     fn check_function_body(inout self: Checker, a: Allocator, f: ast.AstStore, tp_list: ast.NodeListId, param_list: ast.NodeListId, ret_node: ast.NodeId, body: ast.NodeId) types.TypeId {
+        // Taken on entry, so functions in parameter initializers do not see it.
+        const pending_ctx = self.pending_contextual_return
+        self.pending_contextual_return = types.TYPE_ID_NONE
         self.push_scope()
         var body_tps: Buf(types.TypeId) = .empty
         defer a.free(body_tps)
@@ -5189,8 +5192,7 @@ const Checker = struct {
         const saved_nexts = @len(self.inferred_nexts)
         // The contextual signature's return type (getContextualReturnType),
         // awaited in an async function; generators are not handled yet.
-        var ctx_ret = self.pending_contextual_return
-        self.pending_contextual_return = types.TYPE_ID_NONE
+        var ctx_ret = pending_ctx
         if (is_generator or ret_node != ast.NODE_ID_NONE) {
             ctx_ret = types.TYPE_ID_NONE
         } else if (ctx_ret != types.TYPE_ID_NONE and self.current_function_async) {
@@ -5484,18 +5486,68 @@ const Checker = struct {
         } else {
             a.push(&cands, nn)
         }
-        var rets: Buf(types.TypeId) = .empty
-        defer a.free(rets)
+        var sigs_found: Buf(types.SignatureId) = .empty
+        defer a.free(sigs_found)
+        var mismatch = false
         for (cands) |m| {
-            const sigs = self.object_signatures(m, tf.SIGNATURE_KIND_CALL)
-            if (@len(sigs) == 1) {
-                a.push(&rets, self.ts.signature(sigs[0]).return_type)
+            const sg = self.contextual_call_signature(a, m)
+            if (sg != types.SIGNATURE_ID_NONE) {
+                // Union members must have identical parameters, return
+                // types aside (compareSignaturesIdentical).
+                if (@len(sigs_found) != 0 and !self.signature_params_identical(sigs_found[0], sg)) {
+                    mismatch = true
+                }
+                a.push(&sigs_found, sg)
             }
         }
-        if (@len(rets) == 0) {
+        if (mismatch or @len(sigs_found) == 0) {
             return types.TYPE_ID_NONE
         }
+        var rets: Buf(types.TypeId) = .empty
+        defer a.free(rets)
+        for (sigs_found) |sg| {
+            a.push(&rets, self.ts.signature(sg).return_type)
+        }
         return self.ts.get_union_type(a, rets[0..])
+    }
+
+    // getContextualCallSignature: the one call signature of t, counting an
+    // intersection's members' together; none when there is not exactly one.
+    fn contextual_call_signature(inout self: Checker, a: Allocator, t: types.TypeId) types.SignatureId {
+        var found = types.SIGNATURE_ID_NONE
+        var count: i64 = 0
+        if (self.ts.kind(t) == types.TYPE_KIND_INTERSECTION) {
+            const ms = self.type_members_copy(a, t)
+            for (ms[0..]) |m| {
+                for (self.object_signatures(m, tf.SIGNATURE_KIND_CALL)) |sg| {
+                    found = sg
+                    count = count + 1
+                }
+            }
+            a.free(ms)
+        } else {
+            for (self.object_signatures(t, tf.SIGNATURE_KIND_CALL)) |sg| {
+                found = sg
+                count = count + 1
+            }
+        }
+        return if (count == 1) found else types.SIGNATURE_ID_NONE
+    }
+
+    fn signature_params_identical(self: Checker, s1: types.SignatureId, s2: types.SignatureId) bool {
+        const p1 = self.ts.params_of(self.ts.signature(s1).params)
+        const p2 = self.ts.params_of(self.ts.signature(s2).params)
+        if (@len(p1) != @len(p2)) {
+            return false
+        }
+        var i: i64 = 0
+        while (i < @len(p1)) {
+            if (p1[i].type_id != p2[i].type_id or p1[i].is_optional != p2[i].is_optional or p1[i].is_rest != p2[i].is_rest) {
+                return false
+            }
+            i = i + 1
+        }
+        return true
     }
 
     // createPromiseType: Promise<t>, or t when there is no global Promise.
@@ -6208,6 +6260,24 @@ const Checker = struct {
         for (self.object_signatures(target, tf.SIGNATURE_KIND_CALL)) |sg| {
             a.push(&rets, self.ts.signature(sg).return_type)
         }
+        if (self.ts.kind(target) == types.TYPE_KIND_UNION) {
+            // A union's call signature (getUnionSignatures) when each member
+            // has one: its return type is the union of theirs.
+            const ms = self.type_members_copy(a, target)
+            var all = true
+            for (ms[0..]) |m| {
+                const sg = self.contextual_call_signature(a, m)
+                if (sg == types.SIGNATURE_ID_NONE) {
+                    all = false
+                } else {
+                    a.push(&rets, self.ts.signature(sg).return_type)
+                }
+            }
+            a.free(ms)
+            if (!all) {
+                return false
+            }
+        }
         if (@len(rets) == 0) {
             return false
         }
@@ -6231,6 +6301,20 @@ const Checker = struct {
         }
         if (contextual_type != types.TYPE_ID_NONE and expr != ast.NODE_ID_NONE and f.kind(expr) == kind_gen.KIND_OBJECT_LITERAL_EXPRESSION) {
             return self.check_object_literal_with_contextual_type(a, f, n, expr, contextual_type)
+        }
+        if (contextual_type != types.TYPE_ID_NONE and expr != ast.NODE_ID_NONE and f.kind(expr) == kind_gen.KIND_CONDITIONAL_EXPRESSION) {
+            // Each arm has the conditional's contextual type
+            // (getContextualTypeForConditionalOperand).
+            const ce = f.conditional_expression(expr)
+            _ = self.check_expression(a, f, ce.condition)
+            const t1 = self.check_expression_with_contextual_type(a, f, ce.when_true, contextual_type)
+            const t2 = self.check_expression_with_contextual_type(a, f, ce.when_false, contextual_type)
+            const ct = self.ts.get_union_type(a, [_]types.TypeId{ t1, t2 }[0..])
+            if (self.suppress_diags == 0) {
+                self.node_types.put(a, n, ct)
+                self.node_types.put(a, expr, ct)
+            }
+            return ct
         }
         if (contextual_type != types.TYPE_ID_NONE and expr != ast.NODE_ID_NONE and
             (f.kind(expr) == kind_gen.KIND_ARROW_FUNCTION or f.kind(expr) == kind_gen.KIND_FUNCTION_EXPRESSION)) {

@@ -278,3 +278,31 @@ file /missingprops19/a.ts
   semantic TS2322 /missingprops19/a.ts(99,104): Type 'Generator<string | number, void, any>' is not assignable to type 'Generator<number, void, unknown>'.
   semantic TS2322 /missingprops19/a.ts(203,208): Type 'Generator<number, void, unknown>' is not assignable to type 'Generator<string, void, unknown>'.
   semantic TS2322 /missingprops19/a.ts(330,335): Type 'Generator<[string, number], void, unknown>' is not assignable to type 'Generator<string, void, unknown>'.
+=== /ctxreturn/tsconfig.json
+file /ctxreturn/a.ts
+  semantic TS2322 /ctxreturn/a.ts(247,250): Type '"b"' is not assignable to type '"a"'.
+  semantic TS2322 /ctxreturn/a.ts(345,348): Type '"a" | "b"' is not assignable to type '"a"'.
+  semantic TS2322 /ctxreturn/a.ts(427,430): Type '1 | 2' is not assignable to type '1'.
+  semantic TS2322 /ctxreturn/a.ts(470,473): Type 'string' is not assignable to type '"a"'.
+=== /ctxreturn2/tsconfig.json
+file /ctxreturn2/a.ts
+  semantic TS2322 /ctxreturn2/a.ts(59,62): Type 'string' is not assignable to type '"a"'.
+  semantic TS2313 /ctxreturn2/a.ts(120,121): Type parameter 'T' has a circular constraint.
+  semantic TS2313 /ctxreturn2/a.ts(133,134): Type parameter 'U' has a circular constraint.
+  semantic TS2322 /ctxreturn2/a.ts(169,172): Type 'string' is not assignable to type 'T'.
+  semantic TS2322 /ctxreturn2/a.ts(292,295): Type 'string' is not assignable to type '"a" | "b"'.
+=== /ctxreturn3/tsconfig.json
+file /ctxreturn3/a.ts
+  semantic TS2313 /ctxreturn3/a.ts(25,35): Type parameter 'T' has a circular constraint.
+  semantic TS2322 /ctxreturn3/a.ts(70,73): Type 'string' is not assignable to type 'T'.
+  semantic TS2313 /ctxreturn3/a.ts(99,109): Type parameter 'T' has a circular constraint.
+  semantic TS2322 /ctxreturn3/a.ts(121,122): Type 'string' is not assignable to type 'T'.
+  semantic TS2322 /ctxreturn3/a.ts(203,206): Type 'string' is not assignable to type 'T'.
+  semantic TS2322 /ctxreturn3/a.ts(254,257): Type 'string' is not assignable to type 'T'.
+=== /ctxreturn4/tsconfig.json
+file /ctxreturn4/a.ts
+  semantic TS2322 /ctxreturn4/a.ts(32,33): Type '() => "a" | undefined' is not assignable to type '() => "a"'.
+  semantic TS2322 /ctxreturn4/a.ts(83,84): Type '() => "a" | undefined' is not assignable to type '() => "a"'.
+  semantic TS2322 /ctxreturn4/a.ts(250,252): Type 'number | undefined' is not assignable to type 'number'.
+  semantic TS2322 /ctxreturn4/a.ts(320,322): Type 'number | undefined' is not assignable to type 'number'.
+  semantic TS2322 /ctxreturn4/a.ts(373,375): Type 'void' is not assignable to type 'undefined'.

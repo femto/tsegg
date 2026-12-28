@@ -156,6 +156,8 @@ fn make_fs(a: Allocator, files: Fs) !vfs.MemFS {
     fs.add_file(a, "/ctxreturn2/a.ts", "const p1: () => \"a\" = (cb = () => \"a\"): \"a\" => {\n    const bad: \"a\" = cb();\n    return \"a\";\n};\nfunction outer<T extends U, U extends T>() {\n    const f: () => T = () => \"a\";\n}\nconst i1: (() => \"a\") & { tag?: number } = () => \"a\";\nconst d1: ((x: number) => \"a\") | ((x: string) => \"b\") = () => \"a\";\nconst d2: ((x: number) => \"a\") | ((x: number) => \"b\") = () => \"a\";\nconst k1: (b: boolean) => { k: \"a\" } = b => b ? { k: \"a\" } : { k: \"a\" };\nconst k2: (b: boolean) => { k: \"a\" } = function (b) { return b ? { k: \"a\" } : { k: \"a\" }; };\n")
     fs.add_file(a, "/ctxreturn3/tsconfig.json", "{ \"compilerOptions\": { \"strict\": true, \"noEmit\": true }, \"files\": [\"a.ts\"] }")
     fs.add_file(a, "/ctxreturn3/a.ts", "function outer<T extends T | number>() {\n    const f: () => T = () => \"a\";\n}\nfunction o1<T extends T | number>() { const x: T = \"a\"; }\nfunction o2<T extends string | number>() { const f: () => T = () => \"a\"; }\nfunction o3<T>() { const f: () => T = () => \"a\"; }\n")
+    fs.add_file(a, "/ctxreturn4/tsconfig.json", "{ \"compilerOptions\": { \"strict\": true, \"noEmit\": true }, \"files\": [\"a.ts\"] }")
+    fs.add_file(a, "/ctxreturn4/a.ts", "declare const b: boolean;\nconst f: () => \"a\" = () => { if (b) return \"a\"; };\nconst g: () => \"a\" = () => { if (b) return; return \"a\"; };\nconst h: () => \"a\" = () => { if (b) return \"a\"; throw new Error(); };\nconst k = () => { if (b) return 1; };\nconst kx: number = k();\nconst m = () => { if (b) return; return 2; };\nconst mx: number = m();\nconst n = () => { return; };\nconst nx: undefined = n();\n")
     fs.add_file(a, "/recursive/tsconfig.json", "{ \"compilerOptions\": { \"strict\": true, \"noEmit\": true }, \"files\": [\"a.ts\"] }")
     fs.add_file(a, "/recursive/a.ts", "type Json = string | number | boolean | null | Json[] | { [k: string]: Json };\nconst ok: Json = { a: [1, \"x\", { b: true }] };\nconst bad: Json = { a: [1, undefined] };\ntype Tree<T> = { value: T; children: Tree<T>[] };\nconst t: Tree<number> = { value: 1, children: [{ value: \"x\", children: [] }] };\ndeclare const p: Promise<Promise<number>>;\nconst a: Awaited<typeof p> = 1;\nconst b: string = null as any as Awaited<Promise<number>>;\nexport {};\n")
     fs.add_file(a, "/use/tsconfig.json", "{ \"compilerOptions\": { \"strict\": true, \"noEmit\": true }, \"files\": [\"a.ts\"] }")
@@ -274,4 +276,5 @@ fn main(a: Allocator, io: Io, files: Fs) !void {
     try run(a, io, files, "/ctxreturn/tsconfig.json")
     try run(a, io, files, "/ctxreturn2/tsconfig.json")
     try run(a, io, files, "/ctxreturn3/tsconfig.json")
+    try run(a, io, files, "/ctxreturn4/tsconfig.json")
 }

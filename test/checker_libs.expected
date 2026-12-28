@@ -299,3 +299,10 @@ file /ctxreturn3/a.ts
   semantic TS2322 /ctxreturn3/a.ts(121,122): Type 'string' is not assignable to type 'T'.
   semantic TS2322 /ctxreturn3/a.ts(203,206): Type 'string' is not assignable to type 'T'.
   semantic TS2322 /ctxreturn3/a.ts(254,257): Type 'string' is not assignable to type 'T'.
+=== /ctxreturn4/tsconfig.json
+file /ctxreturn4/a.ts
+  semantic TS2322 /ctxreturn4/a.ts(32,33): Type '() => "a" | undefined' is not assignable to type '() => "a"'.
+  semantic TS2322 /ctxreturn4/a.ts(83,84): Type '() => "a" | undefined' is not assignable to type '() => "a"'.
+  semantic TS2322 /ctxreturn4/a.ts(250,252): Type 'number | undefined' is not assignable to type 'number'.
+  semantic TS2322 /ctxreturn4/a.ts(320,322): Type 'number | undefined' is not assignable to type 'number'.
+  semantic TS2322 /ctxreturn4/a.ts(373,375): Type 'void' is not assignable to type 'undefined'.

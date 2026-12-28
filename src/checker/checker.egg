@@ -224,6 +224,7 @@ const Checker = struct {
     scope_depth: i64
     current_return_type: types.TypeId
     current_this_type: types.TypeId
+    saw_bare_return: bool // the function body being checked has a return without an expression
     pending_contextual_return: types.TypeId // the contextual signature's return type for the function checked next
     current_contextual_return: types.TypeId // the function body's contextual return type, when it has no annotation
     pending_lit_node: ast.NodeId // a variable's object-literal initializer, bound by bind_pending_literal
@@ -2517,17 +2518,74 @@ const Checker = struct {
         return a.leak(buf)
     }
 
-    fn widen_for_error(self: Checker, source: types.TypeId, target: types.TypeId) types.TypeId {
-        if (target != types.TYPE_ID_NONE) {
-            const tfl = self.ts.flags(target)
-            if (tf.type_flags_has(tfl, tf.TYPE_FLAGS_LITERAL)) {
-                return source
+    // reportRelationError's generalized source: a source made only of
+    // literals is shown as its base type when the target cannot hold
+    // literals (typeCouldHaveTopLevelSingletonTypes), never against never.
+    fn widen_for_error(inout self: Checker, a: Allocator, source: types.TypeId, target: types.TypeId) types.TypeId {
+        if (target == types.TYPE_ID_NONE or tf.type_flags_has(self.ts.flags(target), tf.TYPE_FLAGS_NEVER)) {
+            return source
+        }
+        if (!self.is_literal_type(source) or self.could_have_top_level_singleton_types(a, target, 0)) {
+            return source
+        }
+        return self.base_type_of_literal_type(a, source)
+    }
+
+    // isLiteralType: boolean, a unit type, or a union of unit types.
+    fn is_literal_type(self: Checker, t: types.TypeId) bool {
+        const fl = self.ts.flags(t)
+        if (tf.type_flags_has(fl, tf.TYPE_FLAGS_BOOLEAN)) {
+            return true
+        }
+        if (tf.type_flags_has(fl, tf.TYPE_FLAGS_UNION)) {
+            for (self.ts.union_or_intersection_types(t)) |m| {
+                if (!flow.is_unit_type(self, m)) {
+                    return false
+                }
             }
-            if (tf.type_flags_has(tfl, tf.TYPE_FLAGS_UNION) and !tf.type_flags_has(tfl, tf.TYPE_FLAGS_BOOLEAN)) {
-                return source
+            return true
+        }
+        return flow.is_unit_type(self, t)
+    }
+
+    fn could_have_top_level_singleton_types(inout self: Checker, a: Allocator, t: types.TypeId, depth: i64) bool {
+        const fl = self.ts.flags(t)
+        if (tf.type_flags_has(fl, tf.TYPE_FLAGS_BOOLEAN)) {
+            return false
+        }
+        if (tf.type_flags_has(fl, tf.TYPE_FLAGS_UNION | tf.TYPE_FLAGS_INTERSECTION)) {
+            const ms = self.type_members_copy(a, t)
+            var found = false
+            for (ms[0..]) |m| {
+                if (!found and self.could_have_top_level_singleton_types(a, m, depth + 1)) {
+                    found = true
+                }
+            }
+            a.free(ms)
+            return found
+        }
+        if (self.ts.kind(t) == types.TYPE_KIND_TYPE_PARAMETER and depth < 50) {
+            const c = self.ts.type_params[self.ts.data_idx(t)].constraint
+            if (c != types.TYPE_ID_NONE and c != t) {
+                return self.could_have_top_level_singleton_types(a, c, depth + 1)
             }
         }
-        return self.widen_literal_type(source)
+        return flow.is_unit_type(self, t) or tf.type_flags_has(fl, tf.TYPE_FLAGS_TEMPLATE_LITERAL | tf.TYPE_FLAGS_STRING_MAPPING)
+    }
+
+    // getBaseTypeOfLiteralType, mapped over a union.
+    fn base_type_of_literal_type(inout self: Checker, a: Allocator, t: types.TypeId) types.TypeId {
+        if (self.ts.kind(t) == types.TYPE_KIND_UNION and !tf.type_flags_has(self.ts.flags(t), tf.TYPE_FLAGS_BOOLEAN)) {
+            const ms = self.type_members_copy(a, t)
+            var out: Buf(types.TypeId) = .empty
+            defer a.free(out)
+            for (ms[0..]) |m| {
+                a.push(&out, self.widen_literal_type(m))
+            }
+            a.free(ms)
+            return self.ts.get_union_type(a, out[0..])
+        }
+        return self.widen_literal_type(t)
     }
 
     fn widen_literal_type(self: Checker, id: types.TypeId) types.TypeId {
@@ -5005,7 +5063,10 @@ const Checker = struct {
                     if (self.current_return_type != types.TYPE_ID_NONE) {
                         self.check_return_expression(a, f, n, rs.expression, expr_t, false)
                     }
-                } else if (self.current_return_type != types.TYPE_ID_NONE) {
+                } else {
+                    self.saw_bare_return = true
+                }
+                if (rs.expression == ast.NODE_ID_NONE and self.current_return_type != types.TYPE_ID_NONE) {
                     const rfl = self.ts.flags(self.current_return_type)
                     if (!tf.type_flags_has(rfl, tf.TYPE_FLAGS_VOID | tf.TYPE_FLAGS_ANY | tf.TYPE_FLAGS_UNDEFINED)) {
                         self.check_assignable(a, f, self.ts.undefined_type, self.current_return_type, n)
@@ -5214,6 +5275,8 @@ const Checker = struct {
         }
         const saved_ctx_ret = self.current_contextual_return
         self.current_contextual_return = ctx_ret
+        const saved_bare = self.saw_bare_return
+        self.saw_bare_return = false
         if (self.current_return_type != types.TYPE_ID_NONE and is_generator) {
             // A generator's returns are checked against the annotation's
             // TReturn (getIterationTypesOfGeneratorFunctionReturnType); any
@@ -5238,6 +5301,13 @@ const Checker = struct {
                 while (k < @len(self.inferred_returns)) {
                     a.push(&rets, self.inferred_returns[k])
                     k = k + 1
+                }
+                // checkAndAggregateReturnExpressionTypes: a return without an
+                // expression, or a reachable end (functionHasImplicitReturn,
+                // the binder's end flow node), adds undefined.
+                if (@len(rets) != 0 and self.opts.strict_null_checks and
+                    (self.saw_bare_return or (fn_node != ast.NODE_ID_NONE and f.end_flow_node(fn_node) != flw.FLOW_NODE_ID_NONE))) {
+                    a.push(&rets, self.ts.undefined_type)
                 }
                 inferred = if (@len(rets) == 0) self.ts.void_type else self.widen_inferred_return(a, self.ts.get_union_type(a, rets[0..]), ctx_ret)
             }
@@ -5302,6 +5372,7 @@ const Checker = struct {
         }
         self.current_return_type = saved_ret
         self.current_contextual_return = saved_ctx_ret
+        self.saw_bare_return = saved_bare
         self.current_function_async = saved_async
         self.current_this_type = saved_this
         self.pop_scope(a)
@@ -5655,7 +5726,7 @@ const Checker = struct {
         if (self.report_missing_properties(a, f, source, target, error_node)) {
             return
         }
-        const disp_src = self.widen_for_error(source, target)
+        const disp_src = self.widen_for_error(a, source, target)
         const s_str = self.type_str_leaked(a, disp_src)
         const t_str = self.type_str_leaked(a, target)
         if (is_argument) {
@@ -8421,6 +8492,7 @@ fn check_program(a: Allocator, f: ast.AstStore, sink symbols: sym.SymbolStore, s
         .scope_depth = 0,
         .current_return_type = types.TYPE_ID_NONE,
         .current_this_type = types.TYPE_ID_NONE,
+        .saw_bare_return = false,
         .pending_contextual_return = types.TYPE_ID_NONE,
         .current_contextual_return = types.TYPE_ID_NONE,
         .pending_lit_node = ast.NODE_ID_NONE,

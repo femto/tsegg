@@ -269,6 +269,7 @@ const Checker = struct {
     global_promise_type: types.TypeId
     global_generator_type: types.TypeId
     global_async_generator_type: types.TypeId
+    global_iteration_types: Buf(types.TypeId) // ITERATION_TYPE_NAMES resolved globally
     body_type_params: Buf(types.TypeId) // the last check_function_body's type parameters
     array_apparent: map.HashMap(types.TypeId, types.TypeId) // array_apparent_type memo, by array or tuple type
     deferred_files: Buf(ast.NodeId) // modules that imported from a module not checked yet
@@ -354,6 +355,7 @@ const Checker = struct {
         a.free(self.inferred_returns)
         a.free(self.inferred_yields)
         a.free(self.inferred_nexts)
+        a.free(self.global_iteration_types)
         a.free(self.module_links)
         a.free(self.file_exports)
         a.free(self.export_entries)
@@ -5281,39 +5283,90 @@ const Checker = struct {
         return inferred
     }
 
+    // The library declaration a yield* delegate instantiates, by identity
+    // (its reference target among the global iteration types), or "".
+    fn library_iteration_name(self: Checker, t: types.TypeId) str {
+        if (self.ts.kind(t) != types.TYPE_KIND_OBJECT) {
+            return ""
+        }
+        const obj = self.ts.objects[self.ts.data_idx(t)]
+        const target = if (obj.reference_target != types.TYPE_ID_NONE) obj.reference_target else t
+        var i: i64 = 0
+        while (i < @len(self.global_iteration_types)) {
+            if (self.global_iteration_types[i] == target) {
+                return iteration_type_name(i)
+            }
+            i = i + 1
+        }
+        return ""
+    }
+
     // The yielded type of a yield* delegate (getIterationTypesOfIterable,
-    // for the library's iterables by name): T of a generator, iterable or
-    // iterator reference, Set or ReadonlySet; [K, V] of a Map; string of a
-    // string; any otherwise.
+    // for the library's iterables, recognized by declaration): T of a
+    // generator, iterable, iterator, built-in iterator, Set or ReadonlySet;
+    // [K, V] of a Map; string of a string; each member of a union; any
+    // otherwise.
     fn generator_yield_of(inout self: Checker, a: Allocator, t: types.TypeId) types.TypeId {
         if (tf.type_flags_has(self.ts.flags(t), tf.TYPE_FLAGS_STRING_LIKE)) {
             return self.ts.string_type
         }
-        if (self.ts.kind(t) == types.TYPE_KIND_OBJECT) {
-            const obj = self.ts.objects[self.ts.data_idx(t)]
-            const targs = self.ts.type_ids_of(obj.type_args)
-            if (@len(targs) >= 1 and (is_iteration_interface(obj.name) or obj.name == "Set" or obj.name == "ReadonlySet")) {
-                return targs[0]
+        if (self.ts.kind(t) == types.TYPE_KIND_UNION) {
+            const ms = self.type_members_copy(a, t)
+            var ys: Buf(types.TypeId) = .empty
+            defer a.free(ys)
+            for (ms[0..]) |m| {
+                a.push(&ys, m)
             }
-            if (@len(targs) >= 2 and (obj.name == "Map" or obj.name == "ReadonlyMap")) {
+            a.free(ms)
+            var out: Buf(types.TypeId) = .empty
+            defer a.free(out)
+            for (ys) |m| {
+                a.push(&out, self.generator_yield_of(a, m))
+            }
+            return self.ts.get_union_type(a, out[0..])
+        }
+        if (self.ts.kind(t) == types.TYPE_KIND_ARRAY) {
+            return self.ts.arrays[self.ts.data_idx(t)].element_type
+        }
+        const name = self.library_iteration_name(t)
+        if (@len(name) != 0) {
+            const targs = self.ts.type_ids_of(self.ts.objects[self.ts.data_idx(t)].type_args)
+            if (@len(targs) >= 2 and (name == "Map" or name == "ReadonlyMap")) {
                 const k = targs[0]
                 const v = targs[1]
                 return self.ts.new_tuple_type(a, [_]types.TypeId{ k, v }[0..], [_]tf.ElementFlags{ tf.ELEMENT_FLAGS_REQUIRED, tf.ELEMENT_FLAGS_REQUIRED }[0..], false)
+            }
+            if (@len(targs) >= 1) {
+                return targs[0]
             }
         }
         return self.ts.any_type
     }
 
-    // The TNext of a yield* delegate: its third type argument for a
-    // generator, iterable or iterator reference (any when not given),
-    // unknown for the built-in collections, strings and arrays.
-    fn generator_next_of(self: Checker, t: types.TypeId) types.TypeId {
-        if (self.ts.kind(t) == types.TYPE_KIND_OBJECT) {
-            const obj = self.ts.objects[self.ts.data_idx(t)]
-            if (is_iteration_interface(obj.name)) {
-                const targs = self.ts.type_ids_of(obj.type_args)
-                return if (@len(targs) >= 3) targs[2] else self.ts.any_type
+    // The TNext of a yield* delegate: the third type argument of a
+    // generator, iterable or iterator interface (any when not given),
+    // unknown for the built-in collections and iterators, strings and
+    // arrays; the members' intersected for a union.
+    fn generator_next_of(inout self: Checker, a: Allocator, t: types.TypeId) types.TypeId {
+        if (self.ts.kind(t) == types.TYPE_KIND_UNION) {
+            const ms = self.type_members_copy(a, t)
+            var us: Buf(types.TypeId) = .empty
+            defer a.free(us)
+            for (ms[0..]) |m| {
+                a.push(&us, m)
             }
+            a.free(ms)
+            var out: Buf(types.TypeId) = .empty
+            defer a.free(out)
+            for (us) |m| {
+                a.push(&out, self.generator_next_of(a, m))
+            }
+            return self.ts.get_intersection_type(a, out[0..])
+        }
+        const name = self.library_iteration_name(t)
+        if (@len(name) != 0 and is_iteration_interface(name)) {
+            const targs = self.ts.type_ids_of(self.ts.objects[self.ts.data_idx(t)].type_args)
+            return if (@len(targs) >= 3) targs[2] else self.ts.any_type
         }
         return self.ts.unknown_type
     }
@@ -6169,6 +6222,10 @@ const Checker = struct {
         }
         if (@len(ctx_methods) != 0) {
             // this is the contextual type (getContextualThisParameterType).
+            const saved_binding = self.literal_binding_name
+            const saved_binding_decl = self.literal_binding_decl
+            self.literal_binding_name = ""
+            self.literal_binding_decl = ast.NODE_ID_NONE
             self.bind_pending_literal(a, expr, contextual_type)
             const saved_this = self.current_this_type
             self.current_this_type = self.remove_nullish(a, contextual_type)
@@ -6181,6 +6238,8 @@ const Checker = struct {
                 ci = ci + 1
             }
             self.current_this_type = saved_this
+            self.literal_binding_name = saved_binding
+            self.literal_binding_decl = saved_binding_decl
         }
         const t = self.ts.new_object_type(
             a,
@@ -6481,7 +6540,7 @@ const Checker = struct {
                             }
                             yt = if (@len(tes) == 0) self.ts.never_type else self.ts.get_union_type(a, tes[0..])
                         } else {
-                            const nt = self.generator_next_of(yt)
+                            const nt = self.generator_next_of(a, yt)
                             a.push(&self.inferred_nexts, nt)
                             yt = self.generator_yield_of(a, yt)
                         }
@@ -6889,6 +6948,14 @@ const Checker = struct {
         self.global_promise_type = self.lookup_type(a, f, "Promise")
         self.global_generator_type = self.lookup_type(a, f, "Generator")
         self.global_async_generator_type = self.lookup_type(a, f, "AsyncGenerator")
+        const old_iter = @replace(&self.global_iteration_types, .empty)
+        a.free(old_iter)
+        var ii: i64 = 0
+        while (ii < ITERATION_TYPE_COUNT) {
+            const gt = self.lookup_type(a, f, iteration_type_name(ii))
+            a.push(&self.global_iteration_types, gt)
+            ii = ii + 1
+        }
         const old_apparent = @replace(&self.array_apparent, map.HashMap(types.TypeId, types.TypeId).init())
         a.free(old_apparent)
     }
@@ -7845,6 +7912,68 @@ fn is_binding_reference(f: ast.AstStore, n: ast.NodeId, binding: str) bool {
     return e != ast.NODE_ID_NONE and f.kind(e) == kind_gen.KIND_IDENTIFIER and f.identifier(e).text == binding
 }
 
+// The library declarations yield* recognizes (library_iteration_name), by
+// index 0 to ITERATION_TYPE_COUNT - 1.
+const ITERATION_TYPE_COUNT: i64 = 18
+
+fn iteration_type_name(i: i64) str {
+    if (i == 0) {
+        return "Generator"
+    }
+    if (i == 1) {
+        return "AsyncGenerator"
+    }
+    if (i == 2) {
+        return "Iterable"
+    }
+    if (i == 3) {
+        return "IterableIterator"
+    }
+    if (i == 4) {
+        return "Iterator"
+    }
+    if (i == 5) {
+        return "IteratorObject"
+    }
+    if (i == 6) {
+        return "AsyncIterable"
+    }
+    if (i == 7) {
+        return "AsyncIterableIterator"
+    }
+    if (i == 8) {
+        return "AsyncIterator"
+    }
+    if (i == 9) {
+        return "AsyncIteratorObject"
+    }
+    if (i == 10) {
+        return "Set"
+    }
+    if (i == 11) {
+        return "ReadonlySet"
+    }
+    if (i == 12) {
+        return "Map"
+    }
+    if (i == 13) {
+        return "ReadonlyMap"
+    }
+    if (i == 14) {
+        return "ArrayIterator"
+    }
+    if (i == 15) {
+        return "SetIterator"
+    }
+    if (i == 16) {
+        return "MapIterator"
+    }
+    if (i == 17) {
+        return "StringIterator"
+    }
+    return ""
+}
+
 // The library's generator, iterable and iterator interfaces, whose first and
 // third type arguments are T and TNext.
 fn is_iteration_interface(name: str) bool {
@@ -8108,6 +8237,7 @@ fn check_program(a: Allocator, f: ast.AstStore, sink symbols: sym.SymbolStore, s
         .global_promise_type = types.TYPE_ID_NONE,
         .global_generator_type = types.TYPE_ID_NONE,
         .global_async_generator_type = types.TYPE_ID_NONE,
+        .global_iteration_types = .empty,
         .body_type_params = .empty,
         .array_apparent = map.HashMap(types.TypeId, types.TypeId).init(),
         .deferred_files = .empty,
@@ -8253,6 +8383,7 @@ fn check_program(a: Allocator, f: ast.AstStore, sink symbols: sym.SymbolStore, s
     a.free(c.inferred_returns)
     a.free(c.inferred_yields)
     a.free(c.inferred_nexts)
+    a.free(c.global_iteration_types)
     a.free(c.module_links)
     a.free(c.file_exports)
     a.free(c.export_entries)

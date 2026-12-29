@@ -54,6 +54,16 @@ const TYPE_ONLY_NONE: u8 = 0
 const TYPE_ONLY_IMPORT: u8 = 1
 const TYPE_ONLY_EXPORT: u8 = 2
 
+// A copy instantiate_signature made of a provisional method signature, and
+// its mapper (sig_copy_pool[start..]: n_tps type parameters, n_targs arguments).
+const SignatureCopy = struct {
+    copy: types.SignatureId
+    origin: types.SignatureId
+    start: i64
+    n_tps: i64
+    n_targs: i64
+}
+
 const ValueBinding = struct {
     name: str
     type_id: types.TypeId
@@ -227,6 +237,11 @@ const Checker = struct {
     saw_bare_return: bool // the function body being checked has a return without an expression
     decls_inferring: Buf(ast.NodeId)
     inferable_decls: map.HashMap(ast.NodeId, bool) // the declarations whose returns hoist_values infers
+    method_signatures: map.HashMap(ast.NodeId, types.SignatureId) // class methods' provisional signatures, by declaration
+    classes_inferred: map.HashMap(types.TypeId, bool) // infer_class_methods_early has run for the class type
+    provisional_sigs: map.HashMap(types.SignatureId, bool) // provisional method signatures and their copies
+    sig_copies: Buf(SignatureCopy)
+    sig_copy_pool: Buf(types.TypeId)
     apparent_resolved: bool // resolve_apparent_types has run
     provisional_decls: bool // hoist_values is defining functions before inferring them
     pending_contextual_return: types.TypeId // the contextual signature's return type for the function checked next
@@ -336,6 +351,11 @@ const Checker = struct {
         a.free(self.array_apparent)
         a.free(self.decls_inferring)
         a.free(self.inferable_decls)
+        a.free(self.method_signatures)
+        a.free(self.classes_inferred)
+        a.free(self.provisional_sigs)
+        a.free(self.sig_copies)
+        a.free(self.sig_copy_pool)
         a.free(self.body_type_params)
         a.free(self.reduce_labels)
         a.free(self.flow_loop_stack)
@@ -521,14 +541,13 @@ const Checker = struct {
     // even while diagnostics are held back (hoisting's return inference): it
     // is resolved once, so they would be lost otherwise.
     fn lookup_type(inout self: Checker, a: Allocator, f: ast.AstStore, name: str) types.TypeId {
-        if (self.suppress_diags == 0) {
-            return self.lookup_type_resolving(a, f, name)
-        }
         var resolves = false
+        var dnode = ast.NODE_ID_NONE
         var i: i64 = @len(self.type_bindings) - 1
         while (i >= 0) {
             if (self.type_bindings[i].name == name) {
                 resolves = self.type_bindings[i].type_id == types.TYPE_ID_NONE and self.type_bindings[i].decl_node != ast.NODE_ID_NONE and !self.type_bindings[i].resolving
+                dnode = self.type_bindings[i].decl_node
                 i = -1
             } else {
                 i = i - 1
@@ -541,7 +560,56 @@ const Checker = struct {
         self.suppress_diags = 0
         const t = self.lookup_type_resolving(a, f, name)
         self.suppress_diags = saved
+        if (f.kind(dnode) == kind_gen.KIND_CLASS_DECLARATION) {
+            self.infer_class_methods_early(a, f, dnode, t)
+        }
         return t
+    }
+
+    // A class's method returns, inferred as soon as its type is made (Go
+    // infers them lazily, on first use), with diagnostics held back: uses
+    // before the class statement see them. The class statement infers them
+    // again in its full environment (check_class_methods).
+    fn infer_class_methods_early(inout self: Checker, a: Allocator, f: ast.AstStore, cls: ast.NodeId, t: types.TypeId) void {
+        // By the class type: a class in a function body is made again each
+        // time the body is checked.
+        if (t == types.TYPE_ID_NONE or self.classes_inferred.get(t) != null) {
+            return
+        }
+        self.classes_inferred.put(a, t, true)
+        if (!self.apparent_resolved) {
+            // Script classes are resolved while hoisting, before the global
+            // types (Promise, Generator) otherwise are.
+            self.resolve_apparent_types(a, f)
+        }
+        const members = f.node_list_nodes(f.class_declaration(cls).members)
+        var any_pending = false
+        for (members) |m| {
+            if (f.kind(m) == kind_gen.KIND_METHOD_DECLARATION and self.method_signatures.get(m) != null) {
+                any_pending = true
+            }
+        }
+        if (!any_pending or t == types.TYPE_ID_NONE) {
+            return
+        }
+        const saved_this = self.current_this_type
+        const saved_this_param = self.current_this_param
+        self.current_this_type = t
+        if (self.ts.kind(t) == types.TYPE_KIND_OBJECT) {
+            const ctp = self.ts.objects[self.ts.data_idx(t)].this_param
+            if (ctp != types.TYPE_ID_NONE) {
+                self.current_this_type = ctp
+                self.current_this_param = ctp
+            }
+        }
+        const saved_pending = self.pending_contextual_return
+        self.pending_contextual_return = types.TYPE_ID_NONE
+        self.suppress_diags = self.suppress_diags + 1
+        self.check_class_methods(a, f, members, t)
+        self.suppress_diags = self.suppress_diags - 1
+        self.pending_contextual_return = saved_pending
+        self.current_this_type = saved_this
+        self.current_this_param = saved_this_param
     }
 
     fn lookup_type_resolving(inout self: Checker, a: Allocator, f: ast.AstStore, name: str) types.TypeId {
@@ -1671,6 +1739,66 @@ const Checker = struct {
         const inst = self.ts.new_signature(a, sig.kind, own_tps[0..], params[0..], ret)
         self.ts.signatures[@as(i64, @as(u32, inst))].this_type = self.instantiate_type(a, sig.this_type, tps[0..], targs[0..])
         self.ts.signatures[@as(i64, @as(u32, inst))].is_method = sig.is_method
+        if (self.provisional_sigs.get(sig_id) != null) {
+            // A copy of a provisional method signature is made again when
+            // that one is inferred (refresh_signature_copies).
+            const start = @len(self.sig_copy_pool)
+            for (tps_in) |t| {
+                a.push(&self.sig_copy_pool, t)
+            }
+            for (targs_in) |t| {
+                a.push(&self.sig_copy_pool, t)
+            }
+            a.push(&self.sig_copies, SignatureCopy{ .copy = inst, .origin = sig_id, .start = start, .n_tps = @len(tps_in), .n_targs = @len(targs_in) })
+            self.provisional_sigs.put(a, inst, true)
+        }
+        return inst
+    }
+
+    // Instantiates again, in place, the copies made of origin while it was
+    // provisional, now that its inferred signature is in place.
+    fn refresh_signature_copies(inout self: Checker, a: Allocator, origin: types.SignatureId) void {
+        var idxs: Buf(i64) = .empty
+        defer a.free(idxs)
+        var i: i64 = 0
+        while (i < @len(self.sig_copies)) {
+            if (self.sig_copies[i].origin == origin) {
+                a.push(&idxs, i)
+            }
+            i = i + 1
+        }
+        for (idxs) |ci| {
+            const rec = self.sig_copies[ci]
+            var tps: Buf(types.TypeId) = .empty
+            defer a.free(tps)
+            var targs: Buf(types.TypeId) = .empty
+            defer a.free(targs)
+            var j: i64 = 0
+            while (j < rec.n_tps) {
+                a.push(&tps, self.sig_copy_pool[rec.start + j])
+                j = j + 1
+            }
+            j = 0
+            while (j < rec.n_targs) {
+                a.push(&targs, self.sig_copy_pool[rec.start + rec.n_tps + j])
+                j = j + 1
+            }
+            const fresh = self.instantiate_signature_unrecorded(a, origin, tps[0..], targs[0..])
+            self.ts.signatures[@as(i64, @as(u32, rec.copy))] = self.ts.signatures[@as(i64, @as(u32, fresh))]
+            // A copy of the copy (a chain of instantiations) is refreshed too.
+            self.refresh_signature_copies(a, rec.copy)
+        }
+    }
+
+    fn instantiate_signature_unrecorded(inout self: Checker, a: Allocator, sig_id: types.SignatureId, tps: []types.TypeId, targs: []types.TypeId) types.SignatureId {
+        const was = self.provisional_sigs.get(sig_id) != null
+        if (was) {
+            _ = self.provisional_sigs.remove(a, sig_id)
+        }
+        const inst = self.instantiate_signature(a, sig_id, tps, targs)
+        if (was) {
+            self.provisional_sigs.put(a, sig_id, true)
+        }
         return inst
     }
 
@@ -3078,6 +3206,9 @@ const Checker = struct {
             } else if (is_default and k == kind_gen.KIND_CLASS_DECLARATION) {
                 // export default class {}: bound under its symbol name, default.
                 const instance_t = self.bind_class_declaration(a, f, s, self.scope_depth)
+                // Bound only here, after its statement was checked: its
+                // methods are inferred now.
+                self.infer_class_methods_early(a, f, s, instance_t)
                 const ci = self.lookup_value_in_current_scope("default")
                 const ctor_t = if (ci >= 0) self.values[ci].type_id else self.ts.any_type
                 add_export(a, &entries, export_entry("default", ctor_t, instance_t))
@@ -4193,7 +4324,19 @@ const Checker = struct {
                         _ = self.get_method_type(a, f, md.type_parameters, md.parameters, md.type_)
                     } else if (has_literal_property_name(f, md.name)) {
                         const m_opt = md.postfix_token != ast.NODE_ID_NONE and f.kind(md.postfix_token) == kind_gen.KIND_QUESTION_TOKEN
-                        var fn_t = self.get_method_type(a, f, md.type_parameters, md.parameters, md.type_)
+                        var fn_t = types.TYPE_ID_NONE
+                        if (is_inferable_method(f, members, m)) {
+                            // Provisional (any return) until the class is
+                            // checked, which infers it and updates this
+                            // signature in place (check_class_methods).
+                            const psig = self.build_signature_ex(a, f, md.type_parameters, md.parameters, md.type_, self.ts.any_type, tf.SIGNATURE_KIND_CALL)
+                            self.ts.signatures[@as(i64, @as(u32, psig))].is_method = true
+                            self.method_signatures.put(a, m, psig)
+                            self.provisional_sigs.put(a, psig, true)
+                            fn_t = self.ts.new_function_type(a, psig)
+                        } else {
+                            fn_t = self.get_method_type(a, f, md.type_parameters, md.parameters, md.type_)
+                        }
                         if (m_opt) {
                             fn_t = self.add_undefined_if_strict(a, fn_t)
                         }
@@ -4248,6 +4391,14 @@ const Checker = struct {
             [_]types.IndexInfo{ types.IndexInfo{ .param_name = "", .key_type = types.TYPE_ID_NONE, .value_type = types.TYPE_ID_NONE, .is_readonly = false } }[0..0],
         )
 
+        // An inferred method whose body uses this may return it (the
+        // polymorphic this type, which a derived class substitutes): the
+        // class keeps its this type for it (Go's classes always have one).
+        for (members) |m| {
+            if (f.kind(m) == kind_gen.KIND_METHOD_DECLARATION and self.method_signatures.get(m) != null and body_uses_this(a, f, f.method_declaration(m).body)) {
+                self.this_param_used = true
+            }
+        }
         self.finish_this_param(a, instance_t, this_tp)
         self.current_this_param = saved_this_param
         self.this_param_used = saved_this_used
@@ -5233,7 +5384,7 @@ const Checker = struct {
                         }
                         kind_gen.KIND_METHOD_DECLARATION => {
                             const md = f.method_declaration(m)
-                            if (md.body != ast.NODE_ID_NONE) {
+                            if (md.body != ast.NODE_ID_NONE and self.method_signatures.get(m) == null) {
                                 _ = self.check_function_body(a, f, md.type_parameters, md.parameters, md.type_, md.body)
                             }
                         }
@@ -5241,6 +5392,8 @@ const Checker = struct {
                     }
                     i = i + 1
                 }
+                const cls_t = if (cd.name != ast.NODE_ID_NONE and f.kind(cd.name) == kind_gen.KIND_IDENTIFIER) self.lookup_type(a, f, f.identifier(cd.name).text) else types.TYPE_ID_NONE
+                self.check_class_methods(a, f, members, cls_t)
                 self.current_this_type = saved_this
                 self.current_this_param = saved_this_param
                 self.this_param_used = saved_this_used
@@ -7088,6 +7241,106 @@ const Checker = struct {
         return s == vd.symbol or s == vd.local_symbol
     }
 
+    // The class's methods with provisional signatures, each checked once
+    // after the ones its body reaches through this.name (a cycle keeps the
+    // provisional any); the inferred signature is written into the
+    // provisional one in place, so every reference to it sees the result.
+    fn check_class_methods(inout self: Checker, a: Allocator, f: ast.AstStore, members: []ast.NodeId, cls_t: types.TypeId) void {
+        var methods: Buf(ast.NodeId) = .empty
+        defer a.free(methods)
+        // The class's own type parameters, in scope as when its members
+        // were made (bind_class_declaration).
+        self.push_scope()
+        if (cls_t != types.TYPE_ID_NONE and self.ts.kind(cls_t) == types.TYPE_KIND_OBJECT) {
+            var ctps: Buf(types.TypeId) = .empty
+            defer a.free(ctps)
+            for (self.ts.type_ids_of(self.ts.objects[self.ts.data_idx(cls_t)].type_params)) |tp| {
+                a.push(&ctps, tp)
+            }
+            for (ctps) |tp| {
+                if (self.ts.kind(tp) == types.TYPE_KIND_TYPE_PARAMETER) {
+                    self.define_type(a, self.ts.type_params[self.ts.data_idx(tp)].name, tp)
+                }
+            }
+        }
+        for (members) |m| {
+            if (f.kind(m) == kind_gen.KIND_METHOD_DECLARATION and self.method_signatures.get(m) != null) {
+                a.push(&methods, m)
+            }
+        }
+        var state: Buf(i64) = .empty
+        defer a.free(state)
+        for (methods) |_| {
+            a.push(&state, 0)
+        }
+        var k: i64 = 0
+        while (k < @len(methods)) {
+            if (state[k] == 0) {
+                self.check_class_method_ordered(a, f, methods[0..], &state, k)
+            }
+            k = k + 1
+        }
+        self.pop_scope(a)
+    }
+
+    fn check_class_method_ordered(inout self: Checker, a: Allocator, f: ast.AstStore, methods: []ast.NodeId, inout state: Buf(i64), k: i64) void {
+        state[k] = 1
+        const md = f.method_declaration(methods[k])
+        var refs: Buf(str) = .empty
+        defer a.free(refs)
+        var via_ids: Buf(ast.NodeId) = .empty
+        defer a.free(via_ids)
+        // Parameter initializers are checked with the body.
+        for (f.node_list_nodes(md.parameters)) |pn| {
+            this_member_refs(a, f, pn, "", &refs, &via_ids)
+        }
+        this_member_refs(a, f, md.body, "", &refs, &via_ids)
+        // alias.name reads through a const alias of this (const s = this),
+        // when the alias resolves to that declaration.
+        var alias_decls: Buf(ast.NodeId) = .empty
+        defer a.free(alias_decls)
+        this_aliases(a, f, md.body, &alias_decls)
+        for (alias_decls) |ad| {
+            const an = f.identifier(f.variable_declaration(ad).name).text
+            var arefs: Buf(str) = .empty
+            defer a.free(arefs)
+            var avias: Buf(ast.NodeId) = .empty
+            defer a.free(avias)
+            this_member_refs(a, f, md.body, an, &arefs, &avias)
+            var ai: i64 = 0
+            while (ai < @len(arefs)) {
+                const via = avias[ai]
+                if (via != ast.NODE_ID_NONE) {
+                    const sy = self.get_resolved_symbol(a, f, via)
+                    if (sy != sym.SYMBOL_ID_NONE and (sy == f.variable_declaration(ad).symbol or self.symbols.value_declaration(sy) == ad)) {
+                        a.push(&refs, arefs[ai])
+                    }
+                }
+                ai = ai + 1
+            }
+        }
+        for (refs) |r| {
+            var j: i64 = 0
+            while (j < @len(methods)) {
+                if (state[j] == 0 and literal_property_name(f, f.method_declaration(methods[j]).name) == r) {
+                    self.check_class_method_ordered(a, f, methods, &state, j)
+                }
+                j = j + 1
+            }
+        }
+        const ft = self.function_expression_type(a, f, md.type_parameters, md.parameters, md.type_, md.body, true)
+        if (self.method_signatures.get(methods[k])) |psig| {
+            const new_sigs = self.object_signatures(ft, tf.SIGNATURE_KIND_CALL)
+            if (@len(new_sigs) == 1) {
+                const ni = @as(i64, @as(u32, new_sigs[0]))
+                self.ts.signatures[@as(i64, @as(u32, psig))] = self.ts.signatures[ni]
+                self.refresh_signature_copies(a, psig)
+                self.relater.clear_cache(a)
+            }
+        }
+        state[k] = 2
+    }
+
     // Checks method mi after the unannotated siblings its body reaches through
     // this.name (state: 0 unchecked, 1 in progress, 2 done).
     fn check_literal_method_ordered(inout self: Checker, a: Allocator, f: ast.AstStore, methods: []ast.NodeId, slots: []i64, inout state: Buf(i64), mi: i64, pr_start: i64) void {
@@ -8514,6 +8767,64 @@ fn is_iteration_interface(name: str) bool {
         name == "AsyncIterator" or name == "AsyncIteratorObject"
 }
 
+// The const declarations in body whose initializer is this (const s = this),
+// not inside functions other than arrows.
+fn this_aliases(a: Allocator, f: ast.AstStore, body: ast.NodeId, inout out: Buf(ast.NodeId)) void {
+    var stack: Buf(ast.NodeId) = .empty
+    defer a.free(stack)
+    a.push(&stack, body)
+    while (a.pop(&stack)) |node| {
+        const k = f.kind(node)
+        if (node != body and (k == kind_gen.KIND_FUNCTION_EXPRESSION or k == kind_gen.KIND_FUNCTION_DECLARATION or
+            k == kind_gen.KIND_METHOD_DECLARATION or k == kind_gen.KIND_GET_ACCESSOR or k == kind_gen.KIND_SET_ACCESSOR or
+            k == kind_gen.KIND_CONSTRUCTOR or k == kind_gen.KIND_CLASS_DECLARATION or k == kind_gen.KIND_CLASS_EXPRESSION)) {
+            continue
+        }
+        if (k == kind_gen.KIND_VARIABLE_DECLARATION_LIST and (@as(u32, f.flags(node)) & @as(u32, nf.NODE_FLAGS_CONST)) != 0) {
+            for (f.node_list_nodes(f.variable_declaration_list(node).declarations)) |d| {
+                const vd = f.variable_declaration(d)
+                if (vd.name != ast.NODE_ID_NONE and f.kind(vd.name) == kind_gen.KIND_IDENTIFIER and vd.initializer != ast.NODE_ID_NONE and is_this_expression(f, vd.initializer)) {
+                    a.push(&out, d)
+                }
+            }
+        }
+        _ = f.for_each_child(node, fn(c: ast.NodeId) bool {
+            a.push(&stack, c)
+            return false
+        })
+    }
+}
+
+// Whether body has a this expression whose this is the enclosing
+// function's (not inside functions other than arrows, or classes).
+fn body_uses_this(a: Allocator, f: ast.AstStore, body: ast.NodeId) bool {
+    if (body == ast.NODE_ID_NONE) {
+        return false
+    }
+    var stack: Buf(ast.NodeId) = .empty
+    defer a.free(stack)
+    a.push(&stack, body)
+    var found = false
+    while (a.pop(&stack)) |node| {
+        const k = f.kind(node)
+        if (k == kind_gen.KIND_THIS_KEYWORD) {
+            found = true
+        }
+        if (node != body and (k == kind_gen.KIND_FUNCTION_EXPRESSION or k == kind_gen.KIND_FUNCTION_DECLARATION or
+            k == kind_gen.KIND_METHOD_DECLARATION or k == kind_gen.KIND_GET_ACCESSOR or k == kind_gen.KIND_SET_ACCESSOR or
+            k == kind_gen.KIND_CONSTRUCTOR or k == kind_gen.KIND_CLASS_DECLARATION or k == kind_gen.KIND_CLASS_EXPRESSION)) {
+            continue
+        }
+        if (!found) {
+            _ = f.for_each_child(node, fn(c: ast.NodeId) bool {
+                a.push(&stack, c)
+                return false
+            })
+        }
+    }
+    return found
+}
+
 // this, possibly parenthesized.
 fn is_this_expression(f: ast.AstStore, n: ast.NodeId) bool {
     var e = n
@@ -8532,6 +8843,24 @@ fn literal_name_text(f: ast.AstStore, n: ast.NodeId) str {
         return f.numeric_literal(n).text
     }
     return f.no_substitution_template_literal(n).text
+}
+
+// A class method whose return is inferred: non-static, with a body and no
+// return annotation, the only declaration of its name among members.
+fn is_inferable_method(f: ast.AstStore, members: []ast.NodeId, m: ast.NodeId) bool {
+    const md = f.method_declaration(m)
+    if (te.has_any_modifier(f, md.modifiers, mf.MODIFIER_FLAGS_STATIC) or md.body == ast.NODE_ID_NONE or md.type_ != ast.NODE_ID_NONE or !has_literal_property_name(f, md.name)) {
+        return false
+    }
+    const name = literal_property_name(f, md.name)
+    var count: i64 = 0
+    for (members) |o| {
+        if (f.kind(o) == kind_gen.KIND_METHOD_DECLARATION and !te.has_any_modifier(f, f.method_declaration(o).modifiers, mf.MODIFIER_FLAGS_STATIC) and
+            has_literal_property_name(f, f.method_declaration(o).name) and literal_property_name(f, f.method_declaration(o).name) == name) {
+            count = count + 1
+        }
+    }
+    return count == 1
 }
 
 fn is_generator_function(f: ast.AstStore, n: ast.NodeId) bool {
@@ -8731,6 +9060,11 @@ fn check_program(a: Allocator, f: ast.AstStore, sink symbols: sym.SymbolStore, s
         .saw_bare_return = false,
         .decls_inferring = .empty,
         .inferable_decls = map.HashMap(ast.NodeId, bool).init(),
+        .method_signatures = map.HashMap(ast.NodeId, types.SignatureId).init(),
+        .classes_inferred = map.HashMap(types.TypeId, bool).init(),
+        .provisional_sigs = map.HashMap(types.SignatureId, bool).init(),
+        .sig_copies = .empty,
+        .sig_copy_pool = .empty,
         .provisional_decls = false,
         .apparent_resolved = false,
         .pending_contextual_return = types.TYPE_ID_NONE,
@@ -8902,6 +9236,11 @@ fn check_program(a: Allocator, f: ast.AstStore, sink symbols: sym.SymbolStore, s
     a.free(c.array_apparent)
     a.free(c.decls_inferring)
     a.free(c.inferable_decls)
+    a.free(c.method_signatures)
+    a.free(c.classes_inferred)
+    a.free(c.provisional_sigs)
+    a.free(c.sig_copies)
+    a.free(c.sig_copy_pool)
     a.free(c.body_type_params)
     a.free(c.reduce_labels)
     a.free(c.flow_loop_stack)

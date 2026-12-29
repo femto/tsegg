@@ -351,3 +351,14 @@ file /methodreturn3/a.ts
   semantic TS2322 /methodreturn3/a.ts(625,629): Type 'number' is not assignable to type 'string'.
   semantic TS2322 /methodreturn3/a.ts(864,868): Type 'number' is not assignable to type 'string'.
   semantic TS2322 /methodreturn3/a.ts(954,958): Type 'number' is not assignable to type 'string'.
+=== /ctxparams/tsconfig.json
+file /ctxparams/a.ts
+  semantic TS2322 /ctxparams/a.ts(54,55): Type 'boolean' is not assignable to type 'string'.
+  semantic TS2322 /ctxparams/a.ts(133,134): Type 'string' is not assignable to type 'boolean'.
+  semantic TS2322 /ctxparams/a.ts(202,203): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /ctxparams/a.ts(278,279): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /ctxparams/a.ts(347,348): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /ctxparams/a.ts(432,435): Type 'string[]' is not assignable to type 'number[]'.
+  semantic TS2322 /ctxparams/a.ts(477,478): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /ctxparams/a.ts(571,572): Type 'string' is not assignable to type 'number'.
+  semantic TS2322 /ctxparams/a.ts(646,647): Type 'number' is not assignable to type 'string'.

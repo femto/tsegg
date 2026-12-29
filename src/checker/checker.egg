@@ -244,6 +244,9 @@ const Checker = struct {
     sig_copy_pool: Buf(types.TypeId)
     apparent_resolved: bool // resolve_apparent_types has run
     provisional_decls: bool // hoist_values is defining functions before inferring them
+    pending_contextual_sig: types.SignatureId // the contextual signature for the function checked next
+    param_context_sig: types.SignatureId // the contextual signature unannotated parameters take their types from
+    param_context_index: i64 // the position of the parameter being resolved
     pending_contextual_return: types.TypeId // the contextual signature's return type for the function checked next
     current_contextual_return: types.TypeId // the function body's contextual return type, when it has no annotation
     pending_lit_node: ast.NodeId // a variable's object-literal initializer, bound by bind_pending_literal
@@ -4589,10 +4592,24 @@ const Checker = struct {
         const is_rest = p.dot_dot_dot_token != ast.NODE_ID_NONE
         const is_opt = p.question_token != ast.NODE_ID_NONE or p.initializer != ast.NODE_ID_NONE
         var pt = self.ts.any_type
+        const ctx_sig = self.param_context_sig
+        // Functions in the initializer have no contextual signature of this one.
+        self.param_context_sig = types.SIGNATURE_ID_NONE
+        var ctx_t = types.TYPE_ID_NONE
+        if (p.type_ == ast.NODE_ID_NONE and ctx_sig != types.SIGNATURE_ID_NONE and !is_rest) {
+            ctx_t = self.contextual_param_type_at(ctx_sig, self.param_context_index)
+        }
         if (p.type_ != ast.NODE_ID_NONE) {
             pt = self.get_type_from_type_node(a, f, p.type_)
             if (check_init and p.initializer != ast.NODE_ID_NONE) {
                 const init_t = self.check_expression(a, f, p.initializer)
+                self.check_assignable_and_elaborate(a, f, init_t, pt, p.name, p.initializer)
+            }
+        } else if (ctx_t != types.TYPE_ID_NONE) {
+            // getContextuallyTypedParameterType
+            pt = ctx_t
+            if (check_init and p.initializer != ast.NODE_ID_NONE) {
+                const init_t = self.check_expression_with_contextual_type(a, f, p.initializer, pt)
                 self.check_assignable_and_elaborate(a, f, init_t, pt, p.name, p.initializer)
             }
         } else if (check_init and p.initializer != ast.NODE_ID_NONE) {
@@ -4627,8 +4644,13 @@ const Checker = struct {
         var this_t = types.TYPE_ID_NONE
         const p_nodes = f.node_list_nodes(param_list)
         i = 0
+        const ctx_sig = self.param_context_sig
+        var pos: i64 = 0
         while (i < @len(p_nodes)) {
             if (!te.is_this_parameter(f, p_nodes[i])) {
+                self.param_context_sig = ctx_sig
+                self.param_context_index = pos
+                pos = pos + 1
                 a.push(&params, self.resolve_param(a, f, p_nodes[i], false, false))
             } else {
                 // The this parameter is not one of the signature's
@@ -5591,9 +5613,16 @@ const Checker = struct {
         // A declared this parameter is this in the body, over a contextual
         // or literal receiver (getThisTypeOfDeclaration).
         const saved_this = self.current_this_type
+        // The contextual signature is this function's only (a function in a
+        // parameter initializer has its own).
+        const ctx_sig = self.param_context_sig
+        var pos: i64 = 0
         i = 0
         while (i < @len(params)) {
             if (!te.is_this_parameter(f, params[i])) {
+                self.param_context_sig = ctx_sig
+                self.param_context_index = pos
+                pos = pos + 1
                 const pinfo = self.resolve_param(a, f, params[i], true, true)
                 self.define_binding(a, pinfo.name, pinfo.type_id, false, self.scope_depth, params[i], VALUE_BINDING_PARAMETER)
             } else {
@@ -5961,6 +5990,57 @@ const Checker = struct {
         return self.ts.get_union_type(a, rets[0..])
     }
 
+    // getContextualSignature: t's call signature, or, for a union whose
+    // members' signatures have identical parameters, the first of them
+    // (their parameters are the union signature's); none otherwise.
+    fn contextual_signature(inout self: Checker, a: Allocator, t: types.TypeId) types.SignatureId {
+        if (t == types.TYPE_ID_NONE) {
+            return types.SIGNATURE_ID_NONE
+        }
+        const nn = self.remove_nullish(a, t)
+        if (self.ts.kind(nn) != types.TYPE_KIND_UNION) {
+            return self.contextual_call_signature(a, nn)
+        }
+        const ms = self.type_members_copy(a, nn)
+        var first = types.SIGNATURE_ID_NONE
+        var mismatch = false
+        for (ms[0..]) |m| {
+            const sg = self.contextual_call_signature(a, m)
+            if (sg != types.SIGNATURE_ID_NONE) {
+                if (first == types.SIGNATURE_ID_NONE) {
+                    first = sg
+                } else if (!self.signature_params_identical(first, sg)) {
+                    mismatch = true
+                }
+            }
+        }
+        a.free(ms)
+        return if (mismatch) types.SIGNATURE_ID_NONE else first
+    }
+
+    // getTypeAtPosition: the type of sig's parameter at pos, a rest
+    // parameter's element type past its position; none beyond the parameters.
+    fn contextual_param_type_at(self: Checker, sig: types.SignatureId, pos: i64) types.TypeId {
+        const ps = self.ts.params_of(self.ts.signature(sig).params)
+        const n = @len(ps)
+        if (n > 0 and ps[n - 1].is_rest and pos >= n - 1) {
+            const rt = ps[n - 1].type_id
+            if (self.ts.kind(rt) == types.TYPE_KIND_ARRAY) {
+                return self.ts.arrays[self.ts.data_idx(rt)].element_type
+            }
+            if (self.ts.kind(rt) == types.TYPE_KIND_TUPLE) {
+                const els = self.ts.type_ids_of(self.ts.tuples[self.ts.data_idx(rt)].element_types)
+                const k = pos - (n - 1)
+                return if (k < @len(els)) els[k] else types.TYPE_ID_NONE
+            }
+            return self.ts.any_type
+        }
+        if (pos < n) {
+            return ps[pos].type_id
+        }
+        return types.TYPE_ID_NONE
+    }
+
     // getContextualCallSignature: the one call signature of t, counting an
     // intersection's members' together; none when there is not exactly one.
     fn contextual_call_signature(inout self: Checker, a: Allocator, t: types.TypeId) types.SignatureId {
@@ -6027,6 +6107,12 @@ const Checker = struct {
     // check_function_body inferred in terms of its own type parameters
     // (body_type_params); it is moved onto the signature's.
     fn function_expression_type(inout self: Checker, a: Allocator, f: ast.AstStore, tp_list: ast.NodeListId, param_list: ast.NodeListId, ret_node: ast.NodeId, body: ast.NodeId, is_method: bool) types.TypeId {
+        // Unannotated parameters take their types from the contextual
+        // signature (getContextuallyTypedParameterType), in the body and in
+        // the signature made for the function.
+        const saved_param_sig = self.param_context_sig
+        self.param_context_sig = self.pending_contextual_sig
+        self.pending_contextual_sig = types.SIGNATURE_ID_NONE
         const ret = self.check_function_body(a, f, tp_list, param_list, ret_node, body)
         var from: Buf(types.TypeId) = .empty
         defer a.free(from)
@@ -6034,6 +6120,7 @@ const Checker = struct {
             a.push(&from, tp)
         }
         const sig = self.build_signature_ex(a, f, tp_list, param_list, ret_node, ret, tf.SIGNATURE_KIND_CALL)
+        self.param_context_sig = saved_param_sig
         const si = @as(i64, @as(u32, sig))
         var to: Buf(types.TypeId) = .empty
         defer a.free(to)
@@ -6771,8 +6858,10 @@ const Checker = struct {
             // The function's body is checked against its contextual
             // signature's return type (check_function_body).
             self.pending_contextual_return = self.contextual_signature_return(a, contextual_type)
+            self.pending_contextual_sig = self.contextual_signature(a, contextual_type)
             const t = self.check_expression(a, f, n)
             self.pending_contextual_return = types.TYPE_ID_NONE
+            self.pending_contextual_sig = types.SIGNATURE_ID_NONE
             return t
         }
         if (contextual_type == types.TYPE_ID_NONE or expr == ast.NODE_ID_NONE or f.kind(expr) != kind_gen.KIND_ARRAY_LITERAL_EXPRESSION or
@@ -6875,9 +6964,11 @@ const Checker = struct {
                 if (has_literal_property_name(f, cmd.name)) {
                     const ctx_m = self.get_contextual_property_type(a, contextual_type, literal_property_name(f, cmd.name), -1)
                     self.pending_contextual_return = self.contextual_signature_return(a, ctx_m)
+                    self.pending_contextual_sig = self.contextual_signature(a, ctx_m)
                 }
                 const mt = self.check_object_literal_method(a, f, ctx_methods[ci])
                 self.pending_contextual_return = types.TYPE_ID_NONE
+                self.pending_contextual_sig = types.SIGNATURE_ID_NONE
                 if (ctx_slots[ci] >= 0) {
                     props[ctx_slots[ci]].type_id = mt
                 }
@@ -8116,13 +8207,54 @@ const Checker = struct {
                 if (sig.this_type != types.TYPE_ID_NONE and this_arg != types.TYPE_ID_NONE) {
                     inference.infer_types(&self, a, &ctx, this_arg, sig.this_type)
                 }
+                // Context-sensitive arguments (functions with unannotated
+                // parameters) are left out of the first inference, then
+                // checked against their parameter types instantiated with
+                // what was inferred so far, then inferred from (Go's two
+                // inference passes in chooseOverload).
+                var sensitive: Buf(bool) = .empty
+                defer a.free(sensitive)
+                var any_sensitive = false
+                i = 0
+                while (i < arg_count) {
+                    const cs = is_context_sensitive_arg(f, args[i])
+                    a.push(&sensitive, cs)
+                    if (cs) {
+                        any_sensitive = true
+                    }
+                    i = i + 1
+                }
                 i = 0
                 while (i < arg_count) {
                     const param_t = rel.get_param_type_at(self.ts, params[0..], i)
-                    if (param_t != types.TYPE_ID_NONE) {
+                    if (param_t != types.TYPE_ID_NONE and !sensitive[i]) {
                         inference.infer_types(&self, a, &ctx, arg_types[i], param_t)
                     }
                     i = i + 1
+                }
+                if (any_sensitive) {
+                    var k: i64 = 0
+                    while (k < @len(sig_tps)) {
+                        if (inference_has_candidates(ctx, k)) {
+                            ctx.inferred[k] = inference.get_inferred_type(&self, a, &ctx, k, sig.return_type)
+                        }
+                        k = k + 1
+                    }
+                    i = 0
+                    while (i < arg_count) {
+                        const param_t = rel.get_param_type_at(self.ts, params[0..], i)
+                        if (sensitive[i] and param_t != types.TYPE_ID_NONE) {
+                            const ctx_t = inference.instantiate_with_context(&self, a, ctx, param_t)
+                            arg_types[i] = self.check_expression_with_contextual_type(a, f, args[i], ctx_t)
+                            inference.infer_types(&self, a, &ctx, arg_types[i], param_t)
+                        }
+                        i = i + 1
+                    }
+                    k = 0
+                    while (k < @len(sig_tps)) {
+                        ctx.inferred[k] = types.TYPE_ID_NONE
+                        k = k + 1
+                    }
                 }
                 inference.get_inferred_types(&self, a, &ctx, sig.return_type)
                 for (ctx.inferred) |t| {
@@ -8138,6 +8270,18 @@ const Checker = struct {
             this_type = self.instantiate_type(a, sig.this_type, sig_tps[0..], targs[0..])
         }
 
+        if (@len(sig_tps) == 0) {
+            i = 0
+            while (i < arg_count) {
+                if (is_context_sensitive_arg(f, args[i])) {
+                    const param_t = rel.get_param_type_at(self.ts, params[0..], i)
+                    if (param_t != types.TYPE_ID_NONE) {
+                        arg_types[i] = self.check_expression_with_contextual_type(a, f, args[i], param_t)
+                    }
+                }
+                i = i + 1
+            }
+        }
         const has_rest = @len(params) > 0 and params[@len(params) - 1].is_rest
         var min_args: i64 = 0
         i = 0
@@ -8825,6 +8969,41 @@ fn body_uses_this(a: Allocator, f: ast.AstStore, body: ast.NodeId) bool {
     return found
 }
 
+// isContextSensitive, for arguments: a function expression or arrow with a
+// parameter that has no type annotation.
+fn is_context_sensitive_arg(f: ast.AstStore, n: ast.NodeId) bool {
+    var e = n
+    while (e != ast.NODE_ID_NONE and f.kind(e) == kind_gen.KIND_PARENTHESIZED_EXPRESSION) {
+        e = f.parenthesized_expression(e).expression
+    }
+    if (e == ast.NODE_ID_NONE) {
+        return false
+    }
+    var plist = ast.NODE_LIST_ID_NONE
+    if (f.kind(e) == kind_gen.KIND_ARROW_FUNCTION) {
+        plist = f.arrow_function(e).parameters
+    } else if (f.kind(e) == kind_gen.KIND_FUNCTION_EXPRESSION) {
+        plist = f.function_expression(e).parameters
+    } else {
+        return false
+    }
+    for (f.node_list_nodes(plist)) |pn| {
+        if (f.parameter_declaration(pn).type_ == ast.NODE_ID_NONE) {
+            return true
+        }
+    }
+    return false
+}
+
+fn inference_has_candidates(ctx: inference.InferenceContext, index: i64) bool {
+    for (ctx.candidates) |cand| {
+        if (cand.index == index) {
+            return true
+        }
+    }
+    return false
+}
+
 // this, possibly parenthesized.
 fn is_this_expression(f: ast.AstStore, n: ast.NodeId) bool {
     var e = n
@@ -9067,6 +9246,9 @@ fn check_program(a: Allocator, f: ast.AstStore, sink symbols: sym.SymbolStore, s
         .sig_copy_pool = .empty,
         .provisional_decls = false,
         .apparent_resolved = false,
+        .pending_contextual_sig = types.SIGNATURE_ID_NONE,
+        .param_context_sig = types.SIGNATURE_ID_NONE,
+        .param_context_index = 0,
         .pending_contextual_return = types.TYPE_ID_NONE,
         .current_contextual_return = types.TYPE_ID_NONE,
         .pending_lit_node = ast.NODE_ID_NONE,

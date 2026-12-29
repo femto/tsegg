@@ -318,3 +318,8 @@ file /declreturn/a.ts
   semantic TS2322 /declreturn/a.ts(625,628): Type 'number' is not assignable to type 'string'.
   semantic TS2322 /declreturn/a.ts(749,752): Type 'string' is not assignable to type 'boolean'.
   semantic TS2322 /declreturn/a.ts(855,861): Type 'number' is not assignable to type 'string'.
+=== /declreturn2/tsconfig.json
+file /declreturn2/a.ts
+  semantic TS2322 /declreturn2/a.ts(92,95): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /declreturn2/a.ts(187,191): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /declreturn2/a.ts(354,358): Type '{ na: number; }' is not assignable to type 'number'.

@@ -46,6 +46,12 @@ fn print_diag(a: Allocator, io: Io, kind: str, f: ast.AstStore, diags: diag.Diag
 
 fn make_fs(a: Allocator) vfs.MemFS {
     var fs = vfs.new_mem_fs(tspath.CASE_SENSITIVE)
+    fs.add_file(a, "/r44/tsconfig.json", "{ \"compilerOptions\": { \"noLib\": true, \"strict\": true, \"noEmit\": true }, \"files\": [\"a.ts\", \"b.ts\"] }")
+    fs.add_file(a, "/r44/a.ts", "import { read } from \"./b\";\nexport function base(): number { return 1; }\nconst bad: string = read();\n")
+    fs.add_file(a, "/r44/b.ts", "import { base } from \"./a\";\nexport function read() { return base(); }\n")
+    fs.add_file(a, "/r45/tsconfig.json", "{ \"compilerOptions\": { \"noLib\": true, \"strict\": true, \"noEmit\": true }, \"files\": [\"a.ts\", \"b.ts\"] }")
+    fs.add_file(a, "/r45/a.ts", "function read() { let value: Later; return value; }\n")
+    fs.add_file(a, "/r45/b.ts", "type Later = Missing;\n")
     fs.add_file(a, "/m/tsconfig.json", "{ \"compilerOptions\": { \"noLib\": true, \"strict\": true, \"noEmit\": true }, \"files\": [\"main.ts\", \"globals.ts\"] }")
     fs.add_file(a, "/m/main.ts", "import { num, str as s, Point, Kind, make } from \"./lib\";\nimport def from \"./defaults\";\nimport * as ns from \"./lib\";\nimport type { Shape } from \"./types\";\nimport { nope } from \"./lib\";\nimport { x } from \"./missing\";\nimport { again, viaStar } from \"./reexports\";\nconst a: string = num;\nconst b: number = s;\nconst p: Point = { x: 1, y: 2 };\nconst q: ns.Point = make(3);\nconst k: Kind = Kind.B;\nconst d: number = def;\nconst sh: Shape = { kind: \"circle\", r: 1 };\nconst g: string = G;\nconst e: string = ns.num;\nconst r1: string = again;\nconst r2: string = viaStar;\n")
     fs.add_file(a, "/m/lib.ts", "export const num = 1;\nconst internal = \"s\";\nexport { internal as str };\nexport interface Point { x: number; y: number; }\nexport enum Kind { A, B }\nexport function make(n: number): Point { return { x: n, y: n }; }\n")
@@ -277,4 +283,6 @@ fn main(a: Allocator, io: Io) void {
     run(a, io, "/r41/tsconfig.json")
     run(a, io, "/r42/tsconfig.json")
     run(a, io, "/r43/tsconfig.json")
+    run(a, io, "/r44/tsconfig.json")
+    run(a, io, "/r45/tsconfig.json")
 }

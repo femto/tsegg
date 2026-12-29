@@ -225,6 +225,10 @@ const Checker = struct {
     current_return_type: types.TypeId
     current_this_type: types.TypeId
     saw_bare_return: bool // the function body being checked has a return without an expression
+    decls_inferring: Buf(ast.NodeId)
+    inferable_decls: map.HashMap(ast.NodeId, bool) // the declarations whose returns hoist_values infers
+    apparent_resolved: bool // resolve_apparent_types has run
+    provisional_decls: bool // hoist_values is defining functions before inferring them
     pending_contextual_return: types.TypeId // the contextual signature's return type for the function checked next
     current_contextual_return: types.TypeId // the function body's contextual return type, when it has no annotation
     pending_lit_node: ast.NodeId // a variable's object-literal initializer, bound by bind_pending_literal
@@ -330,6 +334,8 @@ const Checker = struct {
         a.free(self.resolved_symbols)
         a.free(self.node_types)
         a.free(self.array_apparent)
+        a.free(self.decls_inferring)
+        a.free(self.inferable_decls)
         a.free(self.body_type_params)
         a.free(self.reduce_labels)
         a.free(self.flow_loop_stack)
@@ -511,7 +517,34 @@ const Checker = struct {
         return -1
     }
 
+    // A declaration resolved here for the first time reports its own errors
+    // even while diagnostics are held back (hoisting's return inference): it
+    // is resolved once, so they would be lost otherwise.
     fn lookup_type(inout self: Checker, a: Allocator, f: ast.AstStore, name: str) types.TypeId {
+        if (self.suppress_diags == 0) {
+            return self.lookup_type_resolving(a, f, name)
+        }
+        var resolves = false
+        var i: i64 = @len(self.type_bindings) - 1
+        while (i >= 0) {
+            if (self.type_bindings[i].name == name) {
+                resolves = self.type_bindings[i].type_id == types.TYPE_ID_NONE and self.type_bindings[i].decl_node != ast.NODE_ID_NONE and !self.type_bindings[i].resolving
+                i = -1
+            } else {
+                i = i - 1
+            }
+        }
+        if (!resolves) {
+            return self.lookup_type_resolving(a, f, name)
+        }
+        const saved = self.suppress_diags
+        self.suppress_diags = 0
+        const t = self.lookup_type_resolving(a, f, name)
+        self.suppress_diags = saved
+        return t
+    }
+
+    fn lookup_type_resolving(inout self: Checker, a: Allocator, f: ast.AstStore, name: str) types.TypeId {
         var i: i64 = @len(self.type_bindings) - 1
         while (i >= 0) {
             if (self.type_bindings[i].name == name) {
@@ -3079,9 +3112,16 @@ const Checker = struct {
         for (files) |file| {
             if (!ast_util.is_external_or_common_js_module(f, file)) {
                 self.sf_id = file
-                const stmts = f.node_list_nodes(f.source_file(file).statements)
-                self.resolve_predeclared_types(a, f, stmts)
-                self.hoist_values(a, f, stmts)
+                self.resolve_predeclared_types(a, f, f.node_list_nodes(f.source_file(file).statements))
+            }
+        }
+        // Values after every script's types: hoisting infers function
+        // returns with diagnostics held back, so a type first resolved
+        // there would lose its own.
+        for (files) |file| {
+            if (!ast_util.is_external_or_common_js_module(f, file)) {
+                self.sf_id = file
+                self.hoist_values(a, f, f.node_list_nodes(f.source_file(file).statements))
             }
         }
         // The scripts' top-level declarations, in one table for the name
@@ -3347,6 +3387,17 @@ const Checker = struct {
         // Pass 2: hoist function declarations and `var` bindings
         var done_functions: Buf(str) = .empty
         defer a.free(done_functions)
+        // Unannotated functions whose returns are inferred (after all are
+        // defined, each before the functions that call it).
+        var inferable: Buf(ast.NodeId) = .empty
+        defer a.free(inferable)
+        for (stmts) |st| {
+            if (f.kind(st) == kind_gen.KIND_FUNCTION_DECLARATION and self.is_inferable_declaration(f, stmts, st)) {
+                a.push(&inferable, st)
+                self.inferable_decls.put(a, st, true)
+            }
+        }
+        self.provisional_decls = @len(inferable) != 0
         var i: i64 = 0
         while (i < @len(stmts)) {
             const s = stmts[i]
@@ -3378,6 +3429,82 @@ const Checker = struct {
             }
             i = i + 1
         }
+        self.provisional_decls = false
+        var state: Buf(i64) = .empty
+        defer a.free(state)
+        for (inferable) |_| {
+            a.push(&state, 0)
+        }
+        var k: i64 = 0
+        while (k < @len(inferable)) {
+            if (state[k] == 0) {
+                self.infer_declaration_ordered(a, f, inferable[0..], &state, k)
+            }
+            k = k + 1
+        }
+    }
+
+    // Whether d is a function declaration whose return is inferred: the only
+    // declaration of its name in stmts, with a body and no return annotation.
+    fn is_inferable_declaration(self: Checker, f: ast.AstStore, stmts: []ast.NodeId, d: ast.NodeId) bool {
+        const fd = f.function_declaration(d)
+        if (fd.body == ast.NODE_ID_NONE or fd.type_ != ast.NODE_ID_NONE or fd.name == ast.NODE_ID_NONE or f.kind(fd.name) != kind_gen.KIND_IDENTIFIER) {
+            return false
+        }
+        const name = f.identifier(fd.name).text
+        var count: i64 = 0
+        for (stmts) |st| {
+            if (f.kind(st) == kind_gen.KIND_FUNCTION_DECLARATION) {
+                const o = f.function_declaration(st)
+                if (o.name != ast.NODE_ID_NONE and f.kind(o.name) == kind_gen.KIND_IDENTIFIER and f.identifier(o.name).text == name) {
+                    count = count + 1
+                }
+            }
+        }
+        return count == 1
+    }
+
+    // Infers decls[k] after the sibling declarations its body refers to
+    // (state: 0 not yet, 1 in progress, 2 done; a cycle keeps the provisional
+    // any return), then updates its binding.
+    fn infer_declaration_ordered(inout self: Checker, a: Allocator, f: ast.AstStore, decls: []ast.NodeId, inout state: Buf(i64), k: i64) void {
+        state[k] = 1
+        const d = decls[k]
+        var names: Buf(str) = .empty
+        defer a.free(names)
+        for (decls) |o| {
+            a.push(&names, f.identifier(f.function_declaration(o).name).text)
+        }
+        var ids: Buf(ast.NodeId) = .empty
+        defer a.free(ids)
+        // The parameters' initializers are checked with the body.
+        for (f.node_list_nodes(f.function_declaration(d).parameters)) |pn| {
+            identifier_refs(a, f, pn, names[0..], &ids)
+        }
+        identifier_refs(a, f, f.function_declaration(d).body, names[0..], &ids)
+        for (ids) |id| {
+            // Resolved to a sibling's symbol; an unresolved name (a
+            // script's globals are not in the resolver's table yet) counts
+            // by its text, which at worst only orders an inference sooner.
+            const s = self.get_resolved_symbol(a, f, id)
+            const text = f.identifier(id).text
+            var j: i64 = 0
+            while (j < @len(decls)) {
+                const dj = f.function_declaration(decls[j])
+                const named = f.identifier(dj.name).text == text
+                if (state[j] == 0 and named and (s == sym.SYMBOL_ID_NONE or s == dj.symbol or self.symbols.value_declaration(s) == decls[j])) {
+                    self.infer_declaration_ordered(a, f, decls, &state, j)
+                }
+                j = j + 1
+            }
+        }
+        const sg = self.inferred_declaration_signature(a, f, d)
+        const name = f.identifier(f.function_declaration(d).name).text
+        const idx = self.lookup_value_in_current_scope(name)
+        if (idx >= 0 and sg != types.SIGNATURE_ID_NONE) {
+            self.values[idx].type_id = self.ts.new_function_type(a, sg)
+        }
+        state[k] = 2
     }
 
     // The members a base type gives an interface that extends it: an
@@ -3601,6 +3728,43 @@ const Checker = struct {
     // The type of a function's declarations in a statement list: their
     // signatures, without the implementation's when there are overloads
     // (getSignaturesOfSymbol).
+    // The signature of an unannotated function declaration, its return
+    // inferred from its body, checked with diagnostics held back (they are
+    // reported when the declaration itself is checked, which infers it again
+    // in its full environment: check_statement). One being inferred is any
+    // meanwhile (a recursive call). Not cached: the environment (block-scoped
+    // bindings, enclosing type parameters, imports) differs between checks.
+    fn inferred_declaration_signature(inout self: Checker, a: Allocator, f: ast.AstStore, d: ast.NodeId) types.SignatureId {
+        const fd = f.function_declaration(d)
+        var in_progress = false
+        for (self.decls_inferring) |x| {
+            if (x == d) {
+                in_progress = true
+            }
+        }
+        if (in_progress) {
+            return self.build_signature_ex(a, f, fd.type_parameters, fd.parameters, fd.type_, self.ts.any_type, tf.SIGNATURE_KIND_CALL)
+        }
+        if (!self.apparent_resolved) {
+            // Top-level declarations are hoisted before the global types
+            // are otherwise resolved; Promise and Generator are needed here.
+            self.resolve_apparent_types(a, f)
+        }
+        a.push(&self.decls_inferring, d)
+        self.suppress_diags = self.suppress_diags + 1
+        const saved_pending = self.pending_contextual_return
+        self.pending_contextual_return = types.TYPE_ID_NONE
+        const ft = self.function_expression_type(a, f, fd.type_parameters, fd.parameters, fd.type_, fd.body, false)
+        self.pending_contextual_return = saved_pending
+        self.suppress_diags = self.suppress_diags - 1
+        _ = a.pop(&self.decls_inferring)
+        var sg = types.SIGNATURE_ID_NONE
+        for (self.object_signatures(ft, tf.SIGNATURE_KIND_CALL)) |s1| {
+            sg = s1
+        }
+        return sg
+    }
+
     fn get_function_declarations_type(inout self: Checker, a: Allocator, f: ast.AstStore, stmts: []ast.NodeId, name: str) types.TypeId {
         var decls: Buf(ast.NodeId) = .empty
         defer a.free(decls)
@@ -3630,6 +3794,16 @@ const Checker = struct {
                     continue
                 }
                 if (has_literal_type_parameter(f, fd.parameters) != (pass == 0)) {
+                    continue
+                }
+                if (!has_overloads and @len(decls) == 1 and fd.type_ == ast.NODE_ID_NONE and fd.body != ast.NODE_ID_NONE) {
+                    // getReturnTypeFromBody, here at hoisting: provisional
+                    // (any) until hoist_values infers it in dependency order.
+                    if (self.provisional_decls) {
+                        a.push(&sigs, self.build_signature_ex(a, f, fd.type_parameters, fd.parameters, fd.type_, self.ts.any_type, tf.SIGNATURE_KIND_CALL))
+                    } else {
+                        a.push(&sigs, self.inferred_declaration_signature(a, f, d))
+                    }
                     continue
                 }
                 a.push(&sigs, self.build_signature(a, f, fd.type_parameters, fd.parameters, fd.type_, tf.SIGNATURE_KIND_CALL))
@@ -4992,8 +5166,31 @@ const Checker = struct {
             }
             kind_gen.KIND_FUNCTION_DECLARATION => {
                 const fd = f.function_declaration(n)
-                if (fd.body != ast.NODE_ID_NONE) {
-                    _ = self.check_function_body(a, f, fd.type_parameters, fd.parameters, fd.type_, fd.body)
+                // While diagnostics are held back (inferring an enclosing
+                // declaration's return), a nested declaration's body is not
+                // needed: its type comes from its own inference.
+                if (fd.body != ast.NODE_ID_NONE and self.suppress_diags == 0) {
+                    if (self.inferable_decls.get(n) != null) {
+                        // Inferred again now that the declaration's
+                        // environment is complete. The hoisted signature is
+                        // updated in place, so values that took the function
+                        // earlier (const g = inner) see the result too.
+                        const ft = self.function_expression_type(a, f, fd.type_parameters, fd.parameters, fd.type_, fd.body, false)
+                        const idx = self.lookup_value_in_current_scope(f.identifier(fd.name).text)
+                        if (idx >= 0) {
+                            const old_sigs = self.object_signatures(self.values[idx].type_id, tf.SIGNATURE_KIND_CALL)
+                            const new_sigs = self.object_signatures(ft, tf.SIGNATURE_KIND_CALL)
+                            if (@len(old_sigs) == 1 and @len(new_sigs) == 1) {
+                                const old_i = @as(i64, @as(u32, old_sigs[0]))
+                                const new_i = @as(i64, @as(u32, new_sigs[0]))
+                                self.ts.signatures[old_i] = self.ts.signatures[new_i]
+                                // Relations cached against the provisional signature.
+                                self.relater.clear_cache(a)
+                            }
+                        }
+                    } else {
+                        _ = self.check_function_body(a, f, fd.type_parameters, fd.parameters, fd.type_, fd.body)
+                    }
                 }
             }
             kind_gen.KIND_CLASS_DECLARATION => {
@@ -7232,6 +7429,7 @@ const Checker = struct {
     // The global interfaces that give primitives, arrays and functions their
     // properties (globalStringType and the others), when the program has them.
     fn resolve_apparent_types(inout self: Checker, a: Allocator, f: ast.AstStore) void {
+        self.apparent_resolved = true
         self.global_array_type = self.lookup_type(a, f, "Array")
         self.global_readonly_array_type = self.lookup_type(a, f, "ReadonlyArray")
         self.global_string_type = self.lookup_type(a, f, "String")
@@ -8196,6 +8394,44 @@ fn skip_parens_node(f: ast.AstStore, n: ast.NodeId) ast.NodeId {
     return e
 }
 
+// The identifiers in body named one of names (candidates for resolving to
+// those declarations), nested functions included.
+fn identifier_refs(a: Allocator, f: ast.AstStore, body: ast.NodeId, names: []str, inout out: Buf(ast.NodeId)) void {
+    var stack: Buf(ast.NodeId) = .empty
+    defer a.free(stack)
+    a.push(&stack, body)
+    while (a.pop(&stack)) |node| {
+        const k = f.kind(node)
+        if (k == kind_gen.KIND_IDENTIFIER) {
+            const t = f.identifier(node).text
+            for (names) |nm| {
+                if (nm == t) {
+                    a.push(&out, node)
+                }
+            }
+            continue
+        }
+        // Names that are not value references: property names, the name of
+        // a property access, and type positions.
+        var skip = ast.NODE_ID_NONE
+        if (k == kind_gen.KIND_PROPERTY_ASSIGNMENT) {
+            skip = f.property_assignment(node).name
+        } else if (k == kind_gen.KIND_PROPERTY_ACCESS_EXPRESSION) {
+            skip = f.property_access_expression(node).name
+        } else if (k == kind_gen.KIND_METHOD_DECLARATION) {
+            skip = f.method_declaration(node).name
+        } else if (k == kind_gen.KIND_TYPE_REFERENCE) {
+            continue
+        }
+        _ = f.for_each_child(node, fn(c: ast.NodeId) bool {
+            if (c != skip or f.kind(c) == kind_gen.KIND_COMPUTED_PROPERTY_NAME) {
+                a.push(&stack, c)
+            }
+            return false
+        })
+    }
+}
+
 // The identifier binding, possibly parenthesized.
 fn is_binding_reference(f: ast.AstStore, n: ast.NodeId, binding: str) bool {
     if (@len(binding) == 0) {
@@ -8493,6 +8729,10 @@ fn check_program(a: Allocator, f: ast.AstStore, sink symbols: sym.SymbolStore, s
         .current_return_type = types.TYPE_ID_NONE,
         .current_this_type = types.TYPE_ID_NONE,
         .saw_bare_return = false,
+        .decls_inferring = .empty,
+        .inferable_decls = map.HashMap(ast.NodeId, bool).init(),
+        .provisional_decls = false,
+        .apparent_resolved = false,
         .pending_contextual_return = types.TYPE_ID_NONE,
         .current_contextual_return = types.TYPE_ID_NONE,
         .pending_lit_node = ast.NODE_ID_NONE,
@@ -8660,6 +8900,8 @@ fn check_program(a: Allocator, f: ast.AstStore, sink symbols: sym.SymbolStore, s
     a.free(c.resolved_symbols)
     a.free(c.node_types)
     a.free(c.array_apparent)
+    a.free(c.decls_inferring)
+    a.free(c.inferable_decls)
     a.free(c.body_type_params)
     a.free(c.reduce_labels)
     a.free(c.flow_loop_stack)

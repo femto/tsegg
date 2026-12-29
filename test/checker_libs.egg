@@ -164,6 +164,10 @@ fn make_fs(a: Allocator, files: Fs) !vfs.MemFS {
     fs.add_file(a, "/declreturn2/a.ts", "export {};\nfunction outer() {\n    const x = 1;\n    function inner() { return x; }\n    const bad: string = inner();\n}\nfunction pf(x = pg()) { return x; }\nfunction pg() { return 1; }\nconst pbad: string = pf();\nfunction gouter<T>(x: T) {\n    function ginner(y: T) {}\n    ginner(x);\n}\nfunction nb() { return { na: 1 }; }\nfunction na() { return nb(); }\nconst nbad: number = na();\n")
     fs.add_file(a, "/declreturn3/tsconfig.json", "{ \"compilerOptions\": { \"strict\": true, \"noEmit\": true }, \"files\": [\"a.ts\"] }")
     fs.add_file(a, "/declreturn3/a.ts", "export {};\nfunction f(x: string): string;\nfunction f(x: any) { return x; }\nf(123);\nconst bad: number = f(\"s\");\nfunction outer() {\n    const x = 1;\n    const g = inner;\n    function inner() { return x; }\n    const bad2: string = g();\n    const bad3: string = inner();\n}\n")
+    fs.add_file(a, "/methodreturn/tsconfig.json", "{ \"compilerOptions\": { \"strict\": true, \"noEmit\": true }, \"files\": [\"a.ts\"] }")
+    fs.add_file(a, "/methodreturn/a.ts", "declare const b: boolean;\nclass C {\n    x = 1;\n    m1() { return 1; }\n    m2() { return this.x; }\n    m3() { return this.m4(); }\n    m4() { return \"s\"; }\n    m5() { if (b) return \"a\"; return \"b\"; }\n    async m6() { return 1; }\n    m7?() { return 1; }\n    o(x: string): string;\n    o(x: any) { return x; }\n}\nconst c = new C();\nconst e1: string = c.m1();\nconst e2: string = c.m2();\nconst e3: number = c.m3();\nconst e5: \"a\" = c.m5();\nconst e6: Promise<string> = c.m6();\nconst e8: boolean = c.o(\"s\");\nclass Box<T> {\n    v!: T;\n    get() { return this.v; }\n}\ndeclare const bn: Box<number>;\nconst bnx: string = bn.get();\n")
+    fs.add_file(a, "/methodreturn2/tsconfig.json", "{ \"compilerOptions\": { \"strict\": true, \"noEmit\": true }, \"files\": [\"a.ts\"] }")
+    fs.add_file(a, "/methodreturn2/a.ts", "declare const early: Box<number>;\nconst earlyx: string = early.get();\nfunction useLater(c: C) { return c.m(); }\nclass Box<T> {\n    v!: T;\n    get() { return this.v; }\n}\nclass C { m() { return 1; } }\ndeclare const late: Box<number>;\nconst latex: string = late.get();\nconst ul: string = useLater(new C());\n")
     fs.add_file(a, "/recursive/tsconfig.json", "{ \"compilerOptions\": { \"strict\": true, \"noEmit\": true }, \"files\": [\"a.ts\"] }")
     fs.add_file(a, "/recursive/a.ts", "type Json = string | number | boolean | null | Json[] | { [k: string]: Json };\nconst ok: Json = { a: [1, \"x\", { b: true }] };\nconst bad: Json = { a: [1, undefined] };\ntype Tree<T> = { value: T; children: Tree<T>[] };\nconst t: Tree<number> = { value: 1, children: [{ value: \"x\", children: [] }] };\ndeclare const p: Promise<Promise<number>>;\nconst a: Awaited<typeof p> = 1;\nconst b: string = null as any as Awaited<Promise<number>>;\nexport {};\n")
     fs.add_file(a, "/use/tsconfig.json", "{ \"compilerOptions\": { \"strict\": true, \"noEmit\": true }, \"files\": [\"a.ts\"] }")
@@ -286,4 +290,6 @@ fn main(a: Allocator, io: Io, files: Fs) !void {
     try run(a, io, files, "/declreturn/tsconfig.json")
     try run(a, io, files, "/declreturn2/tsconfig.json")
     try run(a, io, files, "/declreturn3/tsconfig.json")
+    try run(a, io, files, "/methodreturn/tsconfig.json")
+    try run(a, io, files, "/methodreturn2/tsconfig.json")
 }

@@ -329,3 +329,17 @@ file /declreturn3/a.ts
   semantic TS2322 /declreturn3/a.ts(89,92): Type 'string' is not assignable to type 'number'.
   semantic TS2322 /declreturn3/a.ts(213,217): Type 'number' is not assignable to type 'string'.
   semantic TS2322 /declreturn3/a.ts(243,247): Type 'number' is not assignable to type 'string'.
+=== /methodreturn/tsconfig.json
+file /methodreturn/a.ts
+  semantic TS2322 /methodreturn/a.ts(332,334): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /methodreturn/a.ts(359,361): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /methodreturn/a.ts(386,388): Type 'string' is not assignable to type 'number'.
+  semantic TS2322 /methodreturn/a.ts(413,415): Type '"a" | "b"' is not assignable to type '"a"'.
+  semantic TS2322 /methodreturn/a.ts(437,439): Type 'Promise<number>' is not assignable to type 'Promise<string>'.
+  semantic TS2322 /methodreturn/a.ts(473,475): Type 'string' is not assignable to type 'boolean'.
+  semantic TS2322 /methodreturn/a.ts(591,594): Type 'number' is not assignable to type 'string'.
+=== /methodreturn2/tsconfig.json
+file /methodreturn2/a.ts
+  semantic TS2322 /methodreturn2/a.ts(40,46): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /methodreturn2/a.ts(238,243): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /methodreturn2/a.ts(272,274): Type 'number' is not assignable to type 'string'.

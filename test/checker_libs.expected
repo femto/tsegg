@@ -394,3 +394,10 @@ file /tuplerest2/a.ts
   semantic TS2322 /tuplerest2/a.ts(196,197): Type 'string' is not assignable to type 'number'.
 === /tuplerest3/tsconfig.json
 file /tuplerest3/a.ts
+=== /spreadrest/tsconfig.json
+file /spreadrest/a.ts
+  semantic TS2345 /spreadrest/a.ts(92,96): Argument of type '[]' is not assignable to parameter of type '[...string[], number]'.
+  semantic TS2345 /spreadrest/a.ts(101,104): Argument of type '["s"]' is not assignable to parameter of type '[...string[], number]'.
+  semantic TS2345 /spreadrest/a.ts(110,119): Argument of type '["s", 1, 2]' is not assignable to parameter of type '[...string[], number]'.
+  semantic TS2345 /spreadrest/a.ts(247,261): Argument of type '[]' is not assignable to parameter of type '[...number[], string]'.
+  semantic TS2345 /spreadrest/a.ts(278,287): Argument of type '[1, "b", 2]' is not assignable to parameter of type '[...number[], string]'.

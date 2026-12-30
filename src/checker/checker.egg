@@ -4671,7 +4671,42 @@ const Checker = struct {
             ei = ei + 1
         }
         if (keep) {
-            a.push(&params, p)
+            // The leading fixed elements are parameters; from the first
+            // variable element on, the rest of the tuple is one rest
+            // parameter (its arguments relate to it as one spread tuple).
+            var first_var: i64 = 0
+            while (first_var < @len(tfs) and (tfs[first_var] & (tf.ELEMENT_FLAGS_REST | tf.ELEMENT_FLAGS_VARIADIC)) == 0) {
+                first_var = first_var + 1
+            }
+            if (first_var == 0) {
+                a.push(&params, p)
+                return
+            }
+            var j: i64 = 0
+            while (j < first_var) {
+                a.push(&params, types.SignatureParam{
+                    .name = expanded_param_name(a, p.name, j),
+                    .type_id = tes[j],
+                    .is_optional = (tfs[j] & tf.ELEMENT_FLAGS_OPTIONAL) != 0,
+                    .is_rest = false,
+                })
+                j = j + 1
+            }
+            var rest_els: Buf(types.TypeId) = .empty
+            defer a.free(rest_els)
+            var rest_fls: Buf(tf.ElementFlags) = .empty
+            defer a.free(rest_fls)
+            while (j < @len(tes)) {
+                a.push(&rest_els, tes[j])
+                a.push(&rest_fls, tfs[j])
+                j = j + 1
+            }
+            a.push(&params, types.SignatureParam{
+                .name = expanded_param_name(a, p.name, first_var),
+                .type_id = self.ts.new_tuple_type(a, rest_els[0..], rest_fls[0..], td.is_readonly),
+                .is_optional = false,
+                .is_rest = true,
+            })
             return
         }
         var k: i64 = 0
@@ -8529,8 +8564,16 @@ const Checker = struct {
             }
             return return_type
         }
+        // A rest parameter of a tuple type (one the signature could not
+        // expand) takes its arguments as one spread tuple (getNonArrayRestType,
+        // getSpreadArgumentType in isSignatureApplicable).
+        var positional = arg_count
+        const tuple_rest = has_rest and self.ts.kind(params[@len(params) - 1].type_id) == types.TYPE_KIND_TUPLE
+        if (tuple_rest and arg_count > @len(params) - 1) {
+            positional = @len(params) - 1
+        }
         i = 0
-        while (i < arg_count) {
+        while (i < positional) {
             const arg_t = arg_types[i]
             const param_t = rel.get_param_type_at(self.ts, params[0..], i)
             if (param_t != types.TYPE_ID_NONE) {
@@ -8549,10 +8592,42 @@ const Checker = struct {
                 // The first argument that does not fit is the one reported
                 // (checkApplicableSignature).
                 if (@len(self.diag_ids) != diags_before or self.suppressed_count != suppressed_before) {
-                    break
+                    return return_type
                 }
             }
             i = i + 1
+        }
+        if (tuple_rest) {
+            const rest_index = @len(params) - 1
+            const rest_t = params[rest_index].type_id
+            var sel: Buf(types.TypeId) = .empty
+            defer a.free(sel)
+            var sfl: Buf(tf.ElementFlags) = .empty
+            defer a.free(sfl)
+            var k = rest_index
+            while (k < arg_count) {
+                a.push(&sel, arg_types[k])
+                a.push(&sfl, tf.ELEMENT_FLAGS_REQUIRED)
+                k = k + 1
+            }
+            const spread_t = self.ts.new_tuple_type(a, sel[0..], sfl[0..], false)
+            if (!self.relater.is_type_assignable_to(a, self.ts, spread_t, rest_t)) {
+                const msg_args = [_]str{ self.type_str_leaked(a, spread_t), self.type_str_leaked(a, rest_t) }
+                const saved_first = self.first_suppressed_node
+                self.first_suppressed_node = ast.NODE_ID_NONE
+                if (rest_index < arg_count) {
+                    const text = f.source_file(self.sf_id).text
+                    const pos = tokens.skip_trivia(text, f.pos(args[rest_index]))
+                    self.error_at_range(a, f, args[rest_index], pos, f.end(args[arg_count - 1]), dg.ARGUMENT_OF_TYPE_0_IS_NOT_ASSIGNABLE_TO_PARAMETER_OF_TYPE_1, msg_args[0..])
+                } else {
+                    self.error_at_node(a, f, call_node, dg.ARGUMENT_OF_TYPE_0_IS_NOT_ASSIGNABLE_TO_PARAMETER_OF_TYPE_1, msg_args[0..])
+                }
+                const got = self.first_suppressed_node
+                self.first_suppressed_node = if (saved_first != ast.NODE_ID_NONE) saved_first else got
+                if (self.arg_failure_node == ast.NODE_ID_NONE) {
+                    self.arg_failure_node = if (got != ast.NODE_ID_NONE) got else call_node
+                }
+            }
         }
         return return_type
     }
@@ -9241,6 +9316,16 @@ fn error_node_for_call(f: ast.AstStore, n: ast.NodeId) ast.NodeId {
         return f.property_access_expression(callee).name
     }
     return callee
+}
+
+// name_k, an expanded tuple rest parameter's name for element k.
+fn expanded_param_name(a: Allocator, name: str, k: i64) str {
+    var nb: Buf(u8) = .empty
+    defer a.free(nb)
+    a.append_str(&nb, name)
+    a.append_str(&nb, "_")
+    a.append_str(&nb, int_str_leaked(a, k))
+    return a.leak(nb)
 }
 
 // this, possibly parenthesized.

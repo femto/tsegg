@@ -410,3 +410,8 @@ file /spreadrest2/a.ts
 === /spreadrest3/tsconfig.json
 file /spreadrest3/a.ts
   semantic TS2345 /spreadrest3/a.ts(178,183): Argument of type 'string | undefined' is not assignable to parameter of type 'number'.
+=== /overloadnest/tsconfig.json
+file /overloadnest/a.ts
+  semantic TS2322 /overloadnest/a.ts(196,197): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /overloadnest/a.ts(370,371): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /overloadnest/a.ts(416,419): Type 'string' is not assignable to type 'number'.

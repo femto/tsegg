@@ -54,6 +54,21 @@ const TYPE_ONLY_NONE: u8 = 0
 const TYPE_ONLY_IMPORT: u8 = 1
 const TYPE_ONLY_EXPORT: u8 = 2
 
+// An overload trial (begin_trial): the suppression level it records at,
+// and where its recorded diagnostics and journaled types start.
+const TrialFrame = struct {
+    level: i64
+    diag_start: i64
+    journal_start: i64
+}
+
+// A node_types entry a trial set, and what it was before.
+const NodeTypeEntry = struct {
+    node: ast.NodeId
+    prev: types.TypeId
+    had: bool
+}
+
 // A copy instantiate_signature made of a provisional method signature, and
 // its mapper (sig_copy_pool[start..]: n_tps type parameters, n_targs arguments).
 const SignatureCopy = struct {
@@ -242,6 +257,9 @@ const Checker = struct {
     provisional_sigs: map.HashMap(types.SignatureId, bool) // provisional method signatures and their copies
     sig_copies: Buf(SignatureCopy)
     sig_copy_pool: Buf(types.TypeId)
+    rec_frames: Buf(TrialFrame) // the overload trials being recorded
+    rec_diags: Buf(diag.DiagnosticId)
+    nt_journal: Buf(NodeTypeEntry)
     apparent_resolved: bool // resolve_apparent_types has run
     provisional_decls: bool // hoist_values is defining functions before inferring them
     pending_contextual_sig: types.SignatureId // the contextual signature for the function checked next
@@ -359,6 +377,9 @@ const Checker = struct {
         a.free(self.provisional_sigs)
         a.free(self.sig_copies)
         a.free(self.sig_copy_pool)
+        a.free(self.rec_frames)
+        a.free(self.rec_diags)
+        a.free(self.nt_journal)
         a.free(self.body_type_params)
         a.free(self.reduce_labels)
         a.free(self.flow_loop_stack)
@@ -2648,7 +2669,9 @@ const Checker = struct {
                 self.first_suppressed_node = node
             }
             self.suppressed_count = self.suppressed_count + 1
-            return
+            if (!self.recording_live()) {
+                return
+            }
         }
         // Go: createDiagnosticForNode, at scanner.GetErrorRangeForNode.
         const loc = if (node != ast.NODE_ID_NONE) scanner_util.get_error_range_for_node(f, a, self.sf_id, node) else core_text.new_text_range(0, 0)
@@ -2658,8 +2681,13 @@ const Checker = struct {
     // A diagnostic at pos..end of the current file (the extra arguments of a call).
     fn error_at_range(inout self: Checker, a: Allocator, f: ast.AstStore, node: ast.NodeId, pos: i64, end: i64, msg: diagnostics.Message, args: []str) void {
         if (self.suppress_diags > 0) {
-            self.error_at_node(a, f, node, msg, args)
-            return
+            if (self.suppressed_count == 0 or self.first_suppressed_node == ast.NODE_ID_NONE) {
+                self.first_suppressed_node = node
+            }
+            self.suppressed_count = self.suppressed_count + 1
+            if (!self.recording_live()) {
+                return
+            }
         }
         self.add_diagnostic_at(a, core_text.new_text_range(pos, end), msg, args)
     }
@@ -2669,11 +2697,93 @@ const Checker = struct {
         // head (reportCallResolutionErrors).
         if (self.wrap_no_overload) {
             const did = diag.new_diagnostic(&self.diags, a, self.sf_id, loc, dg.NO_OVERLOAD_MATCHES_THIS_CALL, [_]str{ "" }[0..0])
-            a.push(&self.diag_ids, did)
+            self.emit_diagnostic(a, did)
             return
         }
         const did = diag.new_diagnostic(&self.diags, a, self.sf_id, loc, msg, args)
-        a.push(&self.diag_ids, did)
+        self.emit_diagnostic(a, did)
+    }
+
+    // An overload candidate's trial records its diagnostics (at its own
+    // level of holding back, not deeper speculative checks') and its
+    // expression types, journaled; the chosen candidate's are committed
+    // instead of checking it again, others' discarded.
+    fn recording_live(self: Checker) bool {
+        return @len(self.rec_frames) > 0 and self.rec_frames[@len(self.rec_frames) - 1].level == self.suppress_diags
+    }
+
+    // Whether diagnostics made now are kept: none held back, or a trial's
+    // own (recorded).
+    fn diags_live(self: Checker) bool {
+        return self.suppress_diags == 0 or self.recording_live()
+    }
+
+    fn emit_diagnostic(inout self: Checker, a: Allocator, did: diag.DiagnosticId) void {
+        if (self.suppress_diags > 0) {
+            a.push(&self.rec_diags, did)
+        } else {
+            a.push(&self.diag_ids, did)
+        }
+    }
+
+    // node_types.put where it is kept (diags_live), journaled in a trial.
+    fn cache_node_type(inout self: Checker, a: Allocator, n: ast.NodeId, t: types.TypeId) void {
+        if (!self.diags_live()) {
+            return
+        }
+        if (self.suppress_diags > 0) {
+            var prev = types.TYPE_ID_NONE
+            var had = false
+            if (self.node_types.get(n)) |pt| {
+                prev = pt
+                had = true
+            }
+            a.push(&self.nt_journal, NodeTypeEntry{ .node = n, .prev = prev, .had = had })
+        }
+        self.node_types.put(a, n, t)
+    }
+
+    fn begin_trial(inout self: Checker, a: Allocator) void {
+        self.suppress_diags = self.suppress_diags + 1
+        a.push(&self.rec_frames, TrialFrame{ .level = self.suppress_diags, .diag_start = @len(self.rec_diags), .journal_start = @len(self.nt_journal) })
+    }
+
+    // Keeps the trial's diagnostics and types: into the enclosing trial's,
+    // or, outside any, as real diagnostics.
+    fn commit_trial(inout self: Checker, a: Allocator) void {
+        const fr = a.pop(&self.rec_frames) orelse return
+        self.suppress_diags = self.suppress_diags - 1
+        if (@len(self.rec_frames) == 0 or self.suppress_diags == 0) {
+            var k = fr.diag_start
+            while (k < @len(self.rec_diags)) {
+                a.push(&self.diag_ids, self.rec_diags[k])
+                k = k + 1
+            }
+            while (@len(self.rec_diags) > fr.diag_start) {
+                _ = a.pop(&self.rec_diags)
+            }
+            if (@len(self.rec_frames) == 0) {
+                while (@len(self.nt_journal) > fr.journal_start) {
+                    _ = a.pop(&self.nt_journal)
+                }
+            }
+        }
+    }
+
+    fn discard_trial(inout self: Checker, a: Allocator) void {
+        const fr = a.pop(&self.rec_frames) orelse return
+        self.suppress_diags = self.suppress_diags - 1
+        while (@len(self.rec_diags) > fr.diag_start) {
+            _ = a.pop(&self.rec_diags)
+        }
+        while (@len(self.nt_journal) > fr.journal_start) {
+            const e = a.pop(&self.nt_journal) orelse break
+            if (e.had) {
+                self.node_types.put(a, e.node, e.prev)
+            } else {
+                _ = self.node_types.remove(a, e.node)
+            }
+        }
     }
 
     fn type_str_leaked(self: Checker, a: Allocator, id: types.TypeId) str {
@@ -5438,7 +5548,7 @@ const Checker = struct {
                 // While diagnostics are held back (inferring an enclosing
                 // declaration's return), a nested declaration's body is not
                 // needed: its type comes from its own inference.
-                if (fd.body != ast.NODE_ID_NONE and self.suppress_diags == 0) {
+                if (fd.body != ast.NODE_ID_NONE and self.diags_live()) {
                     if (self.inferable_decls.get(n) != null) {
                         // Inferred again now that the declaration's
                         // environment is complete. The hoisted signature is
@@ -7037,10 +7147,8 @@ const Checker = struct {
             const t1 = self.check_expression_with_contextual_type(a, f, ce.when_true, contextual_type)
             const t2 = self.check_expression_with_contextual_type(a, f, ce.when_false, contextual_type)
             const ct = self.ts.get_union_type(a, [_]types.TypeId{ t1, t2 }[0..])
-            if (self.suppress_diags == 0) {
-                self.node_types.put(a, n, ct)
-                self.node_types.put(a, expr, ct)
-            }
+            self.cache_node_type(a, n, ct)
+            self.cache_node_type(a, expr, ct)
             return ct
         }
         if (contextual_type != types.TYPE_ID_NONE and expr != ast.NODE_ID_NONE and
@@ -7077,7 +7185,7 @@ const Checker = struct {
             i = i + 1
         }
         const t = self.ts.new_tuple_type(a, ets[0..], efs[0..], false)
-        self.node_types.put(a, n, t)
+        self.cache_node_type(a, n, t)
         return t
     }
 
@@ -7179,16 +7287,14 @@ const Checker = struct {
             [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0],
             [_]types.IndexInfo{ types.IndexInfo{ .param_name = "", .key_type = types.TYPE_ID_NONE, .value_type = types.TYPE_ID_NONE, .is_readonly = false } }[0..0],
         )
-        if (self.suppress_diags == 0) {
-            self.node_types.put(a, n, t)
-        }
+        self.cache_node_type(a, n, t)
         return t
     }
 
     fn check_expression(inout self: Checker, a: Allocator, f: ast.AstStore, n: ast.NodeId) types.TypeId {
         const t = self.check_expression_worker(a, f, n)
-        if (n != ast.NODE_ID_NONE and self.suppress_diags == 0) {
-            self.node_types.put(a, n, t)
+        if (n != ast.NODE_ID_NONE) {
+            self.cache_node_type(a, n, t)
         }
         return t
     }
@@ -8517,20 +8623,6 @@ const Checker = struct {
             _ = a.pop(&params)
             self.push_expanded_param(a, &params, last_p)
         }
-        // The context-sensitive arguments not checked during inference
-        // (a non-generic signature, explicit type arguments), against their
-        // instantiated parameter types.
-        i = 0
-        while (i < arg_count) {
-            if (sensitive[i] and !done[i]) {
-                const param_t = self.call_param_type_at(a, params[0..], i, arg_count)
-                if (param_t != types.TYPE_ID_NONE) {
-                    arg_types[i] = self.check_sensitive_arg(a, f, args[i], param_t, sig_id)
-                    done[i] = true
-                }
-            }
-            i = i + 1
-        }
         const has_rest = @len(params) > 0 and params[@len(params) - 1].is_rest
         var min_args: i64 = 0
         i = 0
@@ -8575,6 +8667,22 @@ const Checker = struct {
         // checked further (chooseOverload): its error is the constraint's.
         if (type_args_rejected) {
             return return_type
+        }
+        // The context-sensitive arguments not checked during inference
+        // (after the counts: a candidate whose count does not fit does not
+        // check them)
+        // (a non-generic signature, explicit type arguments), against their
+        // instantiated parameter types.
+        i = 0
+        while (i < arg_count) {
+            if (sensitive[i] and !done[i]) {
+                const param_t = self.call_param_type_at(a, params[0..], i, arg_count)
+                if (param_t != types.TYPE_ID_NONE) {
+                    arg_types[i] = self.check_sensitive_arg(a, f, args[i], param_t, sig_id)
+                    done[i] = true
+                }
+            }
+            i = i + 1
         }
         // The receiver against the this type (TS2684 at the receiver);
         // its failure is the candidate's argument failure.
@@ -8788,7 +8896,7 @@ const Checker = struct {
             }
         }
         const t = self.resolve_call_with(a, f, n, sigs, args, type_arg_nodes, arg_types[0..], this_arg)
-        if (self.suppress_diags == 0) {
+        if (self.diags_live()) {
             for (args) |arg| {
                 if (is_context_sensitive_arg(f, arg) and self.node_types.get(arg) == null) {
                     _ = self.check_expression(a, f, arg)
@@ -8802,6 +8910,18 @@ const Checker = struct {
         if (@len(sigs) == 1) {
             return self.check_signature_call_with(a, f, n, sigs[0], args, type_arg_nodes, arg_types, this_arg)
         }
+        // The arguments' count, a spread of a fixed-length tuple counting
+        // its elements (as check_signature_call_with's effective arguments).
+        var eff_count: i64 = 0
+        var ei: i64 = 0
+        while (ei < @len(args)) {
+            if (f.kind(args[ei]) == kind_gen.KIND_SPREAD_ELEMENT and self.ts.kind(arg_types[ei]) == types.TYPE_KIND_TUPLE and is_fixed_tuple(self.ts, arg_types[ei])) {
+                eff_count = eff_count + @as(i64, self.ts.tuples[self.ts.data_idx(arg_types[ei])].element_types.len)
+            } else {
+                eff_count = eff_count + 1
+            }
+            ei = ei + 1
+        }
         // No overload applies (Go: reportCallResolutionErrors). Of the
         // candidates whose argument and type argument counts fit, one that
         // fails its arguments reports its own errors; with several, the last
@@ -8812,17 +8932,27 @@ const Checker = struct {
         var failed_sig = types.SIGNATURE_ID_NONE
         var i: i64 = 0
         while (i < @len(sigs)) {
-            self.suppress_diags = self.suppress_diags + 1
+            if (!self.arity_fits(sigs[i], eff_count) or !self.type_argument_arity_fits(sigs[i], @len(type_arg_nodes))) {
+                // hasCorrectArity: not a candidate (chooseOverload), so not
+                // tried; it can still report its count error below.
+                i = i + 1
+                continue
+            }
+            self.begin_trial(a)
             const before = self.suppressed_count
             self.first_suppressed_node = ast.NODE_ID_NONE
             self.arg_failure_node = ast.NODE_ID_NONE
             const ret = self.check_signature_call_with(a, f, n, sigs[i], args, type_arg_nodes, arg_types, this_arg)
             const arg_failure = self.arg_failure_node
-            self.suppress_diags = self.suppress_diags - 1
             if (self.suppressed_count == before) {
-                return self.check_signature_call_with(a, f, n, sigs[i], args, type_arg_nodes, arg_types, this_arg)
+                // Applicable (its body errors aside): its recorded
+                // diagnostics and types are the call's.
+                self.commit_trial(a)
+                self.suppressed_count = before
+                return ret
             }
-            if (self.arity_fits(sigs[i], @len(args)) and self.type_argument_arity_fits(sigs[i], @len(type_arg_nodes)) and arg_failure != ast.NODE_ID_NONE) {
+            self.discard_trial(a)
+            if (self.type_argument_arity_fits(sigs[i], @len(type_arg_nodes)) and arg_failure != ast.NODE_ID_NONE) {
                 failed_return = ret
                 failed_sig = sigs[i]
                 failed_count = failed_count + 1
@@ -9643,6 +9773,9 @@ fn check_program(a: Allocator, f: ast.AstStore, sink symbols: sym.SymbolStore, s
         .provisional_sigs = map.HashMap(types.SignatureId, bool).init(),
         .sig_copies = .empty,
         .sig_copy_pool = .empty,
+        .rec_frames = .empty,
+        .rec_diags = .empty,
+        .nt_journal = .empty,
         .provisional_decls = false,
         .apparent_resolved = false,
         .pending_contextual_sig = types.SIGNATURE_ID_NONE,
@@ -9822,6 +9955,9 @@ fn check_program(a: Allocator, f: ast.AstStore, sink symbols: sym.SymbolStore, s
     a.free(c.provisional_sigs)
     a.free(c.sig_copies)
     a.free(c.sig_copy_pool)
+    a.free(c.rec_frames)
+    a.free(c.rec_diags)
+    a.free(c.nt_journal)
     a.free(c.body_type_params)
     a.free(c.reduce_labels)
     a.free(c.flow_loop_stack)

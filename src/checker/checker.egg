@@ -2750,10 +2750,13 @@ const Checker = struct {
 
     // Keeps the trial's diagnostics and types: into the enclosing trial's,
     // or, outside any, as real diagnostics.
+    // At the level it returns to: diagnostics shown (none held back), an
+    // enclosing trial recording (merged into it), or a speculative check's
+    // (dropped, its types rolled back, as a discarded trial's).
     fn commit_trial(inout self: Checker, a: Allocator) void {
         const fr = a.pop(&self.rec_frames) orelse return
         self.suppress_diags = self.suppress_diags - 1
-        if (@len(self.rec_frames) == 0 or self.suppress_diags == 0) {
+        if (self.suppress_diags == 0) {
             var k = fr.diag_start
             while (k < @len(self.rec_diags)) {
                 a.push(&self.diag_ids, self.rec_diags[k])
@@ -2762,17 +2765,21 @@ const Checker = struct {
             while (@len(self.rec_diags) > fr.diag_start) {
                 _ = a.pop(&self.rec_diags)
             }
-            if (@len(self.rec_frames) == 0) {
-                while (@len(self.nt_journal) > fr.journal_start) {
-                    _ = a.pop(&self.nt_journal)
-                }
+            while (@len(self.nt_journal) > fr.journal_start) {
+                _ = a.pop(&self.nt_journal)
             }
+        } else if (!self.recording_live()) {
+            self.drop_recorded(a, fr)
         }
     }
 
     fn discard_trial(inout self: Checker, a: Allocator) void {
         const fr = a.pop(&self.rec_frames) orelse return
         self.suppress_diags = self.suppress_diags - 1
+        self.drop_recorded(a, fr)
+    }
+
+    fn drop_recorded(inout self: Checker, a: Allocator, fr: TrialFrame) void {
         while (@len(self.rec_diags) > fr.diag_start) {
             _ = a.pop(&self.rec_diags)
         }
@@ -8638,6 +8645,7 @@ const Checker = struct {
         if (has_rest) {
             if (arg_count < min_args) {
                 self.error_at_node(a, f, error_node_for_call(f, call_node), dg.EXPECTED_AT_LEAST_0_ARGUMENTS_BUT_GOT_1, [_]str{ int_str_leaked(a, min_args), int_str_leaked(a, arg_count) }[0..])
+                self.check_rejected_sensitive_args(a, f, args[0..], params[0..], sensitive[0..], done[0..], sig_id)
                 return return_type
             }
         } else if (arg_count < min_args or arg_count > @len(params)) {
@@ -8660,12 +8668,14 @@ const Checker = struct {
             } else {
                 self.error_at_node(a, f, error_node_for_call(f, call_node), dg.EXPECTED_0_ARGUMENTS_BUT_GOT_1, [_]str{ expected, int_str_leaked(a, arg_count) }[0..])
             }
+            self.check_rejected_sensitive_args(a, f, args[0..], params[0..], sensitive[0..], done[0..], sig_id)
             return return_type
         }
 
         // A candidate whose type arguments break their constraints is not
         // checked further (chooseOverload): its error is the constraint's.
         if (type_args_rejected) {
+            self.check_rejected_sensitive_args(a, f, args[0..], params[0..], sensitive[0..], done[0..], sig_id)
             return return_type
         }
         // The context-sensitive arguments not checked during inference
@@ -9006,6 +9016,27 @@ const Checker = struct {
             return tes[tri]
         }
         return rel.get_param_type_at(self.ts, params, i)
+    }
+
+    // A rejected candidate's (count or type argument constraint) unchecked
+    // context-sensitive arguments, against its parameter types: Go checks
+    // them with the failed candidate as their contextual signature. Only
+    // where diagnostics are kept (the call's final check): a trial is
+    // discarded anyway.
+    fn check_rejected_sensitive_args(inout self: Checker, a: Allocator, f: ast.AstStore, args: []ast.NodeId, params: []types.SignatureParam, sensitive: []bool, done: []bool, sig_id: types.SignatureId) void {
+        if (self.suppress_diags > 0) {
+            return
+        }
+        var i: i64 = 0
+        while (i < @len(args)) {
+            if (sensitive[i] and !done[i]) {
+                const param_t = self.call_param_type_at(a, params, i, @len(args))
+                if (param_t != types.TYPE_ID_NONE) {
+                    _ = self.check_sensitive_arg(a, f, args[i], param_t, sig_id)
+                }
+            }
+            i = i + 1
+        }
     }
 
     // A context-sensitive argument checked against ctx_t. While a candidate

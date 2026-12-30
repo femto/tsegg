@@ -8326,7 +8326,28 @@ const Checker = struct {
     // A call of sig with the arguments' types already checked.
     // this_arg is the type of the receiver of a method call (o in o.m()), or
     // TYPE_ID_NONE.
-    fn check_signature_call_with(inout self: Checker, a: Allocator, f: ast.AstStore, call_node: ast.NodeId, sig_id: types.SignatureId, args: []ast.NodeId, type_arg_nodes: []ast.NodeId, checked_arg_types: []types.TypeId, this_arg: types.TypeId) types.TypeId {
+    fn check_signature_call_with(inout self: Checker, a: Allocator, f: ast.AstStore, call_node: ast.NodeId, sig_id: types.SignatureId, call_args: []ast.NodeId, type_arg_nodes: []ast.NodeId, checked_arg_types: []types.TypeId, this_arg: types.TypeId) types.TypeId {
+        // The effective arguments: a spread of a fixed-length tuple is one
+        // argument per element (getEffectiveCallArguments), each reported at
+        // the spread.
+        var args: Buf(ast.NodeId) = .empty
+        defer a.free(args)
+        var eff_types: Buf(types.TypeId) = .empty
+        defer a.free(eff_types)
+        var ai: i64 = 0
+        while (ai < @len(call_args)) {
+            const at = checked_arg_types[ai]
+            if (f.kind(call_args[ai]) == kind_gen.KIND_SPREAD_ELEMENT and self.ts.kind(at) == types.TYPE_KIND_TUPLE and is_fixed_tuple(self.ts, at)) {
+                for (self.ts.type_ids_of(self.ts.tuples[self.ts.data_idx(at)].element_types)) |et| {
+                    a.push(&args, call_args[ai])
+                    a.push(&eff_types, et)
+                }
+            } else {
+                a.push(&args, call_args[ai])
+                a.push(&eff_types, at)
+            }
+            ai = ai + 1
+        }
         const sig = self.ts.signature(sig_id)
         var params: Buf(types.SignatureParam) = .empty
         defer a.free(params)
@@ -8344,7 +8365,7 @@ const Checker = struct {
         const arg_count = @len(args)
         var arg_types: Buf(types.TypeId) = .empty
         defer a.free(arg_types)
-        for (checked_arg_types) |t| {
+        for (eff_types) |t| {
             a.push(&arg_types, t)
         }
         var sensitive: Buf(bool) = .empty
@@ -8413,7 +8434,7 @@ const Checker = struct {
                 // type parameters keep their (widened) inference.
                 i = 0
                 while (i < arg_count) {
-                    const param_t = rel.get_param_type_at(self.ts, params[0..], i)
+                    const param_t = self.call_param_type_at(a, params[0..], i, arg_count)
                     if (param_t != types.TYPE_ID_NONE and !sensitive[i]) {
                         inference.infer_types(&self, a, &ctx, arg_types[i], param_t)
                     }
@@ -8426,7 +8447,7 @@ const Checker = struct {
                 }
                 i = 0
                 while (i < arg_count) {
-                    const param_t = rel.get_param_type_at(self.ts, params[0..], i)
+                    const param_t = self.call_param_type_at(a, params[0..], i, arg_count)
                     if (sensitive[i] and param_t != types.TYPE_ID_NONE) {
                         // Type parameters with candidates are fixed; one with
                         // only a default gives it to this context without
@@ -8489,13 +8510,20 @@ const Checker = struct {
             this_type = self.instantiate_type(a, sig.this_type, sig_tps[0..], targs[0..])
         }
 
+        // A rest parameter instantiated to a tuple is expanded as the
+        // signature's own would be (fixed elements as parameters).
+        if (@len(params) > 0 and params[@len(params) - 1].is_rest and self.ts.kind(params[@len(params) - 1].type_id) == types.TYPE_KIND_TUPLE) {
+            const last_p = params[@len(params) - 1]
+            _ = a.pop(&params)
+            self.push_expanded_param(a, &params, last_p)
+        }
         // The context-sensitive arguments not checked during inference
         // (a non-generic signature, explicit type arguments), against their
         // instantiated parameter types.
         i = 0
         while (i < arg_count) {
             if (sensitive[i] and !done[i]) {
-                const param_t = rel.get_param_type_at(self.ts, params[0..], i)
+                const param_t = self.call_param_type_at(a, params[0..], i, arg_count)
                 if (param_t != types.TYPE_ID_NONE) {
                     arg_types[i] = self.check_sensitive_arg(a, f, args[i], param_t, sig_id)
                     done[i] = true
@@ -8575,7 +8603,7 @@ const Checker = struct {
         i = 0
         while (i < positional) {
             const arg_t = arg_types[i]
-            const param_t = rel.get_param_type_at(self.ts, params[0..], i)
+            const param_t = self.call_param_type_at(a, params[0..], i, arg_count)
             if (param_t != types.TYPE_ID_NONE) {
                 const check_node = self.get_effective_check_node(f, args[i])
                 // An argument's failure is told apart from a type argument's
@@ -8753,6 +8781,8 @@ const Checker = struct {
         for (args) |arg| {
             if (is_context_sensitive_arg(f, arg)) {
                 a.push(&arg_types, self.ts.any_type)
+            } else if (f.kind(arg) == kind_gen.KIND_SPREAD_ELEMENT) {
+                a.push(&arg_types, self.check_expression(a, f, f.spread_element(arg).expression))
             } else {
                 a.push(&arg_types, self.check_expression(a, f, arg))
             }
@@ -8811,6 +8841,41 @@ const Checker = struct {
             return failed_return
         }
         return self.check_signature_call_with(a, f, n, sigs[@len(sigs) - 1], args, type_arg_nodes, arg_types, this_arg)
+    }
+
+    // The parameter type an argument at index i of arg_count takes: by
+    // position, except past the start of a rest parameter of a tuple type
+    // with a rest element, where the arguments align to the tuple's start,
+    // its end, and its rest element between (as the spread tuple relates).
+    fn call_param_type_at(self: Checker, a: Allocator, params: []types.SignatureParam, i: i64, arg_count: i64) types.TypeId {
+        const n = @len(params)
+        if (n > 0 and params[n - 1].is_rest and i >= n - 1 and self.ts.kind(params[n - 1].type_id) == types.TYPE_KIND_TUPLE) {
+            const td = self.ts.tuples[self.ts.data_idx(params[n - 1].type_id)]
+            const tes = self.ts.type_ids_of(td.element_types)
+            const tfs = self.ts.elem_flags_of(td.element_flags)
+            var tri: i64 = -1
+            var k: i64 = 0
+            while (k < @len(tfs)) {
+                if ((tfs[k] & tf.ELEMENT_FLAGS_REST) != 0 and tri < 0) {
+                    tri = k
+                }
+                k = k + 1
+            }
+            const j = i - (n - 1)
+            const m = arg_count - (n - 1)
+            if (tri < 0) {
+                return if (j < @len(tes)) tes[j] else types.TYPE_ID_NONE
+            }
+            const t_end = @len(tes) - 1 - tri
+            if (j >= m - t_end) {
+                return tes[@len(tes) - (m - j)]
+            }
+            if (j < tri) {
+                return tes[j]
+            }
+            return tes[tri]
+        }
+        return rel.get_param_type_at(self.ts, params, i)
     }
 
     // A context-sensitive argument checked against ctx_t. While a candidate
@@ -9326,6 +9391,16 @@ fn expanded_param_name(a: Allocator, name: str, k: i64) str {
     a.append_str(&nb, "_")
     a.append_str(&nb, int_str_leaked(a, k))
     return a.leak(nb)
+}
+
+// A tuple with only required and optional elements.
+fn is_fixed_tuple(ts: types.TypeStore, t: types.TypeId) bool {
+    for (ts.elem_flags_of(ts.tuples[ts.data_idx(t)].element_flags)) |fl| {
+        if ((fl & (tf.ELEMENT_FLAGS_REST | tf.ELEMENT_FLAGS_VARIADIC)) != 0) {
+            return false
+        }
+    }
+    return true
 }
 
 // this, possibly parenthesized.

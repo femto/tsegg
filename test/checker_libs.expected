@@ -401,3 +401,9 @@ file /spreadrest/a.ts
   semantic TS2345 /spreadrest/a.ts(110,119): Argument of type '["s", 1, 2]' is not assignable to parameter of type '[...string[], number]'.
   semantic TS2345 /spreadrest/a.ts(247,261): Argument of type '[]' is not assignable to parameter of type '[...number[], string]'.
   semantic TS2345 /spreadrest/a.ts(278,287): Argument of type '[1, "b", 2]' is not assignable to parameter of type '[...number[], string]'.
+=== /spreadrest2/tsconfig.json
+file /spreadrest2/a.ts
+  semantic TS2345 /spreadrest2/a.ts(79,82): Argument of type 'string' is not assignable to parameter of type 'number'.
+  semantic TS2554 /spreadrest2/a.ts(85,86): Expected 2 arguments, but got 1.
+  semantic TS2345 /spreadrest2/a.ts(294,314): Argument of type '["a", "b", (n: number) => string]' is not assignable to parameter of type '[...string[], (n: number) => number]'.
+  semantic TS2322 /spreadrest2/a.ts(429,432): Type 'number' is not assignable to type 'string'.

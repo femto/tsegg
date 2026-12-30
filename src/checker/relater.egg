@@ -713,6 +713,14 @@ const Relater = struct {
         const sf = ts.elem_flags_of(st.element_flags)
         const tfl = ts.elem_flags_of(tt.element_flags)
 
+        // A rest element anywhere (no variadic one): Go's start and end
+        // element counts (structuredTypeRelatedTo for tuples).
+        const sri = tuple_rest_index(sf)
+        const tri = tuple_rest_index(tfl)
+        if (tri >= 0 and !has_variadic(sf) and !has_variadic(tfl) and (tri != @len(te) - 1 or (sri >= 0 and sri != @len(se) - 1))) {
+            return self.is_tuple_related_to_variable(a, ts, se, sf, te, tfl, sri, tri, rel)
+        }
+
         // Count required / fixed elements and check trailing rest
         const s_has_rest = @len(se) > 0 and (@as(u8, if (@len(se) - 1 < @len(sf)) sf[@len(se) - 1] else tf.ELEMENT_FLAGS_REQUIRED) & @as(u8, tf.ELEMENT_FLAGS_REST)) != 0
         const t_has_rest = @len(te) > 0 and (@as(u8, if (@len(te) - 1 < @len(tfl)) tfl[@len(te) - 1] else tf.ELEMENT_FLAGS_REQUIRED) & @as(u8, tf.ELEMENT_FLAGS_REST)) != 0
@@ -764,6 +772,70 @@ const Relater = struct {
                     return false
                 }
             }
+        }
+        return true
+    }
+
+    // A tuple against a variable-length target tuple with its rest element
+    // at tri: the target's start elements (before tri), its rest element,
+    // its end elements (after tri). A fixed-length source maps its first
+    // elements to the start, its last to the end, the rest to the rest
+    // element; a variable-length source must cover the target's start and
+    // end, and its middle (its own rest element included) goes to the rest.
+    fn is_tuple_related_to_variable(inout self: Relater, a: Allocator, ts: types.TypeStore, se: []types.TypeId, sf: []tf.ElementFlags, te: []types.TypeId, tfl: []tf.ElementFlags, sri: i64, tri: i64, rel: RelationKind) bool {
+        const s_len = @len(se)
+        const t_len = @len(te)
+        const t_start = tri
+        const t_end = t_len - 1 - tri
+        const rest_t = te[tri]
+        if (sri < 0) {
+            var t_start_required: i64 = 0
+            var k: i64 = 0
+            while (k < t_start) {
+                if ((tfl[k] & tf.ELEMENT_FLAGS_OPTIONAL) == 0) {
+                    t_start_required = k + 1
+                }
+                k = k + 1
+            }
+            if (s_len < t_start_required + t_end) {
+                return false
+            }
+            var i: i64 = 0
+            while (i < s_len) {
+                var target_i: i64 = -1
+                if (i >= s_len - t_end) {
+                    target_i = t_len - (s_len - i)
+                } else if (i < t_start) {
+                    target_i = i
+                }
+                const tt = if (target_i >= 0) te[target_i] else rest_t
+                if (target_i >= 0 and (sf[i] & tf.ELEMENT_FLAGS_OPTIONAL) != 0 and (tfl[target_i] & tf.ELEMENT_FLAGS_OPTIONAL) == 0) {
+                    return false
+                }
+                if (!self.is_type_related_to(a, ts, se[i], tt, rel)) {
+                    return false
+                }
+                i = i + 1
+            }
+            return true
+        }
+        const s_start = sri
+        const s_end = s_len - 1 - sri
+        if (s_start < t_start or s_end < t_end) {
+            return false
+        }
+        var i: i64 = 0
+        while (i < s_len) {
+            var tt = rest_t
+            if (i < t_start) {
+                tt = te[i]
+            } else if (i > sri and i >= s_len - t_end) {
+                tt = te[t_len - (s_len - i)]
+            }
+            if (!self.is_type_related_to(a, ts, se[i], tt, rel)) {
+                return false
+            }
+            i = i + 1
         }
         return true
     }
@@ -1206,6 +1278,27 @@ fn find_index_info(ts: types.TypeStore, infos: []types.IndexInfo, key_flag: tf.T
         i = i + 1
     }
     return -1
+}
+
+// The index of a tuple's rest element, or -1.
+fn tuple_rest_index(flags: []tf.ElementFlags) i64 {
+    var i: i64 = 0
+    while (i < @len(flags)) {
+        if ((flags[i] & tf.ELEMENT_FLAGS_REST) != 0) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn has_variadic(flags: []tf.ElementFlags) bool {
+    for (flags) |fl| {
+        if ((fl & tf.ELEMENT_FLAGS_VARIADIC) != 0) {
+            return true
+        }
+    }
+    return false
 }
 
 fn get_param_type_at(ts: types.TypeStore, params: []types.SignatureParam, idx: i64) types.TypeId {

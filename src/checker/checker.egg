@@ -4641,8 +4641,9 @@ const Checker = struct {
 
     // A rest parameter of a tuple type as the signature's parameters
     // (getExpandedParameters): each element a parameter named name_i,
-    // optional as its element is, a rest element a rest parameter of its
-    // array; a tuple with a variadic element stays one rest parameter.
+    // optional as its element is, a trailing rest element a rest parameter
+    // of its array; a tuple with a variadic or non-final rest element stays
+    // one rest parameter.
     fn push_expanded_param(inout self: Checker, a: Allocator, inout params: Buf(types.SignatureParam), p: types.SignatureParam) void {
         if (!p.is_rest or self.ts.kind(p.type_id) != types.TYPE_KIND_TUPLE) {
             a.push(&params, p)
@@ -4659,13 +4660,17 @@ const Checker = struct {
         for (self.ts.elem_flags_of(td.element_flags)) |fl| {
             a.push(&tfs, fl)
         }
-        var variadic = false
-        for (tfs) |fl| {
-            if ((fl & tf.ELEMENT_FLAGS_VARIADIC) != 0) {
-                variadic = true
+        // Kept whole when an element is variadic, or a rest element is not
+        // the last (a rest parameter is last in a signature).
+        var keep = false
+        var ei: i64 = 0
+        while (ei < @len(tfs)) {
+            if ((tfs[ei] & tf.ELEMENT_FLAGS_VARIADIC) != 0 or ((tfs[ei] & tf.ELEMENT_FLAGS_REST) != 0 and ei != @len(tfs) - 1)) {
+                keep = true
             }
+            ei = ei + 1
         }
-        if (variadic) {
+        if (keep) {
             a.push(&params, p)
             return
         }

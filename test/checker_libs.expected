@@ -392,3 +392,5 @@ file /tuplerest/a.ts
 file /tuplerest2/a.ts
   semantic TS2322 /tuplerest2/a.ts(96,97): Type 'string' is not assignable to type 'number'.
   semantic TS2322 /tuplerest2/a.ts(196,197): Type 'string' is not assignable to type 'number'.
+=== /tuplerest3/tsconfig.json
+file /tuplerest3/a.ts

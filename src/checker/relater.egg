@@ -1221,6 +1221,22 @@ fn get_param_type_at(ts: types.TypeStore, params: []types.SignatureParam, idx: i
         if (ts.kind(rest_t) == types.TYPE_KIND_ARRAY) {
             return ts.arrays[ts.data_idx(rest_t)].element_type
         }
+        if (ts.kind(rest_t) == types.TYPE_KIND_TUPLE) {
+            // getTypeAtPosition: the tuple's element at that position, a
+            // trailing rest element's type past it.
+            const td = ts.tuples[ts.data_idx(rest_t)]
+            const tes = ts.type_ids_of(td.element_types)
+            const tfs = ts.elem_flags_of(td.element_flags)
+            const k = idx - last
+            const n = @len(tes)
+            if (n > 0 and (tfs[n - 1] & tf.ELEMENT_FLAGS_REST) != 0 and k >= n - 1) {
+                return tes[n - 1]
+            }
+            if (k < n) {
+                return tes[k]
+            }
+            return types.TYPE_ID_NONE
+        }
         return rest_t
     }
     if (idx == last) {

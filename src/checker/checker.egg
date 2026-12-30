@@ -54,6 +54,14 @@ const TYPE_ONLY_NONE: u8 = 0
 const TYPE_ONLY_IMPORT: u8 = 1
 const TYPE_ONLY_EXPORT: u8 = 2
 
+// A context-sensitive argument a candidate checked, with nothing reported,
+// against signature sig (check_sensitive_arg).
+const SensitiveArgCheck = struct {
+    arg: ast.NodeId
+    sig: types.SignatureId
+    type_id: types.TypeId
+}
+
 // A copy instantiate_signature made of a provisional method signature, and
 // its mapper (sig_copy_pool[start..]: n_tps type parameters, n_targs arguments).
 const SignatureCopy = struct {
@@ -242,6 +250,7 @@ const Checker = struct {
     provisional_sigs: map.HashMap(types.SignatureId, bool) // provisional method signatures and their copies
     sig_copies: Buf(SignatureCopy)
     sig_copy_pool: Buf(types.TypeId)
+    sensitive_memo: Buf(SensitiveArgCheck) // the calls being resolved
     apparent_resolved: bool // resolve_apparent_types has run
     provisional_decls: bool // hoist_values is defining functions before inferring them
     pending_contextual_sig: types.SignatureId // the contextual signature for the function checked next
@@ -359,6 +368,7 @@ const Checker = struct {
         a.free(self.provisional_sigs)
         a.free(self.sig_copies)
         a.free(self.sig_copy_pool)
+        a.free(self.sensitive_memo)
         a.free(self.body_type_params)
         a.free(self.reduce_labels)
         a.free(self.flow_loop_stack)
@@ -4608,12 +4618,15 @@ const Checker = struct {
         } else if (ctx_t != types.TYPE_ID_NONE) {
             // getContextuallyTypedParameterType
             pt = ctx_t
+            var init_may_be_undefined = true
             if (check_init and p.initializer != ast.NODE_ID_NONE) {
                 const init_t = self.check_expression_with_contextual_type(a, f, p.initializer, pt)
                 self.check_assignable_and_elaborate(a, f, init_t, pt, p.name, p.initializer)
+                init_may_be_undefined = flow.some_type_has_flags(&self, a, init_t, tf.TYPE_FLAGS_UNDEFINED | tf.TYPE_FLAGS_ANY | tf.TYPE_FLAGS_UNKNOWN)
             }
-            // In the body, a parameter with a default is not undefined.
-            if (for_body and p.initializer != ast.NODE_ID_NONE) {
+            // In the body, a parameter whose default cannot be undefined is
+            // not undefined.
+            if (for_body and p.initializer != ast.NODE_ID_NONE and !init_may_be_undefined) {
                 pt = self.remove_undefined(a, pt)
             }
         } else if (check_init and p.initializer != ast.NODE_ID_NONE) {
@@ -5979,7 +5992,7 @@ const Checker = struct {
             if (sg != types.SIGNATURE_ID_NONE) {
                 // Union members must have identical parameters, return
                 // types aside (compareSignaturesIdentical).
-                if (@len(sigs_found) != 0 and !self.signature_params_identical(sigs_found[0], sg)) {
+                if (@len(sigs_found) != 0 and !self.signature_params_identical(a, sigs_found[0], sg)) {
                     mismatch = true
                 }
                 a.push(&sigs_found, sg)
@@ -6015,7 +6028,7 @@ const Checker = struct {
             if (sg != types.SIGNATURE_ID_NONE) {
                 if (first == types.SIGNATURE_ID_NONE) {
                     first = sg
-                } else if (!self.signature_params_identical(first, sg)) {
+                } else if (!self.signature_params_identical(a, first, sg)) {
                     mismatch = true
                 }
             }
@@ -6047,9 +6060,12 @@ const Checker = struct {
         return types.TYPE_ID_NONE
     }
 
-    // getRestTypeAtPosition: the contextual signature's rest parameter type
-    // from its own position, else the remaining parameters' types as a tuple
-    // (a following rest parameter's elements in an array of their union).
+    // getRestTypeAtPosition: from pos on, the contextual signature's
+    // parameters as the type of a rest parameter. Its array rest parameter
+    // from at or past its own position is that array; a tuple rest
+    // parameter from there is what remains of the tuple. Otherwise a tuple:
+    // the fixed parameters from pos, then the rest parameter's elements
+    // (a tuple's expanded, an array's as a rest element).
     fn contextual_rest_type_at(inout self: Checker, a: Allocator, sig: types.SignatureId, pos: i64) types.TypeId {
         var ps: Buf(types.SignatureParam) = .empty
         defer a.free(ps)
@@ -6057,27 +6073,50 @@ const Checker = struct {
             a.push(&ps, p)
         }
         const n = @len(ps)
-        if (n > 0 and ps[n - 1].is_rest and pos == n - 1) {
-            return ps[n - 1].type_id
-        }
+        const has_rest = n > 0 and ps[n - 1].is_rest
         var els: Buf(types.TypeId) = .empty
         defer a.free(els)
         var efs: Buf(tf.ElementFlags) = .empty
         defer a.free(efs)
-        var has_rest = false
+        if (has_rest and pos >= n - 1) {
+            const rt = ps[n - 1].type_id
+            if (self.ts.kind(rt) != types.TYPE_KIND_TUPLE) {
+                return rt
+            }
+            const td = self.ts.tuples[self.ts.data_idx(rt)]
+            const tes = self.ts.type_ids_of(td.element_types)
+            const tfs = self.ts.elem_flags_of(td.element_flags)
+            var k = pos - (n - 1)
+            while (k < @len(tes)) {
+                a.push(&els, tes[k])
+                a.push(&efs, tfs[k])
+                k = k + 1
+            }
+            return self.ts.new_tuple_type(a, els[0..], efs[0..], false)
+        }
         var k = pos
         while (k < n) {
             if (ps[k].is_rest) {
-                has_rest = true
-                a.push(&els, self.contextual_param_type_at(sig, k))
+                const rt = ps[k].type_id
+                if (self.ts.kind(rt) == types.TYPE_KIND_TUPLE) {
+                    const td = self.ts.tuples[self.ts.data_idx(rt)]
+                    const tes = self.ts.type_ids_of(td.element_types)
+                    const tfs = self.ts.elem_flags_of(td.element_flags)
+                    var e: i64 = 0
+                    while (e < @len(tes)) {
+                        a.push(&els, tes[e])
+                        a.push(&efs, tfs[e])
+                        e = e + 1
+                    }
+                } else {
+                    a.push(&els, if (self.ts.kind(rt) == types.TYPE_KIND_ARRAY) self.ts.arrays[self.ts.data_idx(rt)].element_type else self.ts.any_type)
+                    a.push(&efs, tf.ELEMENT_FLAGS_REST)
+                }
             } else {
                 a.push(&els, ps[k].type_id)
                 a.push(&efs, if (ps[k].is_optional) tf.ELEMENT_FLAGS_OPTIONAL else tf.ELEMENT_FLAGS_REQUIRED)
             }
             k = k + 1
-        }
-        if (has_rest) {
-            return self.ts.new_array_type(a, self.ts.get_union_type(a, els[0..]), false)
         }
         return self.ts.new_tuple_type(a, els[0..], efs[0..], false)
     }
@@ -6105,15 +6144,28 @@ const Checker = struct {
         return if (count == 1) found else types.SIGNATURE_ID_NONE
     }
 
-    fn signature_params_identical(self: Checker, s1: types.SignatureId, s2: types.SignatureId) bool {
-        const p1 = self.ts.params_of(self.ts.signature(s1).params)
-        const p2 = self.ts.params_of(self.ts.signature(s2).params)
+    // compareSignaturesIdentical, parameters only: the same count, optional
+    // and rest markers, and identical types (the identity relation).
+    fn signature_params_identical(inout self: Checker, a: Allocator, s1: types.SignatureId, s2: types.SignatureId) bool {
+        var p1: Buf(types.SignatureParam) = .empty
+        defer a.free(p1)
+        var p2: Buf(types.SignatureParam) = .empty
+        defer a.free(p2)
+        for (self.ts.params_of(self.ts.signature(s1).params)) |p| {
+            a.push(&p1, p)
+        }
+        for (self.ts.params_of(self.ts.signature(s2).params)) |p| {
+            a.push(&p2, p)
+        }
         if (@len(p1) != @len(p2)) {
             return false
         }
         var i: i64 = 0
         while (i < @len(p1)) {
-            if (p1[i].type_id != p2[i].type_id or p1[i].is_optional != p2[i].is_optional or p1[i].is_rest != p2[i].is_rest) {
+            if (p1[i].is_optional != p2[i].is_optional or p1[i].is_rest != p2[i].is_rest) {
+                return false
+            }
+            if (p1[i].type_id != p2[i].type_id and !self.relater.is_type_identical_to(a, self.ts, p1[i].type_id, p2[i].type_id)) {
                 return false
             }
             i = i + 1
@@ -8287,7 +8339,10 @@ const Checker = struct {
                         ctx.fixing = true
                         var k: i64 = 0
                         while (k < @len(sig_tps)) {
-                            if (!fixed[k] and inference_has_candidates(ctx, k)) {
+                            const needed = self.could_contain_type_parameters(param_t, sig_tps[k..k + 1], 0)
+                            if (!needed) {
+                                // Not in this argument's context: left alone.
+                            } else if (!fixed[k] and inference_has_candidates(ctx, k)) {
                                 ctx.inferred[k] = inference.get_inferred_type(&self, a, &ctx, k, sig.return_type)
                                 fixed[k] = true
                             } else if (!fixed[k] and self.ts.type_params[self.ts.data_idx(sig_tps[k])].default_type != types.TYPE_ID_NONE) {
@@ -8304,27 +8359,25 @@ const Checker = struct {
                             }
                             k = k + 1
                         }
-                        arg_types[i] = self.check_sensitive_arg(a, f, args[i], ctx_t)
+                        arg_types[i] = self.check_sensitive_arg(a, f, args[i], ctx_t, sig_id)
                         done[i] = true
                         inference.infer_types(&self, a, &ctx, arg_types[i], param_t)
                     }
                     i = i + 1
                 }
-                var kept: Buf(types.TypeId) = .empty
-                defer a.free(kept)
+                // The final inference keeps the fixed entries, which the
+                // others' defaults and constraints see.
                 var k2: i64 = 0
                 while (k2 < @len(sig_tps)) {
-                    a.push(&kept, ctx.inferred[k2])
                     if (!fixed[k2]) {
                         ctx.inferred[k2] = types.TYPE_ID_NONE
                     }
                     k2 = k2 + 1
                 }
-                inference.get_inferred_types(&self, a, &ctx, sig.return_type)
                 k2 = 0
                 while (k2 < @len(sig_tps)) {
-                    if (fixed[k2]) {
-                        ctx.inferred[k2] = kept[k2]
+                    if (!fixed[k2]) {
+                        ctx.inferred[k2] = inference.get_inferred_type(&self, a, &ctx, k2, sig.return_type)
                     }
                     k2 = k2 + 1
                 }
@@ -8349,7 +8402,7 @@ const Checker = struct {
             if (sensitive[i] and !done[i]) {
                 const param_t = rel.get_param_type_at(self.ts, params[0..], i)
                 if (param_t != types.TYPE_ID_NONE) {
-                    arg_types[i] = self.check_sensitive_arg(a, f, args[i], param_t)
+                    arg_types[i] = self.check_sensitive_arg(a, f, args[i], param_t, sig_id)
                     done[i] = true
                 }
             }
@@ -8569,7 +8622,11 @@ const Checker = struct {
                 a.push(&arg_types, self.check_expression(a, f, arg))
             }
         }
+        const memo_start = @len(self.sensitive_memo)
         const t = self.resolve_call_with(a, f, n, sigs, args, type_arg_nodes, arg_types[0..], this_arg)
+        while (@len(self.sensitive_memo) > memo_start) {
+            _ = a.pop(&self.sensitive_memo)
+        }
         if (self.suppress_diags == 0) {
             for (args) |arg| {
                 if (is_context_sensitive_arg(f, arg) and self.node_types.get(arg) == null) {
@@ -8628,12 +8685,33 @@ const Checker = struct {
     // A context-sensitive argument checked against ctx_t. While a candidate
     // is tried (diagnostics held back), errors in its body are not the
     // candidate's applicability: they do not count against it.
-    fn check_sensitive_arg(inout self: Checker, a: Allocator, f: ast.AstStore, arg: ast.NodeId, ctx_t: types.TypeId) types.TypeId {
+    //
+    // A candidate's check that reported nothing is kept (sensitive_memo):
+    // checking that candidate again with diagnostics on reuses its type,
+    // which would report nothing either, so nested overloaded calls do not
+    // check each callback body once per enclosing pass (Go assigns a
+    // function's contextual type once).
+    fn check_sensitive_arg(inout self: Checker, a: Allocator, f: ast.AstStore, arg: ast.NodeId, ctx_t: types.TypeId, sig_id: types.SignatureId) types.TypeId {
+        if (self.suppress_diags == 0) {
+            for (self.sensitive_memo) |e| {
+                if (e.arg == arg and e.sig == sig_id) {
+                    self.node_types.put(a, arg, e.type_id)
+                    return e.type_id
+                }
+            }
+        }
         const saved_count = self.suppressed_count
         const saved_first = self.first_suppressed_node
         const saved_failure = self.arg_failure_node
+        // Errors in the body are its own, not TS2769's.
+        const saved_wrap = self.wrap_no_overload
+        self.wrap_no_overload = false
         const t = self.check_expression_with_contextual_type(a, f, arg, ctx_t)
+        self.wrap_no_overload = saved_wrap
         if (self.suppress_diags > 0) {
+            if (self.suppressed_count == saved_count) {
+                a.push(&self.sensitive_memo, SensitiveArgCheck{ .arg = arg, .sig = sig_id, .type_id = t })
+            }
             self.suppressed_count = saved_count
             self.first_suppressed_node = saved_first
             self.arg_failure_node = saved_failure
@@ -9353,6 +9431,7 @@ fn check_program(a: Allocator, f: ast.AstStore, sink symbols: sym.SymbolStore, s
         .provisional_sigs = map.HashMap(types.SignatureId, bool).init(),
         .sig_copies = .empty,
         .sig_copy_pool = .empty,
+        .sensitive_memo = .empty,
         .provisional_decls = false,
         .apparent_resolved = false,
         .pending_contextual_sig = types.SIGNATURE_ID_NONE,
@@ -9532,6 +9611,7 @@ fn check_program(a: Allocator, f: ast.AstStore, sink symbols: sym.SymbolStore, s
     a.free(c.provisional_sigs)
     a.free(c.sig_copies)
     a.free(c.sig_copy_pool)
+    a.free(c.sensitive_memo)
     a.free(c.body_type_params)
     a.free(c.reduce_labels)
     a.free(c.flow_loop_stack)

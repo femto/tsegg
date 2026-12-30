@@ -19,6 +19,7 @@ const InferenceContext = struct {
     candidates: Buf(InferenceCandidate)
     top_level: Buf(bool)
     inferred: Buf(types.TypeId) // TYPE_ID_NONE until get_inferred_types fixes it
+    fixing: bool // inferences are being fixed for a contextual type (literals widen, as for isFixed)
 
     fn free(sink self: InferenceContext, a: Allocator) void {
         a.free(self.type_parameters)
@@ -45,6 +46,7 @@ fn new_inference_context(a: Allocator, type_parameters: []types.TypeId) Inferenc
         .candidates = .empty,
         .top_level = .empty,
         .inferred = .empty,
+        .fixing = false,
     }
     for (type_parameters) |tp| {
         a.push(&ctx.type_parameters, tp)
@@ -382,7 +384,7 @@ fn get_inferred_type(inout c: ck.Checker, a: Allocator, inout ctx: InferenceCont
         // the type parameter has no constraint or its constraint includes no primitive or literal types, and
         // the type parameter was fixed during inference or does not occur at top-level in the return type.
         const primitive_constraint = has_primitive_constraint(c, tp)
-        const widen_literal_types = !primitive_constraint and ctx.top_level[index] and !is_type_parameter_at_top_level(c, return_type, tp)
+        const widen_literal_types = !primitive_constraint and ctx.top_level[index] and (ctx.fixing or !is_type_parameter_at_top_level(c, return_type, tp))
         var base: Buf(types.TypeId) = .empty
         defer a.free(base)
         for (covariant) |t| {

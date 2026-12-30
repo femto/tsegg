@@ -378,3 +378,17 @@ file /ctxparams3/a.ts
   semantic TS2322 /ctxparams3/a.ts(740,743): Type 'number' is not assignable to type '"x"'.
   semantic TS2769 /ctxparams3/a.ts(869,875): No overload matches this call.
   semantic TS2322 /ctxparams3/a.ts(886,889): Type 'string' is not assignable to type 'number'.
+=== /ctxparams4/tsconfig.json
+file /ctxparams4/a.ts
+  semantic TS2322 /ctxparams4/a.ts(148,149): Type 'number' is not assignable to type 'string'.
+=== /tuplerest/tsconfig.json
+file /tuplerest/a.ts
+  semantic TS2554 /tuplerest/a.ts(50,51): Expected 2 arguments, but got 1.
+  semantic TS2554 /tuplerest/a.ts(79,80): Expected 2 arguments, but got 3.
+  semantic TS2554 /tuplerest/a.ts(152,153): Expected 1-2 arguments, but got 3.
+  semantic TS2322 /tuplerest/a.ts(162,164): Type '(a_0: string, a_1: number) => void' is not assignable to type '(x: string) => void'.
+  semantic TS2322 /tuplerest/a.ts(226,228): Type '(a_0: string, a_1: number) => void' is not assignable to type '(x: string, y: string) => void'.
+=== /tuplerest2/tsconfig.json
+file /tuplerest2/a.ts
+  semantic TS2322 /tuplerest2/a.ts(96,97): Type 'string' is not assignable to type 'number'.
+  semantic TS2322 /tuplerest2/a.ts(196,197): Type 'string' is not assignable to type 'number'.

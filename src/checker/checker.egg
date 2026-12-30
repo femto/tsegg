@@ -54,14 +54,6 @@ const TYPE_ONLY_NONE: u8 = 0
 const TYPE_ONLY_IMPORT: u8 = 1
 const TYPE_ONLY_EXPORT: u8 = 2
 
-// A context-sensitive argument a candidate checked, with nothing reported,
-// against signature sig (check_sensitive_arg).
-const SensitiveArgCheck = struct {
-    arg: ast.NodeId
-    sig: types.SignatureId
-    type_id: types.TypeId
-}
-
 // A copy instantiate_signature made of a provisional method signature, and
 // its mapper (sig_copy_pool[start..]: n_tps type parameters, n_targs arguments).
 const SignatureCopy = struct {
@@ -250,7 +242,6 @@ const Checker = struct {
     provisional_sigs: map.HashMap(types.SignatureId, bool) // provisional method signatures and their copies
     sig_copies: Buf(SignatureCopy)
     sig_copy_pool: Buf(types.TypeId)
-    sensitive_memo: Buf(SensitiveArgCheck) // the calls being resolved
     apparent_resolved: bool // resolve_apparent_types has run
     provisional_decls: bool // hoist_values is defining functions before inferring them
     pending_contextual_sig: types.SignatureId // the contextual signature for the function checked next
@@ -368,7 +359,6 @@ const Checker = struct {
         a.free(self.provisional_sigs)
         a.free(self.sig_copies)
         a.free(self.sig_copy_pool)
-        a.free(self.sensitive_memo)
         a.free(self.body_type_params)
         a.free(self.reduce_labels)
         a.free(self.flow_loop_stack)
@@ -4649,6 +4639,54 @@ const Checker = struct {
         return self.build_signature_ex(a, f, tp_list, param_list, ret_node, types.TYPE_ID_NONE, kind)
     }
 
+    // A rest parameter of a tuple type as the signature's parameters
+    // (getExpandedParameters): each element a parameter named name_i,
+    // optional as its element is, a rest element a rest parameter of its
+    // array; a tuple with a variadic element stays one rest parameter.
+    fn push_expanded_param(inout self: Checker, a: Allocator, inout params: Buf(types.SignatureParam), p: types.SignatureParam) void {
+        if (!p.is_rest or self.ts.kind(p.type_id) != types.TYPE_KIND_TUPLE) {
+            a.push(&params, p)
+            return
+        }
+        const td = self.ts.tuples[self.ts.data_idx(p.type_id)]
+        var tes: Buf(types.TypeId) = .empty
+        defer a.free(tes)
+        var tfs: Buf(tf.ElementFlags) = .empty
+        defer a.free(tfs)
+        for (self.ts.type_ids_of(td.element_types)) |t| {
+            a.push(&tes, t)
+        }
+        for (self.ts.elem_flags_of(td.element_flags)) |fl| {
+            a.push(&tfs, fl)
+        }
+        var variadic = false
+        for (tfs) |fl| {
+            if ((fl & tf.ELEMENT_FLAGS_VARIADIC) != 0) {
+                variadic = true
+            }
+        }
+        if (variadic) {
+            a.push(&params, p)
+            return
+        }
+        var k: i64 = 0
+        while (k < @len(tes)) {
+            var nb: Buf(u8) = .empty
+            defer a.free(nb)
+            a.append_str(&nb, p.name)
+            a.append_str(&nb, "_")
+            a.append_str(&nb, int_str_leaked(a, k))
+            const rest = (tfs[k] & tf.ELEMENT_FLAGS_REST) != 0
+            a.push(&params, types.SignatureParam{
+                .name = a.leak(nb),
+                .type_id = if (rest) self.ts.new_array_type(a, tes[k], td.is_readonly) else tes[k],
+                .is_optional = (tfs[k] & tf.ELEMENT_FLAGS_OPTIONAL) != 0,
+                .is_rest = rest,
+            })
+            k = k + 1
+        }
+    }
+
     // inferred_ret is the return type inferred from the body when there is no annotation.
     fn build_signature_ex(inout self: Checker, a: Allocator, f: ast.AstStore, tp_list: ast.NodeListId, param_list: ast.NodeListId, ret_node: ast.NodeId, inferred_ret: types.TypeId, kind: tf.SignatureKind) types.SignatureId {
         self.push_scope()
@@ -4668,7 +4706,8 @@ const Checker = struct {
                 self.param_context_sig = ctx_sig
                 self.param_context_index = pos
                 pos = pos + 1
-                a.push(&params, self.resolve_param(a, f, p_nodes[i], false, false))
+                const rp = self.resolve_param(a, f, p_nodes[i], false, false)
+                self.push_expanded_param(a, &params, rp)
             } else {
                 // The this parameter is not one of the signature's
                 // parameters: its type is the signature's this type
@@ -6084,10 +6123,26 @@ const Checker = struct {
                 return rt
             }
             const td = self.ts.tuples[self.ts.data_idx(rt)]
-            const tes = self.ts.type_ids_of(td.element_types)
-            const tfs = self.ts.elem_flags_of(td.element_flags)
+            var tes: Buf(types.TypeId) = .empty
+            defer a.free(tes)
+            var tfs: Buf(tf.ElementFlags) = .empty
+            defer a.free(tfs)
+            for (self.ts.type_ids_of(td.element_types)) |t| {
+                a.push(&tes, t)
+            }
+            for (self.ts.elem_flags_of(td.element_flags)) |fl| {
+                a.push(&tfs, fl)
+            }
+            const m = @len(tes)
             var k = pos - (n - 1)
-            while (k < @len(tes)) {
+            // Past a trailing rest element, what remains is that element.
+            if (m > 0 and (tfs[m - 1] & tf.ELEMENT_FLAGS_REST) != 0 and k > m - 1) {
+                k = m - 1
+            }
+            if (m > 0 and k == m - 1 and (tfs[m - 1] & tf.ELEMENT_FLAGS_REST) != 0) {
+                return self.ts.new_array_type(a, tes[m - 1], td.is_readonly)
+            }
+            while (k < m) {
                 a.push(&els, tes[k])
                 a.push(&efs, tfs[k])
                 k = k + 1
@@ -7153,7 +7208,7 @@ const Checker = struct {
                     if (self.suppress_diags > 0 and contains_name(self.pending_globals[0..], nm)) {
                         // a global whose initializer is not typed yet
                         self.suppressed_count = self.suppressed_count + 1
-                    }
+                                }
                     return self.check_identifier(a, f, n, idx)
                 }
                 if (self.lookup_type(a, f, nm) != types.TYPE_ID_NONE) {
@@ -8422,7 +8477,7 @@ const Checker = struct {
         // arguments when too many.
         if (has_rest) {
             if (arg_count < min_args) {
-                self.error_at_node(a, f, call_node, dg.EXPECTED_AT_LEAST_0_ARGUMENTS_BUT_GOT_1, [_]str{ int_str_leaked(a, min_args), int_str_leaked(a, arg_count) }[0..])
+                self.error_at_node(a, f, error_node_for_call(f, call_node), dg.EXPECTED_AT_LEAST_0_ARGUMENTS_BUT_GOT_1, [_]str{ int_str_leaked(a, min_args), int_str_leaked(a, arg_count) }[0..])
                 return return_type
             }
         } else if (arg_count < min_args or arg_count > @len(params)) {
@@ -8443,7 +8498,7 @@ const Checker = struct {
                 }
                 self.error_at_range(a, f, call_node, pos, end, dg.EXPECTED_0_ARGUMENTS_BUT_GOT_1, [_]str{ expected, int_str_leaked(a, arg_count) }[0..])
             } else {
-                self.error_at_node(a, f, call_node, dg.EXPECTED_0_ARGUMENTS_BUT_GOT_1, [_]str{ expected, int_str_leaked(a, arg_count) }[0..])
+                self.error_at_node(a, f, error_node_for_call(f, call_node), dg.EXPECTED_0_ARGUMENTS_BUT_GOT_1, [_]str{ expected, int_str_leaked(a, arg_count) }[0..])
             }
             return return_type
         }
@@ -8622,11 +8677,7 @@ const Checker = struct {
                 a.push(&arg_types, self.check_expression(a, f, arg))
             }
         }
-        const memo_start = @len(self.sensitive_memo)
         const t = self.resolve_call_with(a, f, n, sigs, args, type_arg_nodes, arg_types[0..], this_arg)
-        while (@len(self.sensitive_memo) > memo_start) {
-            _ = a.pop(&self.sensitive_memo)
-        }
         if (self.suppress_diags == 0) {
             for (args) |arg| {
                 if (is_context_sensitive_arg(f, arg) and self.node_types.get(arg) == null) {
@@ -8685,21 +8736,7 @@ const Checker = struct {
     // A context-sensitive argument checked against ctx_t. While a candidate
     // is tried (diagnostics held back), errors in its body are not the
     // candidate's applicability: they do not count against it.
-    //
-    // A candidate's check that reported nothing is kept (sensitive_memo):
-    // checking that candidate again with diagnostics on reuses its type,
-    // which would report nothing either, so nested overloaded calls do not
-    // check each callback body once per enclosing pass (Go assigns a
-    // function's contextual type once).
     fn check_sensitive_arg(inout self: Checker, a: Allocator, f: ast.AstStore, arg: ast.NodeId, ctx_t: types.TypeId, sig_id: types.SignatureId) types.TypeId {
-        if (self.suppress_diags == 0) {
-            for (self.sensitive_memo) |e| {
-                if (e.arg == arg and e.sig == sig_id) {
-                    self.node_types.put(a, arg, e.type_id)
-                    return e.type_id
-                }
-            }
-        }
         const saved_count = self.suppressed_count
         const saved_first = self.first_suppressed_node
         const saved_failure = self.arg_failure_node
@@ -8709,9 +8746,6 @@ const Checker = struct {
         const t = self.check_expression_with_contextual_type(a, f, arg, ctx_t)
         self.wrap_no_overload = saved_wrap
         if (self.suppress_diags > 0) {
-            if (self.suppressed_count == saved_count) {
-                a.push(&self.sensitive_memo, SensitiveArgCheck{ .arg = arg, .sig = sig_id, .type_id = t })
-            }
             self.suppressed_count = saved_count
             self.first_suppressed_node = saved_first
             self.arg_failure_node = saved_failure
@@ -9191,6 +9225,19 @@ fn inference_has_candidates(ctx: inference.InferenceContext, index: i64) bool {
     return false
 }
 
+// getErrorNodeForCallNode: a call's callee, the name of a property access
+// callee; another node itself.
+fn error_node_for_call(f: ast.AstStore, n: ast.NodeId) ast.NodeId {
+    if (n == ast.NODE_ID_NONE or f.kind(n) != kind_gen.KIND_CALL_EXPRESSION) {
+        return n
+    }
+    const callee = f.call_expression(n).expression
+    if (callee != ast.NODE_ID_NONE and f.kind(callee) == kind_gen.KIND_PROPERTY_ACCESS_EXPRESSION) {
+        return f.property_access_expression(callee).name
+    }
+    return callee
+}
+
 // this, possibly parenthesized.
 fn is_this_expression(f: ast.AstStore, n: ast.NodeId) bool {
     var e = n
@@ -9431,7 +9478,6 @@ fn check_program(a: Allocator, f: ast.AstStore, sink symbols: sym.SymbolStore, s
         .provisional_sigs = map.HashMap(types.SignatureId, bool).init(),
         .sig_copies = .empty,
         .sig_copy_pool = .empty,
-        .sensitive_memo = .empty,
         .provisional_decls = false,
         .apparent_resolved = false,
         .pending_contextual_sig = types.SIGNATURE_ID_NONE,
@@ -9611,7 +9657,6 @@ fn check_program(a: Allocator, f: ast.AstStore, sink symbols: sym.SymbolStore, s
     a.free(c.provisional_sigs)
     a.free(c.sig_copies)
     a.free(c.sig_copy_pool)
-    a.free(c.sensitive_memo)
     a.free(c.body_type_params)
     a.free(c.reduce_labels)
     a.free(c.flow_loop_stack)

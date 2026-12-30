@@ -421,3 +421,7 @@ file /overloadnest2/a.ts
   semantic TS2554 /overloadnest2/a.ts(261,262): Expected 1 arguments, but got 2.
   semantic TS2344 /overloadnest2/a.ts(336,342): Type 'number' does not satisfy the constraint 'string'.
   semantic TS2322 /overloadnest2/a.ts(357,358): Type 'number' is not assignable to type 'string'.
+=== /overloadnest3/tsconfig.json
+file /overloadnest3/a.ts
+  semantic TS2322 /overloadnest3/a.ts(195,196): Type 'number' is not assignable to type 'string'.
+  semantic TS2554 /overloadnest3/a.ts(213,214): Expected 1 arguments, but got 2.

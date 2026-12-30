@@ -9021,10 +9021,10 @@ const Checker = struct {
     // A rejected candidate's (count or type argument constraint) unchecked
     // context-sensitive arguments, against its parameter types: Go checks
     // them with the failed candidate as their contextual signature. Only
-    // where diagnostics are kept (the call's final check): a trial is
-    // discarded anyway.
+    // where diagnostics are kept: shown, or recorded by an enclosing trial
+    // that may commit them.
     fn check_rejected_sensitive_args(inout self: Checker, a: Allocator, f: ast.AstStore, args: []ast.NodeId, params: []types.SignatureParam, sensitive: []bool, done: []bool, sig_id: types.SignatureId) void {
-        if (self.suppress_diags > 0) {
+        if (!self.diags_live()) {
             return
         }
         var i: i64 = 0

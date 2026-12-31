@@ -410,3 +410,38 @@ file /spreadrest2/a.ts
 === /spreadrest3/tsconfig.json
 file /spreadrest3/a.ts
   semantic TS2345 /spreadrest3/a.ts(178,183): Argument of type 'string | undefined' is not assignable to parameter of type 'number'.
+=== /overloadnest/tsconfig.json
+file /overloadnest/a.ts
+  semantic TS2322 /overloadnest/a.ts(196,197): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /overloadnest/a.ts(370,371): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /overloadnest/a.ts(416,419): Type 'string' is not assignable to type 'number'.
+=== /overloadnest2/tsconfig.json
+file /overloadnest2/a.ts
+  semantic TS2322 /overloadnest2/a.ts(243,244): Type 'number' is not assignable to type 'string'.
+  semantic TS2554 /overloadnest2/a.ts(261,262): Expected 1 arguments, but got 2.
+  semantic TS2344 /overloadnest2/a.ts(336,342): Type 'number' does not satisfy the constraint 'string'.
+  semantic TS2322 /overloadnest2/a.ts(357,358): Type 'number' is not assignable to type 'string'.
+=== /overloadnest3/tsconfig.json
+file /overloadnest3/a.ts
+  semantic TS2322 /overloadnest3/a.ts(195,196): Type 'number' is not assignable to type 'string'.
+  semantic TS2554 /overloadnest3/a.ts(213,214): Expected 1 arguments, but got 2.
+=== /overloadnest4/tsconfig.json
+file /overloadnest4/a.ts
+  semantic TS2322 /overloadnest4/a.ts(243,246): Type 'number' is not assignable to type 'string'.
+=== /overloadnest5/tsconfig.json
+file /overloadnest5/a.ts
+  semantic TS2322 /overloadnest5/a.ts(241,242): Type 'string' is not assignable to type 'number'.
+=== /overloadnest6/tsconfig.json
+file /overloadnest6/a.ts
+  semantic TS2322 /overloadnest6/a.ts(466,467): Type 'string' is not assignable to type 'number'.
+=== /overloadnest7/tsconfig.json
+file /overloadnest7/a.ts
+  semantic TS2304 /overloadnest7/a.ts(279,286): Cannot find name 'Missing'.
+=== /overloadnest8/tsconfig.json
+file /overloadnest8/a.ts
+  semantic TS2345 /overloadnest8/a.ts(324,325): Argument of type 'number' is not assignable to parameter of type 'string'.
+  semantic TS2322 /overloadnest8/a.ts(344,349): Type 'number' is not assignable to type 'string'.
+=== /overloadnest9/tsconfig.json
+file /overloadnest9/a.ts
+  semantic TS2345 /overloadnest9/a.ts(333,334): Argument of type 'number' is not assignable to parameter of type 'string'.
+  semantic TS2322 /overloadnest9/a.ts(353,358): Type 'number' is not assignable to type 'string'.

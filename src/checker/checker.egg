@@ -612,9 +612,11 @@ const Checker = struct {
         // the applicability of whatever candidate is being tried.
         const saved_count = self.suppressed_count
         const saved_first = self.first_suppressed_node
+        const saved_failure = self.arg_failure_node
         const t = self.lookup_type_resolving(a, f, name)
         self.suppressed_count = saved_count
         self.first_suppressed_node = saved_first
+        self.arg_failure_node = saved_failure
         self.suppress_diags = saved
         self.rec_floor = saved_floor
         self.rec_owner = saved_owner

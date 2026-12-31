@@ -60,6 +60,7 @@ const TrialFrame = struct {
     level: i64
     diag_start: i64
     journal_start: i64
+    call: ast.NodeId // the call whose candidate it tries
 }
 
 // A node_types entry a trial set, and what it was before.
@@ -583,11 +584,17 @@ const Checker = struct {
         }
         // The enclosing trials do not record what is reported here (their
         // levels would match deeper speculative checks'); trials started
-        // here record as usual.
+        // here record as usual. A declaration local to the current trial's
+        // call is that trial's: resolved at its level, so its errors are
+        // recorded with the candidate (and dropped with a rejected one).
         const saved = self.suppress_diags
         const saved_floor = self.rec_floor
-        self.suppress_diags = 0
-        self.rec_floor = @len(self.rec_frames)
+        if (self.in_current_trial(f, dnode)) {
+            self.suppress_diags = self.rec_frames[@len(self.rec_frames) - 1].level
+        } else {
+            self.suppress_diags = 0
+            self.rec_floor = @len(self.rec_frames)
+        }
         const t = self.lookup_type_resolving(a, f, name)
         self.suppress_diags = saved
         self.rec_floor = saved_floor
@@ -2750,9 +2757,22 @@ const Checker = struct {
         self.node_types.put(a, n, t)
     }
 
-    fn begin_trial(inout self: Checker, a: Allocator) void {
+    fn begin_trial(inout self: Checker, a: Allocator, call: ast.NodeId) void {
         self.suppress_diags = self.suppress_diags + 1
-        a.push(&self.rec_frames, TrialFrame{ .level = self.suppress_diags, .diag_start = @len(self.rec_diags), .journal_start = @len(self.nt_journal) })
+        a.push(&self.rec_frames, TrialFrame{ .level = self.suppress_diags, .diag_start = @len(self.rec_diags), .journal_start = @len(self.nt_journal), .call = call })
+    }
+
+    // Whether dnode lies within the call the innermost visible trial checks
+    // (a declaration local to its callbacks, made again by each candidate).
+    fn in_current_trial(self: Checker, f: ast.AstStore, dnode: ast.NodeId) bool {
+        if (@len(self.rec_frames) <= self.rec_floor or dnode == ast.NODE_ID_NONE) {
+            return false
+        }
+        const call = self.rec_frames[@len(self.rec_frames) - 1].call
+        if (call == ast.NODE_ID_NONE or ast_util.get_source_file_of_node(f, dnode) != ast_util.get_source_file_of_node(f, call)) {
+            return false
+        }
+        return f.pos(dnode) >= f.pos(call) and f.end(dnode) <= f.end(call)
     }
 
     // Keeps the trial's diagnostics and types: into the enclosing trial's,
@@ -8955,7 +8975,7 @@ const Checker = struct {
                 i = i + 1
                 continue
             }
-            self.begin_trial(a)
+            self.begin_trial(a, n)
             const before = self.suppressed_count
             self.first_suppressed_node = ast.NODE_ID_NONE
             self.arg_failure_node = ast.NODE_ID_NONE

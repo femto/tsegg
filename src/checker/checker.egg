@@ -60,6 +60,8 @@ const TrialFrame = struct {
     level: i64
     call: ast.NodeId // the call whose candidate it tries
     saved_owner: i64 // rec_owner when it began
+    diag_start: i64 // the recorded entries it made start here (any it owns are at or after these)
+    journal_start: i64
 }
 
 // A diagnostic a trial recorded, and the trial (rec_frames index) it is owned by.
@@ -606,7 +608,13 @@ const Checker = struct {
             self.suppress_diags = 0
             self.rec_floor = @len(self.rec_frames)
         }
+        // A declaration's errors are its own (recorded for its owner), not
+        // the applicability of whatever candidate is being tried.
+        const saved_count = self.suppressed_count
+        const saved_first = self.first_suppressed_node
         const t = self.lookup_type_resolving(a, f, name)
+        self.suppressed_count = saved_count
+        self.first_suppressed_node = saved_first
         self.suppress_diags = saved
         self.rec_floor = saved_floor
         self.rec_owner = saved_owner
@@ -2780,7 +2788,7 @@ const Checker = struct {
 
     fn begin_trial(inout self: Checker, a: Allocator, call: ast.NodeId) void {
         self.suppress_diags = self.suppress_diags + 1
-        a.push(&self.rec_frames, TrialFrame{ .level = self.suppress_diags, .call = call, .saved_owner = self.rec_owner })
+        a.push(&self.rec_frames, TrialFrame{ .level = self.suppress_diags, .call = call, .saved_owner = self.rec_owner, .diag_start = @len(self.rec_diags), .journal_start = @len(self.nt_journal) })
         // A trial started while a declaration records into an outer one
         // records for itself.
         self.rec_owner = -1
@@ -2815,34 +2823,41 @@ const Checker = struct {
         self.suppress_diags = self.suppress_diags - 1
         self.rec_owner = fr.saved_owner
         if (self.suppress_diags == 0) {
-            var kept: Buf(RecordedDiag) = .empty
-            for (self.rec_diags) |e| {
+            // Published; outer-owned entries made meanwhile stay recorded.
+            var w = fr.diag_start
+            var i = fr.diag_start
+            while (i < @len(self.rec_diags)) {
+                const e = self.rec_diags[i]
                 if (e.owner >= k) {
                     a.push(&self.diag_ids, e.did)
                 } else {
-                    a.push(&kept, e)
+                    self.rec_diags[w] = e
+                    w = w + 1
                 }
+                i = i + 1
             }
-            const old = @replace(&self.rec_diags, kept)
-            a.free(old)
-            var kj: Buf(NodeTypeEntry) = .empty
-            for (self.nt_journal) |e| {
+            truncate_recorded(a, &self.rec_diags, w)
+            w = fr.journal_start
+            i = fr.journal_start
+            while (i < @len(self.nt_journal)) {
+                const e = self.nt_journal[i]
                 if (e.owner < k) {
-                    a.push(&kj, e)
+                    self.nt_journal[w] = e
+                    w = w + 1
                 }
+                i = i + 1
             }
-            const oldj = @replace(&self.nt_journal, kj)
-            a.free(oldj)
+            truncate_journal(a, &self.nt_journal, w)
         } else if (self.recording_live()) {
             const o = self.current_owner()
-            var i: i64 = 0
+            var i = fr.diag_start
             while (i < @len(self.rec_diags)) {
                 if (self.rec_diags[i].owner >= k) {
                     self.rec_diags[i].owner = o
                 }
                 i = i + 1
             }
-            i = 0
+            i = fr.journal_start
             while (i < @len(self.nt_journal)) {
                 if (self.nt_journal[i].owner >= k) {
                     self.nt_journal[i].owner = o
@@ -2850,7 +2865,7 @@ const Checker = struct {
                 i = i + 1
             }
         } else {
-            self.drop_owned(a, k)
+            self.drop_owned(a, k, fr)
         }
     }
 
@@ -2858,22 +2873,26 @@ const Checker = struct {
         const fr = a.pop(&self.rec_frames) orelse return
         self.suppress_diags = self.suppress_diags - 1
         self.rec_owner = fr.saved_owner
-        self.drop_owned(a, @len(self.rec_frames))
+        self.drop_owned(a, @len(self.rec_frames), fr)
     }
 
-    // Drops the entries owned by trials at or above k, rolling their types
-    // back (latest first).
-    fn drop_owned(inout self: Checker, a: Allocator, k: i64) void {
-        var kept: Buf(RecordedDiag) = .empty
-        for (self.rec_diags) |e| {
+    // Drops the entries owned by trials at or above k among those made since
+    // fr began, rolling their types back (latest first); outer-owned ones
+    // made meanwhile stay.
+    fn drop_owned(inout self: Checker, a: Allocator, k: i64, fr: TrialFrame) void {
+        var w = fr.diag_start
+        var i = fr.diag_start
+        while (i < @len(self.rec_diags)) {
+            const e = self.rec_diags[i]
             if (e.owner < k) {
-                a.push(&kept, e)
+                self.rec_diags[w] = e
+                w = w + 1
             }
+            i = i + 1
         }
-        const old = @replace(&self.rec_diags, kept)
-        a.free(old)
-        var i = @len(self.nt_journal) - 1
-        while (i >= 0) {
+        truncate_recorded(a, &self.rec_diags, w)
+        i = @len(self.nt_journal) - 1
+        while (i >= fr.journal_start) {
             const e = self.nt_journal[i]
             if (e.owner >= k) {
                 if (e.had) {
@@ -2884,14 +2903,17 @@ const Checker = struct {
             }
             i = i - 1
         }
-        var kj: Buf(NodeTypeEntry) = .empty
-        for (self.nt_journal) |e| {
+        w = fr.journal_start
+        i = fr.journal_start
+        while (i < @len(self.nt_journal)) {
+            const e = self.nt_journal[i]
             if (e.owner < k) {
-                a.push(&kj, e)
+                self.nt_journal[w] = e
+                w = w + 1
             }
+            i = i + 1
         }
-        const oldj = @replace(&self.nt_journal, kj)
-        a.free(oldj)
+        truncate_journal(a, &self.nt_journal, w)
     }
 
     fn type_str_leaked(self: Checker, a: Allocator, id: types.TypeId) str {
@@ -9653,6 +9675,18 @@ fn expanded_param_name(a: Allocator, name: str, k: i64) str {
     a.append_str(&nb, "_")
     a.append_str(&nb, int_str_leaked(a, k))
     return a.leak(nb)
+}
+
+fn truncate_recorded(a: Allocator, inout b: Buf(RecordedDiag), n: i64) void {
+    while (@len(b) > n) {
+        _ = a.pop(&b)
+    }
+}
+
+fn truncate_journal(a: Allocator, inout b: Buf(NodeTypeEntry), n: i64) void {
+    while (@len(b) > n) {
+        _ = a.pop(&b)
+    }
 }
 
 // A tuple with only required and optional elements.

@@ -434,3 +434,6 @@ file /overloadnest5/a.ts
 === /overloadnest6/tsconfig.json
 file /overloadnest6/a.ts
   semantic TS2322 /overloadnest6/a.ts(466,467): Type 'string' is not assignable to type 'number'.
+=== /overloadnest7/tsconfig.json
+file /overloadnest7/a.ts
+  semantic TS2304 /overloadnest7/a.ts(279,286): Cannot find name 'Missing'.

@@ -258,6 +258,7 @@ const Checker = struct {
     sig_copies: Buf(SignatureCopy)
     sig_copy_pool: Buf(types.TypeId)
     rec_frames: Buf(TrialFrame) // the overload trials being recorded
+    rec_floor: i64 // frames below this are hidden (a declaration resolved with diagnostics on)
     rec_diags: Buf(diag.DiagnosticId)
     nt_journal: Buf(NodeTypeEntry)
     apparent_resolved: bool // resolve_apparent_types has run
@@ -580,10 +581,16 @@ const Checker = struct {
         if (!resolves) {
             return self.lookup_type_resolving(a, f, name)
         }
+        // The enclosing trials do not record what is reported here (their
+        // levels would match deeper speculative checks'); trials started
+        // here record as usual.
         const saved = self.suppress_diags
+        const saved_floor = self.rec_floor
         self.suppress_diags = 0
+        self.rec_floor = @len(self.rec_frames)
         const t = self.lookup_type_resolving(a, f, name)
         self.suppress_diags = saved
+        self.rec_floor = saved_floor
         if (f.kind(dnode) == kind_gen.KIND_CLASS_DECLARATION) {
             self.infer_class_methods_early(a, f, dnode, t)
         }
@@ -2709,7 +2716,7 @@ const Checker = struct {
     // expression types, journaled; the chosen candidate's are committed
     // instead of checking it again, others' discarded.
     fn recording_live(self: Checker) bool {
-        return @len(self.rec_frames) > 0 and self.rec_frames[@len(self.rec_frames) - 1].level == self.suppress_diags
+        return @len(self.rec_frames) > self.rec_floor and self.rec_frames[@len(self.rec_frames) - 1].level == self.suppress_diags
     }
 
     // Whether diagnostics made now are kept: none held back, or a trial's
@@ -9805,6 +9812,7 @@ fn check_program(a: Allocator, f: ast.AstStore, sink symbols: sym.SymbolStore, s
         .sig_copies = .empty,
         .sig_copy_pool = .empty,
         .rec_frames = .empty,
+        .rec_floor = 0,
         .rec_diags = .empty,
         .nt_journal = .empty,
         .provisional_decls = false,

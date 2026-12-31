@@ -58,9 +58,14 @@ const TYPE_ONLY_EXPORT: u8 = 2
 // and where its recorded diagnostics and journaled types start.
 const TrialFrame = struct {
     level: i64
-    diag_start: i64
-    journal_start: i64
     call: ast.NodeId // the call whose candidate it tries
+    saved_owner: i64 // rec_owner when it began
+}
+
+// A diagnostic a trial recorded, and the trial (rec_frames index) it is owned by.
+const RecordedDiag = struct {
+    did: diag.DiagnosticId
+    owner: i64
 }
 
 // A node_types entry a trial set, and what it was before.
@@ -68,6 +73,7 @@ const NodeTypeEntry = struct {
     node: ast.NodeId
     prev: types.TypeId
     had: bool
+    owner: i64
 }
 
 // A copy instantiate_signature made of a provisional method signature, and
@@ -260,7 +266,8 @@ const Checker = struct {
     sig_copy_pool: Buf(types.TypeId)
     rec_frames: Buf(TrialFrame) // the overload trials being recorded
     rec_floor: i64 // frames below this are hidden (a declaration resolved with diagnostics on)
-    rec_diags: Buf(diag.DiagnosticId)
+    rec_diags: Buf(RecordedDiag)
+    rec_owner: i64 // the trial a declaration being resolved records into, or -1 (the innermost)
     nt_journal: Buf(NodeTypeEntry)
     apparent_resolved: bool // resolve_apparent_types has run
     provisional_decls: bool // hoist_values is defining functions before inferring them
@@ -582,15 +589,19 @@ const Checker = struct {
         if (!resolves) {
             return self.lookup_type_resolving(a, f, name)
         }
-        // The enclosing trials do not record what is reported here (their
-        // levels would match deeper speculative checks'); trials started
-        // here record as usual. A declaration local to the current trial's
-        // call is that trial's: resolved at its level, so its errors are
-        // recorded with the candidate (and dropped with a rejected one).
+        // A declaration local to a visible trial's call is that trial's
+        // (owning_trial): resolved at its level, its errors recorded with
+        // that candidate even while an inner trial is active. Otherwise the
+        // enclosing trials do not record what is reported here (their
+        // levels would match deeper speculative checks'). Trials started
+        // here record as usual.
         const saved = self.suppress_diags
         const saved_floor = self.rec_floor
-        if (self.in_current_trial(f, dnode)) {
-            self.suppress_diags = self.rec_frames[@len(self.rec_frames) - 1].level
+        const saved_owner = self.rec_owner
+        const owner = self.owning_trial(f, dnode)
+        if (owner >= 0) {
+            self.suppress_diags = self.rec_frames[owner].level
+            self.rec_owner = owner
         } else {
             self.suppress_diags = 0
             self.rec_floor = @len(self.rec_frames)
@@ -598,6 +609,7 @@ const Checker = struct {
         const t = self.lookup_type_resolving(a, f, name)
         self.suppress_diags = saved
         self.rec_floor = saved_floor
+        self.rec_owner = saved_owner
         if (f.kind(dnode) == kind_gen.KIND_CLASS_DECLARATION) {
             self.infer_class_methods_early(a, f, dnode, t)
         }
@@ -2720,10 +2732,17 @@ const Checker = struct {
 
     // An overload candidate's trial records its diagnostics (at its own
     // level of holding back, not deeper speculative checks') and its
-    // expression types, journaled; the chosen candidate's are committed
-    // instead of checking it again, others' discarded.
+    // expression types, journaled, each entry owned by a trial; the chosen
+    // candidate's are committed instead of checking it again, others'
+    // discarded. A declaration local to a trial's call records into that
+    // trial even while an inner one is active (rec_owner).
+    fn current_owner(self: Checker) i64 {
+        return if (self.rec_owner >= 0) self.rec_owner else @len(self.rec_frames) - 1
+    }
+
     fn recording_live(self: Checker) bool {
-        return @len(self.rec_frames) > self.rec_floor and self.rec_frames[@len(self.rec_frames) - 1].level == self.suppress_diags
+        const o = self.current_owner()
+        return o >= self.rec_floor and o >= 0 and o < @len(self.rec_frames) and self.rec_frames[o].level == self.suppress_diags
     }
 
     // Whether diagnostics made now are kept: none held back, or a trial's
@@ -2734,7 +2753,8 @@ const Checker = struct {
 
     fn emit_diagnostic(inout self: Checker, a: Allocator, did: diag.DiagnosticId) void {
         if (self.suppress_diags > 0) {
-            a.push(&self.rec_diags, did)
+            const o = self.current_owner()
+            a.push(&self.rec_diags, RecordedDiag{ .did = did, .owner = o })
         } else {
             a.push(&self.diag_ids, did)
         }
@@ -2752,72 +2772,126 @@ const Checker = struct {
                 prev = pt
                 had = true
             }
-            a.push(&self.nt_journal, NodeTypeEntry{ .node = n, .prev = prev, .had = had })
+            const o = self.current_owner()
+            a.push(&self.nt_journal, NodeTypeEntry{ .node = n, .prev = prev, .had = had, .owner = o })
         }
         self.node_types.put(a, n, t)
     }
 
     fn begin_trial(inout self: Checker, a: Allocator, call: ast.NodeId) void {
         self.suppress_diags = self.suppress_diags + 1
-        a.push(&self.rec_frames, TrialFrame{ .level = self.suppress_diags, .diag_start = @len(self.rec_diags), .journal_start = @len(self.nt_journal), .call = call })
+        a.push(&self.rec_frames, TrialFrame{ .level = self.suppress_diags, .call = call, .saved_owner = self.rec_owner })
+        // A trial started while a declaration records into an outer one
+        // records for itself.
+        self.rec_owner = -1
     }
 
-    // Whether dnode lies within the call the innermost visible trial checks
-    // (a declaration local to its callbacks, made again by each candidate).
-    fn in_current_trial(self: Checker, f: ast.AstStore, dnode: ast.NodeId) bool {
-        if (@len(self.rec_frames) <= self.rec_floor or dnode == ast.NODE_ID_NONE) {
-            return false
+    // The innermost visible trial whose call contains dnode (a declaration
+    // local to that call's callbacks, made again by each of its
+    // candidates), or -1.
+    fn owning_trial(self: Checker, f: ast.AstStore, dnode: ast.NodeId) i64 {
+        if (dnode == ast.NODE_ID_NONE) {
+            return -1
         }
-        const call = self.rec_frames[@len(self.rec_frames) - 1].call
-        if (call == ast.NODE_ID_NONE or ast_util.get_source_file_of_node(f, dnode) != ast_util.get_source_file_of_node(f, call)) {
-            return false
+        var k = @len(self.rec_frames) - 1
+        while (k >= self.rec_floor and k >= 0) {
+            const call = self.rec_frames[k].call
+            if (call != ast.NODE_ID_NONE and ast_util.get_source_file_of_node(f, dnode) == ast_util.get_source_file_of_node(f, call) and
+                f.pos(dnode) >= f.pos(call) and f.end(dnode) <= f.end(call)) {
+                return k
+            }
+            k = k - 1
         }
-        return f.pos(dnode) >= f.pos(call) and f.end(dnode) <= f.end(call)
+        return -1
     }
 
-    // Keeps the trial's diagnostics and types: into the enclosing trial's,
-    // or, outside any, as real diagnostics.
     // At the level it returns to: diagnostics shown (none held back), an
     // enclosing trial recording (merged into it), or a speculative check's
-    // (dropped, its types rolled back, as a discarded trial's).
+    // (dropped, its types rolled back, as a discarded trial's). Only the
+    // entries the trial (or one it held) owns.
     fn commit_trial(inout self: Checker, a: Allocator) void {
         const fr = a.pop(&self.rec_frames) orelse return
+        const k = @len(self.rec_frames)
         self.suppress_diags = self.suppress_diags - 1
+        self.rec_owner = fr.saved_owner
         if (self.suppress_diags == 0) {
-            var k = fr.diag_start
-            while (k < @len(self.rec_diags)) {
-                a.push(&self.diag_ids, self.rec_diags[k])
-                k = k + 1
+            var kept: Buf(RecordedDiag) = .empty
+            for (self.rec_diags) |e| {
+                if (e.owner >= k) {
+                    a.push(&self.diag_ids, e.did)
+                } else {
+                    a.push(&kept, e)
+                }
             }
-            while (@len(self.rec_diags) > fr.diag_start) {
-                _ = a.pop(&self.rec_diags)
+            const old = @replace(&self.rec_diags, kept)
+            a.free(old)
+            var kj: Buf(NodeTypeEntry) = .empty
+            for (self.nt_journal) |e| {
+                if (e.owner < k) {
+                    a.push(&kj, e)
+                }
             }
-            while (@len(self.nt_journal) > fr.journal_start) {
-                _ = a.pop(&self.nt_journal)
+            const oldj = @replace(&self.nt_journal, kj)
+            a.free(oldj)
+        } else if (self.recording_live()) {
+            const o = self.current_owner()
+            var i: i64 = 0
+            while (i < @len(self.rec_diags)) {
+                if (self.rec_diags[i].owner >= k) {
+                    self.rec_diags[i].owner = o
+                }
+                i = i + 1
             }
-        } else if (!self.recording_live()) {
-            self.drop_recorded(a, fr)
+            i = 0
+            while (i < @len(self.nt_journal)) {
+                if (self.nt_journal[i].owner >= k) {
+                    self.nt_journal[i].owner = o
+                }
+                i = i + 1
+            }
+        } else {
+            self.drop_owned(a, k)
         }
     }
 
     fn discard_trial(inout self: Checker, a: Allocator) void {
         const fr = a.pop(&self.rec_frames) orelse return
         self.suppress_diags = self.suppress_diags - 1
-        self.drop_recorded(a, fr)
+        self.rec_owner = fr.saved_owner
+        self.drop_owned(a, @len(self.rec_frames))
     }
 
-    fn drop_recorded(inout self: Checker, a: Allocator, fr: TrialFrame) void {
-        while (@len(self.rec_diags) > fr.diag_start) {
-            _ = a.pop(&self.rec_diags)
-        }
-        while (@len(self.nt_journal) > fr.journal_start) {
-            const e = a.pop(&self.nt_journal) orelse break
-            if (e.had) {
-                self.node_types.put(a, e.node, e.prev)
-            } else {
-                _ = self.node_types.remove(a, e.node)
+    // Drops the entries owned by trials at or above k, rolling their types
+    // back (latest first).
+    fn drop_owned(inout self: Checker, a: Allocator, k: i64) void {
+        var kept: Buf(RecordedDiag) = .empty
+        for (self.rec_diags) |e| {
+            if (e.owner < k) {
+                a.push(&kept, e)
             }
         }
+        const old = @replace(&self.rec_diags, kept)
+        a.free(old)
+        var i = @len(self.nt_journal) - 1
+        while (i >= 0) {
+            const e = self.nt_journal[i]
+            if (e.owner >= k) {
+                if (e.had) {
+                    self.node_types.put(a, e.node, e.prev)
+                } else {
+                    _ = self.node_types.remove(a, e.node)
+                }
+            }
+            i = i - 1
+        }
+        var kj: Buf(NodeTypeEntry) = .empty
+        for (self.nt_journal) |e| {
+            if (e.owner < k) {
+                a.push(&kj, e)
+            }
+        }
+        const oldj = @replace(&self.nt_journal, kj)
+        a.free(oldj)
     }
 
     fn type_str_leaked(self: Checker, a: Allocator, id: types.TypeId) str {
@@ -9834,6 +9908,7 @@ fn check_program(a: Allocator, f: ast.AstStore, sink symbols: sym.SymbolStore, s
         .rec_frames = .empty,
         .rec_floor = 0,
         .rec_diags = .empty,
+        .rec_owner = -1,
         .nt_journal = .empty,
         .provisional_decls = false,
         .apparent_resolved = false,

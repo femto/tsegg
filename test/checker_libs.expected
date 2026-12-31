@@ -431,3 +431,6 @@ file /overloadnest4/a.ts
 === /overloadnest5/tsconfig.json
 file /overloadnest5/a.ts
   semantic TS2322 /overloadnest5/a.ts(241,242): Type 'string' is not assignable to type 'number'.
+=== /overloadnest6/tsconfig.json
+file /overloadnest6/a.ts
+  semantic TS2322 /overloadnest6/a.ts(466,467): Type 'string' is not assignable to type 'number'.

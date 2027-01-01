@@ -4714,7 +4714,9 @@ const Checker = struct {
         self.finish_this_param(a, instance_t, this_tp)
         self.current_this_param = saved_this_param
         self.this_param_used = saved_this_used
-        const ctor_sig = self.ts.new_signature(a, tf.SIGNATURE_KIND_CONSTRUCT, [_]types.TypeId{ types.TYPE_ID_NONE }[0..0], ctor_params[0..], instance_t)
+        // Generic in the class's type parameters: new Box(1) infers T, and
+        // new Box<string>(…) takes the arguments (getDefaultConstructSignatures).
+        const ctor_sig = self.ts.new_signature(a, tf.SIGNATURE_KIND_CONSTRUCT, cls_tps[0..], ctor_params[0..], instance_t)
         // The constructor type (typeof C): its construct signature and the
         // static members, own ones over inherited ones.
         for (base_statics) |bsp| {
@@ -5833,6 +5835,22 @@ const Checker = struct {
                     }
                 }
                 const members = f.node_list_nodes(cd.members)
+                // The class's own type parameters, in scope for its members'
+                // bodies and initializers (constructor(v: T)).
+                self.push_scope()
+                const stmt_cls_t = if (cd.name != ast.NODE_ID_NONE and f.kind(cd.name) == kind_gen.KIND_IDENTIFIER) self.lookup_type(a, f, f.identifier(cd.name).text) else types.TYPE_ID_NONE
+                if (stmt_cls_t != types.TYPE_ID_NONE and self.ts.kind(stmt_cls_t) == types.TYPE_KIND_OBJECT) {
+                    var sctps: Buf(types.TypeId) = .empty
+                    defer a.free(sctps)
+                    for (self.ts.type_ids_of(self.ts.objects[self.ts.data_idx(stmt_cls_t)].type_params)) |tp| {
+                        a.push(&sctps, tp)
+                    }
+                    for (sctps) |tp| {
+                        if (self.ts.kind(tp) == types.TYPE_KIND_TYPE_PARAMETER) {
+                            self.define_type(a, self.ts.type_params[self.ts.data_idx(tp)].name, tp)
+                        }
+                    }
+                }
                 var i: i64 = 0
                 while (i < @len(members)) {
                     const m = members[i]
@@ -5882,8 +5900,8 @@ const Checker = struct {
                     }
                     i = i + 1
                 }
-                const cls_t = if (cd.name != ast.NODE_ID_NONE and f.kind(cd.name) == kind_gen.KIND_IDENTIFIER) self.lookup_type(a, f, f.identifier(cd.name).text) else types.TYPE_ID_NONE
-                self.check_class_methods(a, f, members, cls_t)
+                self.check_class_methods(a, f, members, stmt_cls_t)
+                self.pop_scope(a)
                 self.current_this_type = saved_this
                 self.current_this_param = saved_this_param
                 self.this_param_used = saved_this_used

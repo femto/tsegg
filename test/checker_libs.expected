@@ -482,3 +482,26 @@ file /genericctor2/a.ts
   semantic TS2302 /genericctor2/a.ts(82,83): Static members cannot reference class type parameters.
   semantic TS2322 /genericctor2/a.ts(186,189): Type 'Empty<string>' is not assignable to type 'Empty<number>'.
   semantic TS2322 /genericctor2/a.ts(292,295): Type 'string[]' is not assignable to type 'number[]'.
+=== /staticside/tsconfig.json
+file /staticside/a.ts
+  semantic TS2417 /staticside/a.ts(69,71): Class static side 'typeof B1' incorrectly extends base class static side 'typeof A1'.
+  semantic TS2417 /staticside/a.ts(112,114): Class static side 'typeof C1' incorrectly extends base class static side 'typeof A1'.
+  semantic TS2729 /staticside/a.ts(230,231): Property 'a' is used before its initialization.
+  semantic TS2729 /staticside/a.ts(276,277): Property 'a' is used before its initialization.
+  semantic TS2449 /staticside/a.ts(356,358): Class 'I1' used before its declaration.
+  semantic TS2449 /staticside/a.ts(389,391): Class 'K1' used before its declaration.
+=== /staticside2/tsconfig.json
+file /staticside2/a.ts
+  semantic TS2729 /staticside2/a.ts(20,21): Property 'b' is used before its initialization.
+  semantic TS2449 /staticside2/a.ts(246,248): Class 'R2' used before its declaration.
+  semantic TS2449 /staticside2/a.ts(304,306): Class 'S2' used before its declaration.
+=== /staticside3/tsconfig.json
+file /staticside3/a.ts
+  semantic TS2729 /staticside3/a.ts(34,35): Property 'a' is used before its initialization.
+  semantic TS2729 /staticside3/a.ts(79,80): Property 'a' is used before its initialization.
+  semantic TS2417 /staticside3/a.ts(147,149): Class static side 'typeof D3' incorrectly extends base class static side 'typeof C3'.
+  semantic TS2417 /staticside3/a.ts(249,251): Class static side 'typeof F3' incorrectly extends base class static side 'typeof E3'.
+  semantic TS2729 /staticside3/a.ts(319,320): Property 'x' is used before its initialization.
+  semantic TS2729 /staticside3/a.ts(518,519): Property 'p' is used before its initialization.
+  semantic TS2729 /staticside3/a.ts(567,568): Property 'r' is used before its initialization.
+  semantic TS2540 /staticside3/a.ts(746,747): Cannot assign to 'w' because it is a read-only property.

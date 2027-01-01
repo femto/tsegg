@@ -4601,8 +4601,12 @@ const Checker = struct {
                         if (pd.type_ != ast.NODE_ID_NONE) {
                             pt = self.get_type_from_type_node(a, f, pd.type_)
                         } else if (pd.initializer != ast.NODE_ID_NONE) {
-                            // getWidenedTypeForVariableLikeDeclaration
+                            // getWidenedTypeForVariableLikeDeclaration;
+                            // quietly, as the class's own value is not yet
+                            // declared: the class statement checks it.
+                            self.suppress_diags = self.suppress_diags + 1
                             const init_t = self.check_expression(a, f, pd.initializer)
+                            self.suppress_diags = self.suppress_diags - 1
                             pt = self.widen_literal_type(init_t)
                         }
                         if (is_opt) {
@@ -4674,6 +4678,53 @@ const Checker = struct {
                             .is_method = true,
                             .written_name = string_literal_source_text(f, md.name),
                         })
+                    }
+                }
+                kind_gen.KIND_GET_ACCESSOR, kind_gen.KIND_SET_ACCESSOR => {
+                    // An accessor pair is one property (made at its first
+                    // accessor), typed by the getter's return annotation or
+                    // else the setter's parameter's, and readonly without a
+                    // setter. An unannotated pair (Go infers it from the
+                    // getter's body) is not modeled.
+                    const acc_n = accessor_name(f, m)
+                    if (has_literal_property_name(f, acc_n) and first_accessor_of(f, members, i)) {
+                        const acc_static = accessor_is_static(f, m)
+                        const acc_name = literal_property_name(f, acc_n)
+                        var getter_t = ast.NODE_ID_NONE
+                        var setter_t = ast.NODE_ID_NONE
+                        var has_setter = false
+                        for (members) |o| {
+                            if ((f.kind(o) == kind_gen.KIND_GET_ACCESSOR or f.kind(o) == kind_gen.KIND_SET_ACCESSOR) and accessor_is_static(f, o) == acc_static and
+                                has_literal_property_name(f, accessor_name(f, o)) and literal_property_name(f, accessor_name(f, o)) == acc_name) {
+                                if (f.kind(o) == kind_gen.KIND_GET_ACCESSOR) {
+                                    if (getter_t == ast.NODE_ID_NONE) {
+                                        getter_t = f.get_accessor_declaration(o).type_
+                                    }
+                                } else {
+                                    has_setter = true
+                                    const sps = f.node_list_nodes(f.set_accessor_declaration(o).parameters)
+                                    if (setter_t == ast.NODE_ID_NONE and @len(sps) > 0) {
+                                        setter_t = f.parameter_declaration(sps[0]).type_
+                                    }
+                                }
+                            }
+                        }
+                        const acc_tn = if (getter_t != ast.NODE_ID_NONE) getter_t else setter_t
+                        if (acc_tn != ast.NODE_ID_NONE) {
+                            const acc_info = types.PropertyInfo{
+                                .name = acc_name,
+                                .type_id = self.get_type_from_type_node(a, f, acc_tn),
+                                .is_optional = false,
+                                .is_readonly = !has_setter,
+                                .is_method = false,
+                                .written_name = string_literal_source_text(f, acc_n),
+                            }
+                            if (acc_static) {
+                                a.push(&static_props, acc_info)
+                            } else {
+                                a.push(&props, acc_info)
+                            }
+                        }
                     }
                 }
                 kind_gen.KIND_CONSTRUCTOR => {
@@ -8391,12 +8442,18 @@ const Checker = struct {
 
     // The type of an identifier referencing a variable or parameter, narrowed by
     // control flow (Go: checkIdentifier).
-    // TS2729 (checkPropertyAccessibility's used-before-initialization): a
-    // property initializer reading a property of the same class, and the
-    // same staticness, that is declared after it (C.x or this.x), outside
-    // deferred functions.
+    // TS2729 (checkPropertyNotUsedBeforeDeclaration): a property
+    // initializer reading, outside deferred functions, a member of this
+    // class declared after it, through any receiver but an access
+    // expression: this, the class, or a value of the instance or
+    // constructor type. The member's first declaration decides: a
+    // non-optional property (with emitStandardClassFields, from either
+    // side), or (from a static initializer) an accessor; never a method.
     fn check_property_used_before_init(inout self: Checker, a: Allocator, f: ast.AstStore, cd: ast.ClassDeclarationData, members: []ast.NodeId, at: i64, is_static: bool, init: ast.NodeId) void {
         const cls_name = if (cd.name != ast.NODE_ID_NONE and f.kind(cd.name) == kind_gen.KIND_IDENTIFIER) f.identifier(cd.name).text else ""
+        const inst_t = if (@len(cls_name) != 0) self.lookup_type(a, f, cls_name) else types.TYPE_ID_NONE
+        const cvi = if (@len(cls_name) != 0) self.lookup_value(cls_name) else -1
+        const ctor_t = if (cvi >= 0) self.values[cvi].type_id else types.TYPE_ID_NONE
         var stack: Buf(ast.NodeId) = .empty
         defer a.free(stack)
         a.push(&stack, init)
@@ -8406,24 +8463,41 @@ const Checker = struct {
                 k == kind_gen.KIND_CLASS_EXPRESSION or k == kind_gen.KIND_CLASS_DECLARATION or k == kind_gen.KIND_METHOD_DECLARATION) {
                 continue
             }
-            if (k == kind_gen.KIND_PROPERTY_ACCESS_EXPRESSION) {
+            if (k == kind_gen.KIND_PROPERTY_ACCESS_EXPRESSION and f.kind(f.property_access_expression(node).name) == kind_gen.KIND_IDENTIFIER) {
                 const pa = f.property_access_expression(node)
                 const e = pa.expression
-                const through_this = f.kind(e) == kind_gen.KIND_THIS_KEYWORD
-                const through_class = is_static and @len(cls_name) != 0 and f.kind(e) == kind_gen.KIND_IDENTIFIER and f.identifier(e).text == cls_name
-                if ((through_this or through_class) and f.kind(pa.name) == kind_gen.KIND_IDENTIFIER) {
+                const ek = f.kind(e)
+                // 0: not this class; 1: its instance side; 2: its static side.
+                var side: i64 = 0
+                if (ek == kind_gen.KIND_THIS_KEYWORD) {
+                    side = if (is_static) 2 else 1
+                } else if (ek == kind_gen.KIND_IDENTIFIER and @len(cls_name) != 0 and f.identifier(e).text == cls_name) {
+                    side = 2
+                } else if (ek != kind_gen.KIND_PROPERTY_ACCESS_EXPRESSION and ek != kind_gen.KIND_ELEMENT_ACCESS_EXPRESSION and (inst_t != types.TYPE_ID_NONE or ctor_t != types.TYPE_ID_NONE)) {
+                    const rt = self.get_type_of_expression(a, f, e)
+                    if (rt != types.TYPE_ID_NONE and rt == inst_t) {
+                        side = 1
+                    } else if (rt != types.TYPE_ID_NONE and rt == ctor_t) {
+                        side = 2
+                    }
+                }
+                if (side != 0) {
                     const nm = f.identifier(pa.name).text
-                    var j = at + 1
-                    while (j < @len(members)) {
-                        const m = members[j]
-                        if (f.kind(m) == kind_gen.KIND_PROPERTY_DECLARATION) {
-                            const opd = f.property_declaration(m)
-                            if (te.has_any_modifier(f, opd.modifiers, mf.MODIFIER_FLAGS_STATIC) == is_static and has_literal_property_name(f, opd.name) and literal_property_name(f, opd.name) == nm) {
-                                self.error_at_node(a, f, pa.name, dg.PROPERTY_0_IS_USED_BEFORE_ITS_INITIALIZATION, [_]str{ nm }[0..])
-                                j = @len(members)
-                            }
+                    const decl_at = first_member_named(f, members, nm, side == 2)
+                    if (decl_at > at) {
+                        const dm = members[decl_at]
+                        const dk = f.kind(dm)
+                        var bad = false
+                        if (dk == kind_gen.KIND_PROPERTY_DECLARATION) {
+                            const dpd = f.property_declaration(dm)
+                            const d_opt = dpd.postfix_token != ast.NODE_ID_NONE and f.kind(dpd.postfix_token) == kind_gen.KIND_QUESTION_TOKEN
+                            bad = !d_opt
+                        } else if (dk == kind_gen.KIND_GET_ACCESSOR or dk == kind_gen.KIND_SET_ACCESSOR) {
+                            bad = is_static
                         }
-                        j = j + 1
+                        if (bad) {
+                            self.error_at_node(a, f, pa.name, dg.PROPERTY_0_IS_USED_BEFORE_ITS_INITIALIZATION, [_]str{ nm }[0..])
+                        }
                     }
                 }
             }
@@ -10146,6 +10220,64 @@ fn literal_name_text(f: ast.AstStore, n: ast.NodeId) str {
         return f.numeric_literal(n).text
     }
     return f.no_substitution_template_literal(n).text
+}
+
+fn accessor_name(f: ast.AstStore, m: ast.NodeId) ast.NodeId {
+    if (f.kind(m) == kind_gen.KIND_GET_ACCESSOR) {
+        return f.get_accessor_declaration(m).name
+    }
+    return f.set_accessor_declaration(m).name
+}
+
+fn accessor_is_static(f: ast.AstStore, m: ast.NodeId) bool {
+    if (f.kind(m) == kind_gen.KIND_GET_ACCESSOR) {
+        return te.has_any_modifier(f, f.get_accessor_declaration(m).modifiers, mf.MODIFIER_FLAGS_STATIC)
+    }
+    return te.has_any_modifier(f, f.set_accessor_declaration(m).modifiers, mf.MODIFIER_FLAGS_STATIC)
+}
+
+// The index of the first member (property, method or accessor) named name
+// with the given staticness, or -1.
+fn first_member_named(f: ast.AstStore, members: []ast.NodeId, name: str, is_static: bool) i64 {
+    var j: i64 = 0
+    while (j < @len(members)) {
+        const m = members[j]
+        const k = f.kind(m)
+        var mn = ast.NODE_ID_NONE
+        var ms = false
+        if (k == kind_gen.KIND_PROPERTY_DECLARATION) {
+            mn = f.property_declaration(m).name
+            ms = te.has_any_modifier(f, f.property_declaration(m).modifiers, mf.MODIFIER_FLAGS_STATIC)
+        } else if (k == kind_gen.KIND_METHOD_DECLARATION) {
+            mn = f.method_declaration(m).name
+            ms = te.has_any_modifier(f, f.method_declaration(m).modifiers, mf.MODIFIER_FLAGS_STATIC)
+        } else if (k == kind_gen.KIND_GET_ACCESSOR or k == kind_gen.KIND_SET_ACCESSOR) {
+            mn = accessor_name(f, m)
+            ms = accessor_is_static(f, m)
+        }
+        if (mn != ast.NODE_ID_NONE and ms == is_static and has_literal_property_name(f, mn) and literal_property_name(f, mn) == name) {
+            return j
+        }
+        j = j + 1
+    }
+    return -1
+}
+
+// Whether members[at], an accessor, is the first of its name and staticness.
+fn first_accessor_of(f: ast.AstStore, members: []ast.NodeId, at: i64) bool {
+    const m = members[at]
+    const name = literal_property_name(f, accessor_name(f, m))
+    const is_static = accessor_is_static(f, m)
+    var j: i64 = 0
+    while (j < at) {
+        const o = members[j]
+        if ((f.kind(o) == kind_gen.KIND_GET_ACCESSOR or f.kind(o) == kind_gen.KIND_SET_ACCESSOR) and accessor_is_static(f, o) == is_static and
+            has_literal_property_name(f, accessor_name(f, o)) and literal_property_name(f, accessor_name(f, o)) == name) {
+            return false
+        }
+        j = j + 1
+    }
+    return true
 }
 
 // A class method whose return is inferred: non-static, with a body and no

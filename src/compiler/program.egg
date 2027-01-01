@@ -155,6 +155,7 @@ const Program = struct {
             .strict_null_checks = self.options.get_strict_option_value(self.options.strict_null_checks),
             .strict_function_types = self.options.get_strict_option_value(self.options.strict_function_types),
             .strict_bind_call_apply = self.options.get_strict_option_value(self.options.strict_bind_call_apply),
+            .no_implicit_any = self.options.get_strict_option_value(self.options.no_implicit_any),
         }
         var files: Buf(ast.NodeId) = .empty
         defer a.free(files)

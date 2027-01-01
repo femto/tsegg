@@ -55,7 +55,45 @@ const Relater = struct {
         self.cache = .empty
     }
 
+    // Whether x and y already stand for each other, through chained pairs
+    // (a cycle of three interfaces).
+    fn paired(self: Relater, x: types.TypeId, y: types.TypeId) bool {
+        var mx = x
+        var my = y
+        var n: i64 = 0
+        while (n <= @len(self.tp_src)) {
+            if (mx == my or mx == y or my == x) {
+                return true
+            }
+            const nx = self.map_type_param(mx)
+            const ny = self.map_type_param(my)
+            if (nx == mx and ny == my) {
+                break
+            }
+            mx = nx
+            my = ny
+            n = n + 1
+        }
+        return mx == my or mx == y or my == x
+    }
+
+    // What id stands for: followed through chained pairs (A's this for B's,
+    // B's for C's), each pair once at most.
     fn map_type_param(self: Relater, id: types.TypeId) types.TypeId {
+        var cur = id
+        var steps: i64 = 0
+        while (steps < @len(self.tp_src)) {
+            const next = self.map_type_param_once(cur)
+            if (next == cur or next == id) {
+                return next
+            }
+            cur = next
+            steps = steps + 1
+        }
+        return cur
+    }
+
+    fn map_type_param_once(self: Relater, id: types.TypeId) types.TypeId {
         var i: i64 = @len(self.tp_src) - 1
         while (i >= 0) {
             if (self.tp_src[i] == id) {
@@ -111,8 +149,12 @@ const Relater = struct {
         return self.is_type_related_to(a, ts, source, target, RELATION_IDENTITY)
     }
 
-    fn is_type_related_to(inout self: Relater, a: Allocator, ts: types.TypeStore, source_in: types.TypeId, target: types.TypeId, rel: RelationKind) bool {
+    fn is_type_related_to(inout self: Relater, a: Allocator, ts: types.TypeStore, source_in: types.TypeId, target_in: types.TypeId, rel: RelationKind) bool {
+        // The paired type parameters of two generic signatures stand for
+        // each other on either side: a callback parameter relates the
+        // target's to the source's.
         const source = if (@len(self.tp_src) > 0) self.map_type_param(source_in) else source_in
+        const target = if (@len(self.tp_src) > 0) self.map_type_param(target_in) else target_in
         if (source == target) {
             return true
         }
@@ -266,7 +308,21 @@ const Relater = struct {
                 }
             }
             types.TYPE_KIND_OBJECT => {
+                // Their this types stand for each other.
+                const saved_len = @len(self.tp_src)
+                const sthis = ts.objects[ts.data_idx(source)].this_param
+                const tthis = ts.objects[ts.data_idx(target)].this_param
+                // Not again when an outer comparison paired them, either way
+                // (A { next: B } against B { next: A }).
+                if (sthis != types.TYPE_ID_NONE and tthis != types.TYPE_ID_NONE and sthis != tthis and !self.paired(sthis, tthis)) {
+                    a.push(&self.tp_src, sthis)
+                    a.push(&self.tp_dst, tthis)
+                }
                 res = self.is_object_identical_to(a, ts, source, target)
+                while (@len(self.tp_src) > saved_len) {
+                    _ = a.pop(&self.tp_src)
+                    _ = a.pop(&self.tp_dst)
+                }
             }
             // Deferred types, made again for each declaration that writes
             // them, are identical when their parts are.
@@ -447,6 +503,16 @@ const Relater = struct {
         const sfl = ts.flags(source)
         const tfl = ts.flags(target)
 
+        // Two indexed access types: by their object and index types
+        // (structuredTypeRelatedTo).
+        if (ts.kind(source) == types.TYPE_KIND_INDEXED_ACCESS and ts.kind(target) == types.TYPE_KIND_INDEXED_ACCESS) {
+            const sx = ts.indexed_accesses[ts.data_idx(source)]
+            const tx = ts.indexed_accesses[ts.data_idx(target)]
+            if (self.is_type_related_to(a, ts, sx.object_type, tx.object_type, rel) and self.is_type_related_to(a, ts, sx.index_type, tx.index_type, rel)) {
+                return true
+            }
+        }
+
         // 1. Source is Union (including `boolean = false | true` when target is a union like `true | false | number`)
         if (tf.type_flags_has(sfl, tf.TYPE_FLAGS_UNION)) {
             const members = ts.union_or_intersection_types(source)
@@ -516,7 +582,7 @@ const Relater = struct {
             }
             // Structural check of merged intersection properties/signatures against an object target
             if (ts.kind(target) == types.TYPE_KIND_OBJECT) {
-                return self.is_intersection_related_to_object(a, ts, members, target, rel)
+                return self.is_intersection_related_to_object(a, ts, members, target, rel, source)
             }
             return false
         }
@@ -585,7 +651,7 @@ const Relater = struct {
         if ((sk == types.TYPE_KIND_ARRAY or sk == types.TYPE_KIND_TUPLE) and tk == types.TYPE_KIND_OBJECT) {
             const to = ts.objects[ts.data_idx(target)]
             const len_prop = [_]types.PropertyInfo{
-                types.PropertyInfo{ .name = "length", .type_id = ts.number_type, .is_optional = false, .is_readonly = false },
+                types.PropertyInfo{ .name = "length", .type_id = ts.number_type, .is_optional = false, .is_readonly = false, .is_method = false, .written_name = "" },
             }
             if (sk == types.TYPE_KIND_ARRAY) {
                 const sa = ts.arrays[ts.data_idx(source)]
@@ -618,9 +684,14 @@ const Relater = struct {
                 }
                 ti_i = ti_i + 1
             }
+            // Its fixed elements are its members "0", "1", ... (optional ones optional).
+            var tprops: Buf(types.PropertyInfo) = .empty
+            defer a.free(tprops)
+            a.push(&tprops, len_prop[0])
+            push_tuple_element_props(a, ts, source, &tprops)
             return self.check_structural_members(
                 a, ts, tf.OBJECT_FLAGS_INTERFACE,
-                len_prop[0..], [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0], [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0],
+                tprops[0..], [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0], [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0],
                 [_]types.IndexInfo{ types.IndexInfo{ .param_name = "", .key_type = types.TYPE_ID_NONE, .value_type = types.TYPE_ID_NONE, .is_readonly = false } }[0..0],
                 ts.props_of(to.props), ts.sig_ids_of(to.call_sigs), ts.sig_ids_of(to.construct_sigs),
                 [_]types.IndexInfo{ types.IndexInfo{ .param_name = "", .key_type = types.TYPE_ID_NONE, .value_type = types.TYPE_ID_NONE, .is_readonly = false } }[0..0],
@@ -641,6 +712,14 @@ const Relater = struct {
         const te = ts.type_ids_of(tt.element_types)
         const sf = ts.elem_flags_of(st.element_flags)
         const tfl = ts.elem_flags_of(tt.element_flags)
+
+        // A rest element anywhere (no variadic one): Go's start and end
+        // element counts (structuredTypeRelatedTo for tuples).
+        const sri = tuple_rest_index(sf)
+        const tri = tuple_rest_index(tfl)
+        if (tri >= 0 and !has_variadic(sf) and !has_variadic(tfl) and (tri != @len(te) - 1 or (sri >= 0 and sri != @len(se) - 1))) {
+            return self.is_tuple_related_to_variable(a, ts, se, sf, te, tfl, sri, tri, rel)
+        }
 
         // Count required / fixed elements and check trailing rest
         const s_has_rest = @len(se) > 0 and (@as(u8, if (@len(se) - 1 < @len(sf)) sf[@len(se) - 1] else tf.ELEMENT_FLAGS_REQUIRED) & @as(u8, tf.ELEMENT_FLAGS_REST)) != 0
@@ -697,6 +776,70 @@ const Relater = struct {
         return true
     }
 
+    // A tuple against a variable-length target tuple with its rest element
+    // at tri: the target's start elements (before tri), its rest element,
+    // its end elements (after tri). A fixed-length source maps its first
+    // elements to the start, its last to the end, the rest to the rest
+    // element; a variable-length source must cover the target's start and
+    // end, and its middle (its own rest element included) goes to the rest.
+    fn is_tuple_related_to_variable(inout self: Relater, a: Allocator, ts: types.TypeStore, se: []types.TypeId, sf: []tf.ElementFlags, te: []types.TypeId, tfl: []tf.ElementFlags, sri: i64, tri: i64, rel: RelationKind) bool {
+        const s_len = @len(se)
+        const t_len = @len(te)
+        const t_start = tri
+        const t_end = t_len - 1 - tri
+        const rest_t = te[tri]
+        if (sri < 0) {
+            var t_start_required: i64 = 0
+            var k: i64 = 0
+            while (k < t_start) {
+                if ((tfl[k] & tf.ELEMENT_FLAGS_OPTIONAL) == 0) {
+                    t_start_required = k + 1
+                }
+                k = k + 1
+            }
+            if (s_len < t_start_required + t_end) {
+                return false
+            }
+            var i: i64 = 0
+            while (i < s_len) {
+                var target_i: i64 = -1
+                if (i >= s_len - t_end) {
+                    target_i = t_len - (s_len - i)
+                } else if (i < t_start) {
+                    target_i = i
+                }
+                const tt = if (target_i >= 0) te[target_i] else rest_t
+                if (target_i >= 0 and (sf[i] & tf.ELEMENT_FLAGS_OPTIONAL) != 0 and (tfl[target_i] & tf.ELEMENT_FLAGS_OPTIONAL) == 0) {
+                    return false
+                }
+                if (!self.is_type_related_to(a, ts, se[i], tt, rel)) {
+                    return false
+                }
+                i = i + 1
+            }
+            return true
+        }
+        const s_start = sri
+        const s_end = s_len - 1 - sri
+        if (s_start < t_start or s_end < t_end) {
+            return false
+        }
+        var i: i64 = 0
+        while (i < s_len) {
+            var tt = rest_t
+            if (i < t_start) {
+                tt = te[i]
+            } else if (i > sri and i >= s_len - t_end) {
+                tt = te[t_len - (s_len - i)]
+            }
+            if (!self.is_type_related_to(a, ts, se[i], tt, rel)) {
+                return false
+            }
+            i = i + 1
+        }
+        return true
+    }
+
     fn is_object_related_to(inout self: Relater, a: Allocator, ts: types.TypeStore, source: types.TypeId, target: types.TypeId, rel: RelationKind) bool {
         const so = ts.objects[ts.data_idx(source)]
         const to = ts.objects[ts.data_idx(target)]
@@ -709,10 +852,28 @@ const Relater = struct {
         const si = ts.index_infos_of(so.index_infos)
         const ti = ts.index_infos_of(to.index_infos)
 
-        return self.check_structural_members(a, ts, ts.object_flags(source), sp, sc, sk, si, tp, tc, tk, ti, rel)
+        // Both sides' this types are the source (Go relates the target
+        // instantiated with the source as its this argument).
+        // Rebound for each comparison (a nested plain IC inside IC & IN is
+        // IC); is_active stops cycles before this.
+        const saved_len = @len(self.tp_src)
+        if (so.this_param != types.TYPE_ID_NONE) {
+            a.push(&self.tp_src, so.this_param)
+            a.push(&self.tp_dst, source)
+        }
+        if (to.this_param != types.TYPE_ID_NONE and to.this_param != so.this_param) {
+            a.push(&self.tp_src, to.this_param)
+            a.push(&self.tp_dst, source)
+        }
+        const res = self.check_structural_members(a, ts, ts.object_flags(source), sp, sc, sk, si, tp, tc, tk, ti, rel)
+        while (@len(self.tp_src) > saved_len) {
+            _ = a.pop(&self.tp_src)
+            _ = a.pop(&self.tp_dst)
+        }
+        return res
     }
 
-    fn is_intersection_related_to_object(inout self: Relater, a: Allocator, ts: types.TypeStore, members: []types.TypeId, target: types.TypeId, rel: RelationKind) bool {
+    fn is_intersection_related_to_object(inout self: Relater, a: Allocator, ts: types.TypeStore, members: []types.TypeId, target: types.TypeId, rel: RelationKind, source: types.TypeId) bool {
         var merged_props: Buf(types.PropertyInfo) = .empty
         defer a.free(merged_props)
         var merged_call: Buf(types.SignatureId) = .empty
@@ -758,18 +919,34 @@ const Relater = struct {
             } else if (ts.kind(m) == types.TYPE_KIND_ARRAY) {
                 all_anonymous = false
                 const sa = ts.arrays[ts.data_idx(m)]
-                a.push(&merged_props, types.PropertyInfo{ .name = "length", .type_id = ts.number_type, .is_optional = false, .is_readonly = false })
+                a.push(&merged_props, types.PropertyInfo{ .name = "length", .type_id = ts.number_type, .is_optional = false, .is_readonly = false, .is_method = false, .written_name = "" })
                 a.push(&merged_idx, types.IndexInfo{ .param_name = "n", .key_type = ts.number_type, .value_type = sa.element_type, .is_readonly = sa.is_readonly })
             } else if (ts.kind(m) == types.TYPE_KIND_TUPLE) {
                 all_anonymous = false
-                a.push(&merged_props, types.PropertyInfo{ .name = "length", .type_id = ts.number_type, .is_optional = false, .is_readonly = false })
+                a.push(&merged_props, types.PropertyInfo{ .name = "length", .type_id = ts.number_type, .is_optional = false, .is_readonly = false, .is_method = false, .written_name = "" })
+                push_tuple_element_props(a, ts, m, &merged_props)
             }
             i = i + 1
         }
 
         const to = ts.objects[ts.data_idx(target)]
         const src_flags = if (all_anonymous) tf.OBJECT_FLAGS_ANONYMOUS else tf.OBJECT_FLAGS_INTERFACE
-        return self.check_structural_members(
+        // Each member's this type, and the target's, is the intersection.
+        const saved_len = @len(self.tp_src)
+        for (members) |m| {
+            if (ts.kind(m) == types.TYPE_KIND_OBJECT) {
+                const mthis = ts.objects[ts.data_idx(m)].this_param
+                if (mthis != types.TYPE_ID_NONE) {
+                    a.push(&self.tp_src, mthis)
+                    a.push(&self.tp_dst, source)
+                }
+            }
+        }
+        if (to.this_param != types.TYPE_ID_NONE) {
+            a.push(&self.tp_src, to.this_param)
+            a.push(&self.tp_dst, source)
+        }
+        const res = self.check_structural_members(
             a,
             ts,
             src_flags,
@@ -783,6 +960,11 @@ const Relater = struct {
             ts.index_infos_of(to.index_infos),
             rel,
         )
+        while (@len(self.tp_src) > saved_len) {
+            _ = a.pop(&self.tp_src)
+            _ = a.pop(&self.tp_dst)
+        }
+        return res
     }
 
     fn check_structural_members(
@@ -999,7 +1181,9 @@ const Relater = struct {
             if (s_type != types.TYPE_ID_NONE and t_type != types.TYPE_ID_NONE) {
                 const contra = self.is_type_related_to(a, ts, t_type, s_type, rel)
                 if (!contra) {
-                    if (self.opts.strict_function_types) {
+                    // A method's parameters are bivariant (strictVariance
+                    // leaves out method signatures).
+                    if (self.opts.strict_function_types and !ts.signature(t_id).is_method) {
                         ok = false
                         break
                     }
@@ -1096,6 +1280,27 @@ fn find_index_info(ts: types.TypeStore, infos: []types.IndexInfo, key_flag: tf.T
     return -1
 }
 
+// The index of a tuple's rest element, or -1.
+fn tuple_rest_index(flags: []tf.ElementFlags) i64 {
+    var i: i64 = 0
+    while (i < @len(flags)) {
+        if ((flags[i] & tf.ELEMENT_FLAGS_REST) != 0) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn has_variadic(flags: []tf.ElementFlags) bool {
+    for (flags) |fl| {
+        if ((fl & tf.ELEMENT_FLAGS_VARIADIC) != 0) {
+            return true
+        }
+    }
+    return false
+}
+
 fn get_param_type_at(ts: types.TypeStore, params: []types.SignatureParam, idx: i64) types.TypeId {
     if (@len(params) == 0) {
         return types.TYPE_ID_NONE
@@ -1108,6 +1313,22 @@ fn get_param_type_at(ts: types.TypeStore, params: []types.SignatureParam, idx: i
         const rest_t = params[last].type_id
         if (ts.kind(rest_t) == types.TYPE_KIND_ARRAY) {
             return ts.arrays[ts.data_idx(rest_t)].element_type
+        }
+        if (ts.kind(rest_t) == types.TYPE_KIND_TUPLE) {
+            // getTypeAtPosition: the tuple's element at that position, a
+            // trailing rest element's type past it.
+            const td = ts.tuples[ts.data_idx(rest_t)]
+            const tes = ts.type_ids_of(td.element_types)
+            const tfs = ts.elem_flags_of(td.element_flags)
+            const k = idx - last
+            const n = @len(tes)
+            if (n > 0 and (tfs[n - 1] & tf.ELEMENT_FLAGS_REST) != 0 and k >= n - 1) {
+                return tes[n - 1]
+            }
+            if (k < n) {
+                return tes[k]
+            }
+            return types.TYPE_ID_NONE
         }
         return rest_t
     }
@@ -1134,4 +1355,32 @@ fn new_relater(opts: RelaterOptions) Relater {
         .tp_dst = .empty,
         .used_assumption = false,
     }
+}
+
+// A tuple's fixed elements as its members "0", "1", ... (an optional
+// element an optional member); rest and variadic ones are not members.
+fn push_tuple_element_props(a: Allocator, ts: types.TypeStore, tuple: types.TypeId, inout props: Buf(types.PropertyInfo)) void {
+    const td = ts.tuples[ts.data_idx(tuple)]
+    const elems = ts.type_ids_of(td.element_types)
+    const flags = ts.elem_flags_of(td.element_flags)
+    var i: i64 = 0
+    while (i < @len(elems)) {
+        const fl = if (i < @len(flags)) flags[i] else tf.ELEMENT_FLAGS_REQUIRED
+        if ((fl & (tf.ELEMENT_FLAGS_REST | tf.ELEMENT_FLAGS_VARIADIC)) != 0) {
+            break
+        }
+        var name: Buf(u8) = .empty
+        defer a.free(name)
+        append_decimal(a, &name, i)
+        const leaked = a.leak(name)
+        a.push(&props, types.PropertyInfo{ .name = leaked, .type_id = elems[i], .is_optional = (fl & tf.ELEMENT_FLAGS_OPTIONAL) != 0, .is_readonly = td.is_readonly, .is_method = false, .written_name = "" })
+        i = i + 1
+    }
+}
+
+fn append_decimal(a: Allocator, inout out: Buf(u8), n: i64) void {
+    if (n >= 10) {
+        append_decimal(a, &out, n / 10)
+    }
+    a.push(&out, @as(u8, '0' + @as(u8, n % 10)))
 }

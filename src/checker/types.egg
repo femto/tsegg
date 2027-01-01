@@ -5,6 +5,8 @@ uses alloc
 const tf = @import("typeflags.egg")
 const jsnum = @import("../jsnum/jsnum.egg")
 const jsnum_str = @import("../jsnum/string.egg")
+const scan_tokens = @import("../scanner/tokens.egg")
+const su_util = @import("../stringutil/util.egg")
 
 const TypeId = distinct u32
 const TYPE_ID_NONE: TypeId = 0
@@ -44,6 +46,8 @@ const PropertyInfo = struct {
     type_id: TypeId
     is_optional: bool
     is_readonly: bool
+    is_method: bool // declared as a method (printed name(params): ret)
+    written_name: str // a string literal name as written in its declaration ("" otherwise)
 }
 
 const IndexInfo = struct {
@@ -65,6 +69,8 @@ const SignatureData = struct {
     type_params: Span // into TypeStore.type_id_pool
     params: Span      // into TypeStore.param_pool
     return_type: TypeId
+    this_type: TypeId // the type of the this parameter, or TYPE_ID_NONE
+    is_method: bool // declared as a method: its parameters are compared bivariantly
 }
 
 const TypeHeader = struct {
@@ -115,6 +121,8 @@ const ObjectTypeData = struct {
     call_sigs: Span   // into sig_id_pool
     construct_sigs: Span // into sig_id_pool
     index_infos: Span // into index_info_pool
+    reference_target: TypeId // for a reference, the generic declared type it instantiates (Go: Target())
+    this_param: TypeId // the this type of an interface or class that uses one (Go: thisType)
 }
 
 const ArrayTypeData = struct {
@@ -221,6 +229,17 @@ const TypeStore = struct {
     interned_numbers: Buf(TypeId)
     interned_bigints: Buf(TypeId)
 
+    // The placeholders not replaced yet (by type id), how many, and the
+    // types that directly hold one: a type holds one from when it is made,
+    // or filled in place, with one.
+    live: Buf(bool)
+    live_count: i64
+    holders: Buf(TypeId)
+    // The type of each index_types / indexed_accesses entry (deduplicated
+    // by their parts).
+    index_type_ids: Buf(TypeId)
+    indexed_access_ids: Buf(TypeId)
+
     fn free(sink self: TypeStore, a: Allocator) void {
         a.free(self.headers)
         a.free(self.intrinsics)
@@ -249,10 +268,15 @@ const TypeStore = struct {
         a.free(self.interned_strings)
         a.free(self.interned_numbers)
         a.free(self.interned_bigints)
+        a.free(self.live)
+        a.free(self.holders)
+        a.free(self.index_type_ids)
+        a.free(self.indexed_access_ids)
     }
 
     fn alloc_header(inout self: TypeStore, a: Allocator, flags: tf.TypeFlags, object_flags: tf.ObjectFlags, kind: TypeKind, data_idx: u32) TypeId {
         const id = @as(TypeId, @as(u32, @len(self.headers)))
+        a.push(&self.live, false)
         a.push(&self.headers, TypeHeader{
             .flags = flags,
             .object_flags = object_flags,
@@ -260,6 +284,7 @@ const TypeStore = struct {
             .data_idx = data_idx,
             .alias = 0,
         })
+        self.note_holder(a, id)
         return id
     }
 
@@ -286,6 +311,7 @@ const TypeStore = struct {
         const al = @as(u32, @len(self.aliases))
         a.push(&self.aliases, AliasData{ .name = name, .type_args = ta_span, .is_origin = is_origin })
         const nid = @as(TypeId, @as(u32, @len(self.headers)))
+        a.push(&self.live, false)
         a.push(&self.headers, TypeHeader{
             .flags = h.flags,
             .object_flags = h.object_flags,
@@ -293,38 +319,254 @@ const TypeStore = struct {
             .data_idx = h.data_idx,
             .alias = al,
         })
+        self.note_holder(a, nid)
         return nid
     }
 
+    // Makes id a placeholder not replaced yet.
+    fn mark_placeholder(inout self: TypeStore, id: TypeId) void {
+        self.live[@as(i64, @as(u32, id))] = true
+        self.live_count = self.live_count + 1
+    }
+
+    fn is_live(self: TypeStore, id: TypeId) bool {
+        const n = @as(i64, @as(u32, id))
+        return n > 0 and n < @len(self.live) and self.live[n]
+    }
+
+    // Records id as a holder when it directly holds a placeholder: on its
+    // making, or when it is filled in place.
+    fn note_holder(inout self: TypeStore, a: Allocator, id: TypeId) void {
+        if (self.live_count > 0 and self.holds_live(id)) {
+            a.push(&self.holders, id)
+        }
+    }
+
+    fn holds_live_ids(self: TypeStore, sp: Span) bool {
+        for (self.type_ids_of(sp)) |t| {
+            if (self.is_live(t)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    fn holds_live_sigs(self: TypeStore, sp: Span) bool {
+        for (self.sig_ids_of(sp)) |sg| {
+            const sig = self.signature(sg)
+            if (self.holds_live_ids(sig.type_params) or self.is_live(sig.return_type) or self.is_live(sig.this_type)) {
+                return true
+            }
+            for (self.params_of(sig.params)) |p| {
+                if (self.is_live(p.type_id)) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    // Whether a field of id is a placeholder not replaced yet.
+    fn holds_live(self: TypeStore, id: TypeId) bool {
+        const n = @as(i64, @as(u32, id))
+        const al = @as(i64, self.headers[n].alias)
+        if (al != 0 and self.holds_live_ids(self.aliases[al].type_args)) {
+            return true
+        }
+        const di = self.data_idx(id)
+        switch (self.kind(id)) {
+            TYPE_KIND_TYPE_PARAMETER => {
+                return self.is_live(self.type_params[di].constraint) or self.is_live(self.type_params[di].default_type)
+            }
+            TYPE_KIND_OBJECT => {
+                const obj = self.objects[di]
+                if (self.holds_live_ids(obj.type_params) or self.holds_live_ids(obj.type_args)) {
+                    return true
+                }
+                for (self.props_of(obj.props)) |p| {
+                    if (self.is_live(p.type_id)) {
+                        return true
+                    }
+                }
+                for (self.index_infos_of(obj.index_infos)) |ii| {
+                    if (self.is_live(ii.value_type)) {
+                        return true
+                    }
+                }
+                return self.holds_live_sigs(obj.call_sigs) or self.holds_live_sigs(obj.construct_sigs)
+            }
+            TYPE_KIND_ARRAY => {
+                return self.is_live(self.arrays[di].element_type)
+            }
+            TYPE_KIND_TUPLE => {
+                return self.holds_live_ids(self.tuples[di].element_types)
+            }
+            TYPE_KIND_UNION, TYPE_KIND_INTERSECTION => {
+                return self.holds_live_ids(self.unions_intersections[di].types)
+            }
+            TYPE_KIND_INDEX => {
+                return self.is_live(self.index_types[di].target)
+            }
+            TYPE_KIND_INDEXED_ACCESS => {
+                return self.is_live(self.indexed_accesses[di].object_type) or self.is_live(self.indexed_accesses[di].index_type)
+            }
+            TYPE_KIND_CONDITIONAL => {
+                const d = self.conditionals[di]
+                return self.is_live(d.check_type) or self.is_live(d.extends_type) or self.is_live(d.true_type) or self.is_live(d.false_type)
+            }
+            TYPE_KIND_MAPPED => {
+                const d = self.mappeds[di]
+                return self.is_live(d.constraint_type) or self.is_live(d.template_type) or self.is_live(d.modifiers_type)
+            }
+            else => {
+                return false
+            }
+        }
+    }
+
+    // Replaces each of from (the placeholders a type alias's or interface's
+    // references to itself were given while it was made) with its to, in
+    // every type that holds one: the alias's type becomes cyclic.
+    fn replace_placeholders(inout self: TypeStore, a: Allocator, from: []TypeId, to: []TypeId) void {
+        if (@len(from) == 0) {
+            return
+        }
+        for (from) |p| {
+            if (self.is_live(p)) {
+                self.live[@as(i64, @as(u32, p))] = false
+                self.live_count = self.live_count - 1
+            }
+        }
+        const old = @replace(&self.holders, .empty)
+        defer a.free(old)
+        for (old) |h| {
+            self.patch_fields(h, from, to)
+            if (self.holds_live(h)) {
+                a.push(&self.holders, h)
+            }
+        }
+    }
+
+    fn patch_ids(inout self: TypeStore, sp: Span, from: []TypeId, to: []TypeId) void {
+        var k = @as(i64, sp.start)
+        while (k < @as(i64, sp.start) + @as(i64, sp.len)) {
+            self.type_id_pool[k] = replaced_type(from, to, self.type_id_pool[k])
+            k = k + 1
+        }
+    }
+
+    fn patch_sigs(inout self: TypeStore, sp: Span, from: []TypeId, to: []TypeId) void {
+        var k = @as(i64, sp.start)
+        while (k < @as(i64, sp.start) + @as(i64, sp.len)) {
+            const si = @as(i64, @as(u32, self.sig_id_pool[k]))
+            const sig = self.signatures[si]
+            self.patch_ids(sig.type_params, from, to)
+            var p = @as(i64, sig.params.start)
+            while (p < @as(i64, sig.params.start) + @as(i64, sig.params.len)) {
+                self.param_pool[p].type_id = replaced_type(from, to, self.param_pool[p].type_id)
+                p = p + 1
+            }
+            self.signatures[si].return_type = replaced_type(from, to, sig.return_type)
+            self.signatures[si].this_type = replaced_type(from, to, sig.this_type)
+            k = k + 1
+        }
+    }
+
+    // Replaces from with to in the fields of id.
+    fn patch_fields(inout self: TypeStore, id: TypeId, from: []TypeId, to: []TypeId) void {
+        const n = @as(i64, @as(u32, id))
+        const al = @as(i64, self.headers[n].alias)
+        if (al != 0) {
+            self.patch_ids(self.aliases[al].type_args, from, to)
+        }
+        const di = self.data_idx(id)
+        switch (self.kind(id)) {
+            TYPE_KIND_TYPE_PARAMETER => {
+                self.type_params[di].constraint = replaced_type(from, to, self.type_params[di].constraint)
+                self.type_params[di].default_type = replaced_type(from, to, self.type_params[di].default_type)
+            }
+            TYPE_KIND_OBJECT => {
+                const obj = self.objects[di]
+                self.patch_ids(obj.type_params, from, to)
+                self.patch_ids(obj.type_args, from, to)
+                var k = @as(i64, obj.props.start)
+                while (k < @as(i64, obj.props.start) + @as(i64, obj.props.len)) {
+                    self.prop_pool[k].type_id = replaced_type(from, to, self.prop_pool[k].type_id)
+                    k = k + 1
+                }
+                k = @as(i64, obj.index_infos.start)
+                while (k < @as(i64, obj.index_infos.start) + @as(i64, obj.index_infos.len)) {
+                    self.index_info_pool[k].value_type = replaced_type(from, to, self.index_info_pool[k].value_type)
+                    k = k + 1
+                }
+                self.patch_sigs(obj.call_sigs, from, to)
+                self.patch_sigs(obj.construct_sigs, from, to)
+            }
+            TYPE_KIND_ARRAY => {
+                self.arrays[di].element_type = replaced_type(from, to, self.arrays[di].element_type)
+            }
+            TYPE_KIND_TUPLE => {
+                self.patch_ids(self.tuples[di].element_types, from, to)
+            }
+            TYPE_KIND_UNION, TYPE_KIND_INTERSECTION => {
+                self.patch_ids(self.unions_intersections[di].types, from, to)
+            }
+            TYPE_KIND_INDEX => {
+                self.index_types[di].target = replaced_type(from, to, self.index_types[di].target)
+            }
+            TYPE_KIND_INDEXED_ACCESS => {
+                self.indexed_accesses[di].object_type = replaced_type(from, to, self.indexed_accesses[di].object_type)
+                self.indexed_accesses[di].index_type = replaced_type(from, to, self.indexed_accesses[di].index_type)
+            }
+            TYPE_KIND_CONDITIONAL => {
+                self.conditionals[di].check_type = replaced_type(from, to, self.conditionals[di].check_type)
+                self.conditionals[di].extends_type = replaced_type(from, to, self.conditionals[di].extends_type)
+                self.conditionals[di].true_type = replaced_type(from, to, self.conditionals[di].true_type)
+                self.conditionals[di].false_type = replaced_type(from, to, self.conditionals[di].false_type)
+            }
+            TYPE_KIND_MAPPED => {
+                self.mappeds[di].constraint_type = replaced_type(from, to, self.mappeds[di].constraint_type)
+                self.mappeds[di].template_type = replaced_type(from, to, self.mappeds[di].template_type)
+                self.mappeds[di].modifiers_type = replaced_type(from, to, self.mappeds[di].modifiers_type)
+            }
+            else => {}
+        }
+    }
+
+    // Records that id was filled in place after it was made.
+    fn mark_filled(inout self: TypeStore, a: Allocator, id: TypeId) void {
+        self.note_holder(a, id)
+    }
+
     fn get_index_type_deferred(inout self: TypeStore, a: Allocator, target: TypeId) TypeId {
-        var i: i64 = 1
-        while (i < @len(self.headers)) {
-            const h = self.headers[i]
-            if (h.kind == TYPE_KIND_INDEX and h.alias == 0 and self.index_types[@as(i64, h.data_idx)].target == target) {
-                return @as(TypeId, @as(u32, i))
+        var i: i64 = 0
+        while (i < @len(self.index_types)) {
+            if (self.index_types[i].target == target) {
+                return self.index_type_ids[i]
             }
             i = i + 1
         }
         const idx = @as(u32, @len(self.index_types))
         a.push(&self.index_types, IndexTypeData{ .target = target })
-        return self.alloc_header(a, tf.TYPE_FLAGS_INDEX, tf.OBJECT_FLAGS_NONE, TYPE_KIND_INDEX, idx)
+        const id = self.alloc_header(a, tf.TYPE_FLAGS_INDEX, tf.OBJECT_FLAGS_NONE, TYPE_KIND_INDEX, idx)
+        a.push(&self.index_type_ids, id)
+        return id
     }
 
     fn get_indexed_access_type_deferred(inout self: TypeStore, a: Allocator, object_type: TypeId, index_type: TypeId) TypeId {
-        var i: i64 = 1
-        while (i < @len(self.headers)) {
-            const h = self.headers[i]
-            if (h.kind == TYPE_KIND_INDEXED_ACCESS and h.alias == 0) {
-                const d = self.indexed_accesses[@as(i64, h.data_idx)]
-                if (d.object_type == object_type and d.index_type == index_type) {
-                    return @as(TypeId, @as(u32, i))
-                }
+        var i: i64 = 0
+        while (i < @len(self.indexed_accesses)) {
+            const d = self.indexed_accesses[i]
+            if (d.object_type == object_type and d.index_type == index_type) {
+                return self.indexed_access_ids[i]
             }
             i = i + 1
         }
         const idx = @as(u32, @len(self.indexed_accesses))
         a.push(&self.indexed_accesses, IndexedAccessTypeData{ .object_type = object_type, .index_type = index_type })
-        return self.alloc_header(a, tf.TYPE_FLAGS_INDEXED_ACCESS, tf.OBJECT_FLAGS_NONE, TYPE_KIND_INDEXED_ACCESS, idx)
+        const id = self.alloc_header(a, tf.TYPE_FLAGS_INDEXED_ACCESS, tf.OBJECT_FLAGS_NONE, TYPE_KIND_INDEXED_ACCESS, idx)
+        a.push(&self.indexed_access_ids, id)
+        return id
     }
 
     fn new_conditional_type(inout self: TypeStore, a: Allocator, check_type: TypeId, extends_type: TypeId, true_type: TypeId, false_type: TypeId, infer_type_params: []TypeId, is_distributive: bool) TypeId {
@@ -569,6 +811,8 @@ const TypeStore = struct {
             .type_params = tp_span,
             .params = p_span,
             .return_type = return_type,
+            .this_type = TYPE_ID_NONE,
+            .is_method = false,
         })
         return id
     }
@@ -604,6 +848,8 @@ const TypeStore = struct {
             .call_sigs = cs_span,
             .construct_sigs = ks_span,
             .index_infos = ii_span,
+            .reference_target = TYPE_ID_NONE,
+            .this_param = TYPE_ID_NONE,
         })
         return self.alloc_header(a, tf.TYPE_FLAGS_OBJECT, obj_flags, TYPE_KIND_OBJECT, idx)
     }
@@ -617,7 +863,7 @@ const TypeStore = struct {
                 "",
                 [_]TypeId{ TYPE_ID_NONE }[0..0],
                 [_]TypeId{ TYPE_ID_NONE }[0..0],
-                [_]PropertyInfo{ PropertyInfo{ .name = "", .type_id = TYPE_ID_NONE, .is_optional = false, .is_readonly = false } }[0..0],
+                [_]PropertyInfo{ PropertyInfo{ .name = "", .type_id = TYPE_ID_NONE, .is_optional = false, .is_readonly = false, .is_method = false, .written_name = "" } }[0..0],
                 [_]SignatureId{ SIGNATURE_ID_NONE }[0..0],
                 sigs[0..],
                 [_]IndexInfo{ IndexInfo{ .param_name = "", .key_type = TYPE_ID_NONE, .value_type = TYPE_ID_NONE, .is_readonly = false } }[0..0],
@@ -629,7 +875,7 @@ const TypeStore = struct {
             "",
             [_]TypeId{ TYPE_ID_NONE }[0..0],
             [_]TypeId{ TYPE_ID_NONE }[0..0],
-            [_]PropertyInfo{ PropertyInfo{ .name = "", .type_id = TYPE_ID_NONE, .is_optional = false, .is_readonly = false } }[0..0],
+            [_]PropertyInfo{ PropertyInfo{ .name = "", .type_id = TYPE_ID_NONE, .is_optional = false, .is_readonly = false, .is_method = false, .written_name = "" } }[0..0],
             sigs[0..],
             [_]SignatureId{ SIGNATURE_ID_NONE }[0..0],
             [_]IndexInfo{ IndexInfo{ .param_name = "", .key_type = TYPE_ID_NONE, .value_type = TYPE_ID_NONE, .is_readonly = false } }[0..0],
@@ -1042,11 +1288,17 @@ fn new_type_store(a: Allocator) TypeStore {
         .interned_strings = .empty,
         .interned_numbers = .empty,
         .interned_bigints = .empty,
+        .live = .empty,
+        .live_count = 0,
+        .holders = .empty,
+        .index_type_ids = .empty,
+        .indexed_access_ids = .empty,
     }
     // Slot 0 is sentinel TYPE_ID_NONE / SIGNATURE_ID_NONE
+    a.push(&ts.live, false)
     a.push(&ts.headers, TypeHeader{ .flags = tf.TYPE_FLAGS_NONE, .object_flags = tf.OBJECT_FLAGS_NONE, .kind = TYPE_KIND_INTRINSIC, .data_idx = 0, .alias = 0 })
     a.push(&ts.aliases, AliasData{ .name = "", .type_args = empty_span(), .is_origin = false })
-    a.push(&ts.signatures, SignatureData{ .kind = tf.SIGNATURE_KIND_CALL, .type_params = empty_span(), .params = empty_span(), .return_type = TYPE_ID_NONE })
+    a.push(&ts.signatures, SignatureData{ .kind = tf.SIGNATURE_KIND_CALL, .type_params = empty_span(), .params = empty_span(), .return_type = TYPE_ID_NONE, .this_type = TYPE_ID_NONE, .is_method = false })
 
     ts.any_type = ts.new_intrinsic(a, tf.TYPE_FLAGS_ANY, "any", false)
     ts.error_type = ts.new_intrinsic(a, tf.TYPE_FLAGS_ANY, "error", true)
@@ -1080,7 +1332,7 @@ fn new_type_store(a: Allocator) TypeStore {
         "",
         [_]TypeId{ TYPE_ID_NONE }[0..0],
         [_]TypeId{ TYPE_ID_NONE }[0..0],
-        [_]PropertyInfo{ PropertyInfo{ .name = "", .type_id = TYPE_ID_NONE, .is_optional = false, .is_readonly = false } }[0..0],
+        [_]PropertyInfo{ PropertyInfo{ .name = "", .type_id = TYPE_ID_NONE, .is_optional = false, .is_readonly = false, .is_method = false, .written_name = "" } }[0..0],
         [_]SignatureId{ SIGNATURE_ID_NONE }[0..0],
         [_]SignatureId{ SIGNATURE_ID_NONE }[0..0],
         [_]IndexInfo{ IndexInfo{ .param_name = "", .key_type = TYPE_ID_NONE, .value_type = TYPE_ID_NONE, .is_readonly = false } }[0..0],
@@ -1213,10 +1465,15 @@ fn write_signature(a: Allocator, ts: TypeStore, sig_id: SignatureId, arrow_style
         a.push(&out, '>')
     }
     a.push(&out, '(')
+    // The this parameter first (this: Counter, x: number).
+    if (sig.this_type != TYPE_ID_NONE) {
+        a.append_str(&out, "this: ")
+        write_type_in(a, ts, sig.this_type, infer, &out)
+    }
     const params = ts.params_of(sig.params)
     var i: i64 = 0
     while (i < @len(params)) {
-        if (i > 0) {
+        if (i > 0 or sig.this_type != TYPE_ID_NONE) {
             a.append_str(&out, ", ")
         }
         const p = params[i]
@@ -1364,7 +1621,9 @@ fn write_type_in(a: Allocator, ts: TypeStore, id: TypeId, infer: []TypeId, inout
             const obj = ts.objects[ts.data_idx(id)]
             if (@len(obj.name) != 0) {
                 a.append_str(&out, obj.name)
-                const targs = ts.type_ids_of(obj.type_args)
+                // A generic declaration itself is written with its type
+                // parameters (C<T>), as Go's self-reference is.
+                const targs = if (obj.type_args.len == 0) ts.type_ids_of(obj.type_params) else ts.type_ids_of(obj.type_args)
                 if (@len(targs) > 0) {
                     a.push(&out, '<')
                     var i: i64 = 0
@@ -1438,10 +1697,30 @@ fn write_type_in(a: Allocator, ts: TypeStore, id: TypeId, infer: []TypeId, inout
                 if (!first) { a.push(&out, ' ') }
                 first = false
                 const p = props[i]
+                // A member declared as a method is written as one: each of
+                // its signatures, name(params): ret (an optional one's type
+                // without its undefined).
+                const mt = if (p.is_method) method_object_of(ts, p.type_id) else TYPE_ID_NONE
+                if (mt != TYPE_ID_NONE) {
+                    const msigs = ts.sig_ids_of(ts.objects[ts.data_idx(mt)].call_sigs)
+                    var mi: i64 = 0
+                    while (mi < @len(msigs)) {
+                        if (mi > 0) { a.push(&out, ' ') }
+                        append_member_name(a, &out, p.name)
+                        if (p.is_optional) {
+                            a.push(&out, '?')
+                        }
+                        write_signature(a, ts, msigs[mi], false, infer, &out)
+                        a.push(&out, ';')
+                        mi = mi + 1
+                    }
+                    i = i + 1
+                    continue
+                }
                 if (p.is_readonly) {
                     a.append_str(&out, "readonly ")
                 }
-                a.append_str(&out, p.name)
+                append_member_name(a, &out, p.name)
                 if (p.is_optional) {
                     a.push(&out, '?')
                 }
@@ -1569,4 +1848,153 @@ fn type_to_string(a: Allocator, ts: TypeStore, id: TypeId) Buf(u8) {
     var out: Buf(u8) = .empty
     write_type(a, ts, id, &out)
     return out
+}
+
+// id, or its replacement when it is one of from.
+fn replaced_type(from: []TypeId, to: []TypeId, id: TypeId) TypeId {
+    var i: i64 = 0
+    while (i < @len(from)) {
+        if (from[i] == id) {
+            return to[i]
+        }
+        i = i + 1
+    }
+    return id
+}
+
+// The function type of a method member's type t (t, or its member other
+// than undefined), or TYPE_ID_NONE.
+fn method_object_of(ts: TypeStore, t: TypeId) TypeId {
+    if (t == TYPE_ID_NONE) {
+        return TYPE_ID_NONE
+    }
+    if (ts.kind(t) == TYPE_KIND_UNION) {
+        var found = TYPE_ID_NONE
+        for (ts.union_or_intersection_types(t)) |m| {
+            if (!tf.type_flags_has(ts.flags(m), tf.TYPE_FLAGS_UNDEFINED)) {
+                if (found != TYPE_ID_NONE) {
+                    return TYPE_ID_NONE
+                }
+                found = m
+            }
+        }
+        return method_object_of(ts, found)
+    }
+    if (ts.kind(t) != TYPE_KIND_OBJECT or ts.alias(t) != 0) {
+        return TYPE_ID_NONE
+    }
+    const obj = ts.objects[ts.data_idx(t)]
+    if (@len(obj.name) != 0 or obj.props.len != 0 or obj.construct_sigs.len != 0 or obj.index_infos.len != 0 or obj.call_sigs.len == 0) {
+        return TYPE_ID_NONE
+    }
+    return t
+}
+
+// A member's name as written: an identifier or a number as it is, another
+// name quoted (double quotes, single when it holds a double quote).
+fn append_member_name(a: Allocator, inout out: Buf(u8), name: str) void {
+    if (is_plain_member_name(a, name)) {
+        a.append_str(&out, name)
+        return
+    }
+    var has_double = false
+    for (name) |c| {
+        if (c == '"') {
+            has_double = true
+        }
+    }
+    const q: u8 = if (has_double) '\'' else '"'
+    a.push(&out, q)
+    // escapeString: control characters, the quote and the backslash, and
+    // the line and paragraph separators and next line.
+    var i: i64 = 0
+    while (i < @len(name)) {
+        const c = name[i]
+        i = i + 1
+        if (c == q or c == '\\') {
+            a.push(&out, '\\')
+            a.push(&out, c)
+        } else if (c == '\n') {
+            a.append_str(&out, "\\n")
+        } else if (c == '\t') {
+            a.append_str(&out, "\\t")
+        } else if (c == '\r') {
+            a.append_str(&out, "\\r")
+        } else if (c == 8) {
+            a.append_str(&out, "\\b")
+        } else if (c == 11) {
+            a.append_str(&out, "\\v")
+        } else if (c == 12) {
+            a.append_str(&out, "\\f")
+        } else if (c == 0) {
+            a.append_str(&out, "\\0")
+        } else if (c < 32) {
+            a.append_str(&out, "\\u00")
+            a.push(&out, hex_digit(c >> 4))
+            a.push(&out, hex_digit(c & 15))
+        } else if (c == 0xE2 and i + 1 < @len(name) and name[i] == 0x80 and (name[i + 1] == 0xA8 or name[i + 1] == 0xA9)) {
+            a.append_str(&out, if (name[i + 1] == 0xA8) "\\u2028" else "\\u2029")
+            i = i + 2
+        } else if (c == 0xC2 and i < @len(name) and name[i] == 0x85) {
+            a.append_str(&out, "\\u0085")
+            i = i + 1
+        } else {
+            a.push(&out, c)
+        }
+    }
+    a.push(&out, q)
+}
+
+fn hex_digit(v: u8) u8 {
+    return if (v < 10) '0' + v else 'a' + v - 10
+}
+
+// A member name written without quotes: identifier text (Unicode-aware,
+// isIdentifierText) or a canonical non-negative number (1.5, 1e+21).
+fn is_plain_member_name(a: Allocator, name: str) bool {
+    if (@len(name) == 0) {
+        return false
+    }
+    if ((name[0] >= '0' and name[0] <= '9') or name[0] == '.') {
+        const n = jsnum_str.from_string(a, name)
+        if (@as(f64, n) != @as(f64, n) or @as(f64, n) < 0.0) {
+            return false
+        }
+        const back = jsnum_str.to_string(a, n)
+        defer a.free(back)
+        return back[0..] == name
+    }
+    var i: i64 = 0
+    var first = true
+    while (i < @len(name)) {
+        const d = su_util.decode_rune(name[i..])
+        if (d.size == 0) {
+            return false
+        }
+        if (first) {
+            if (!scan_tokens.is_identifier_start(d.r)) {
+                return false
+            }
+        } else if (!scan_tokens.is_identifier_part(d.r)) {
+            return false
+        }
+        first = false
+        i = i + d.size
+    }
+    return true
+}
+
+// A member name for a message: as written when its declaration is a
+// string literal (symbolToString), else quoted as in a type when it must be.
+fn member_name_for_display(a: Allocator, name: str, written: str) str {
+    if (@len(written) != 0) {
+        return written
+    }
+    if (is_plain_member_name(a, name)) {
+        return name
+    }
+    var out: Buf(u8) = .empty
+    defer a.free(out)
+    append_member_name(a, &out, name)
+    return a.leak(out)
 }

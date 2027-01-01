@@ -16,3 +16,441 @@ file /use/a.ts
 file /async/a.ts
   semantic TS2322 /async/a.ts(70,76): Type 'number' is not assignable to type 'void'.
   semantic TS2322 /async/a.ts(213,214): Type 'number' is not assignable to type 'string'.
+=== /overload/tsconfig.json
+file /overload/a.ts
+  semantic TS2769 /overload/a.ts(80,84): No overload matches this call.
+  semantic TS2322 /overload/a.ts(93,94): Type 'number' is not assignable to type 'boolean'.
+  semantic TS2769 /overload/a.ts(126,127): No overload matches this call.
+=== /recursive/tsconfig.json
+file /recursive/a.ts
+  semantic TS2322 /recursive/a.ts(132,135): Type '{ a: (number | undefined)[]; }' is not assignable to type 'Json'.
+  semantic TS2322 /recursive/a.ts(266,271): Type 'string' is not assignable to type 'number'.
+  semantic TS2322 /recursive/a.ts(378,379): Type 'number' is not assignable to type 'string'.
+=== /elaborate/tsconfig.json
+file /elaborate/a.ts
+  semantic TS2322 /elaborate/a.ts(27,28): Type 'string' is not assignable to type 'number'.
+  semantic TS2322 /elaborate/a.ts(76,77): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /elaborate/a.ts(111,114): Type 'string' is not assignable to type 'number'.
+  semantic TS2322 /elaborate/a.ts(153,154): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /elaborate/a.ts(256,257): Type 'string' is not assignable to type 'number'.
+  semantic TS2322 /elaborate/a.ts(310,311): Type 'string' is not assignable to type 'number'.
+  semantic TS2322 /elaborate/a.ts(352,355): Type 'string' is not assignable to type 'number'.
+  semantic TS2322 /elaborate/a.ts(406,408): Type '() => number' is not assignable to type 'number'.
+  semantic TS2322 /elaborate/a.ts(449,450): Type 'string' is not assignable to type 'number'.
+  semantic TS2322 /elaborate/a.ts(498,499): Type 'string' is not assignable to type 'number'.
+  semantic TS2322 /elaborate/a.ts(555,557): Type 'string' is not assignable to type 'number'.
+  semantic TS2322 /elaborate/a.ts(633,634): Type 'string' is not assignable to type 'number'.
+  semantic TS2322 /elaborate/a.ts(672,673): Type 'string' is not assignable to type 'number'.
+=== /recursive2/tsconfig.json
+file /recursive2/a.ts
+  semantic TS2322 /recursive2/a.ts(116,121): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /recursive2/a.ts(231,232): Type 'string' is not assignable to type 'number'.
+  semantic TS2322 /recursive2/a.ts(511,512): Type 'string' is not assignable to type 'number'.
+  semantic TS2322 /recursive2/a.ts(590,591): Type 'number' is not assignable to type 'Nested'.
+=== /review42/tsconfig.json
+file /review42/a.ts
+  semantic TS2322 /review42/a.ts(232,237): Type 'number' is not assignable to type 'string'.
+  semantic TS2558 /review42/a.ts(425,432): Expected 0 type arguments, but got 1.
+  semantic TS2345 /review42/a.ts(490,491): Argument of type 'number' is not assignable to parameter of type 'string'.
+  semantic TS2322 /review42/a.ts(538,540): Type 'AA' is not assignable to type 'string'.
+  semantic TS2322 /review42/a.ts(599,601): Type 'TT' is not assignable to type 'string'.
+=== /review42b/tsconfig.json
+file /review42b/a.ts
+  semantic TS2456 /review42b/a.ts(5,7): Type alias 'C1' circularly references itself.
+  semantic TS2322 /review42b/a.ts(442,446): Type 'number' is not assignable to type 'string'.
+  semantic TS2344 /review42b/a.ts(509,515): Type 'number' does not satisfy the constraint 'string'.
+  semantic TS2322 /review42b/a.ts(616,620): Type 'number' is not assignable to type 'string'.
+=== /review42c/tsconfig.json
+file /review42c/a.ts
+  semantic TS2314 /review42c/a.ts(17,34): Generic type 'T' requires 1 type argument(s).
+  semantic TS2314 /review42c/a.ts(59,69): Generic type 'T2' requires 2 type argument(s).
+  semantic TS2314 /review42c/a.ts(135,137): Generic type 'T4' requires 1 type argument(s).
+=== /review42d/tsconfig.json
+file /review42d/a.ts
+  semantic TS2322 /review42d/a.ts(136,141): Type 'string' is not assignable to type 'number'.
+  semantic TS2322 /review42d/a.ts(248,253): Type 'number' is not assignable to type 'string'.
+  semantic TS2769 /review42d/a.ts(461,462): No overload matches this call.
+  semantic TS2344 /review42d/a.ts(574,580): Type 'number' does not satisfy the constraint 'boolean'.
+  semantic TS2344 /review42d/a.ts(637,643): Type 'number' does not satisfy the constraint 'string'.
+=== /review42e/tsconfig.json
+file /review42e/a.ts
+  semantic TS2769 /review42e/a.ts(195,196): No overload matches this call.
+  semantic TS2769 /review42e/a.ts(205,206): No overload matches this call.
+  semantic TS2345 /review42e/a.ts(267,268): Argument of type 'number' is not assignable to parameter of type 'string'.
+  semantic TS2554 /review42e/a.ts(281,296): Expected 1 arguments, but got 2.
+=== /review42f/tsconfig.json
+file /review42f/a.ts
+  semantic TS2322 /review42f/a.ts(199,204): Type 'string' is not assignable to type 'number'.
+  semantic TS2322 /review42f/a.ts(364,367): Type 'string' is not assignable to type 'RU<number>'.
+  semantic TS2344 /review42f/a.ts(477,483): Type 'number' does not satisfy the constraint 'boolean'.
+=== /recursive3/tsconfig.json
+file /recursive3/a.ts
+  semantic TS2322 /recursive3/a.ts(137,141): Type 'number[][]' is not assignable to type 'string'.
+  semantic TS2322 /recursive3/a.ts(221,225): Type 'string' is not assignable to type 'number[]'.
+  semantic TS2322 /recursive3/a.ts(393,397): Type 'string' is not assignable to type 'number'.
+  semantic TS2344 /recursive3/a.ts(519,532): Type '["a", "b"][D]' does not satisfy the constraint 'number'.
+  semantic TS2322 /recursive3/a.ts(708,715): Type 'number[]' is not assignable to type 'string[]'.
+=== /thisparam/tsconfig.json
+file /thisparam/a.ts
+  semantic TS2684 /thisparam/a.ts(197,198): The 'this' context of type 'Other' is not assignable to method's 'this' of type 'Counter'.
+  semantic TS2322 /thisparam/a.ts(369,371): Type 'string' is not assignable to type 'number'.
+  semantic TS2684 /thisparam/a.ts(449,456): The 'this' context of type 'void' is not assignable to method's 'this' of type 'Counter'.
+=== /thisparam2/tsconfig.json
+file /thisparam2/b.ts
+file /thisparam2/c.ts
+file /thisparam2/a.ts
+  semantic TS2684 /thisparam2/a.ts(264,266): The 'this' context of type 'Other' is not assignable to method's 'this' of type 'Counter'.
+  semantic TS2322 /thisparam2/a.ts(709,717): Type 'string' is not assignable to type '"a"'.
+  semantic TS2322 /thisparam2/a.ts(857,863): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /thisparam2/a.ts(945,947): Type '(this: Counter, x: number) => void' is not assignable to type 'null'.
+=== /variance/tsconfig.json
+file /variance/a.ts
+  semantic TS2322 /variance/a.ts(399,401): Type 'string' is not assignable to type '"a"'.
+  semantic TS2345 /variance/a.ts(418,420): Argument of type 'Both<"a">' is not assignable to parameter of type 'Both<string>'.
+=== /interfaces/tsconfig.json
+file /interfaces/a.ts
+  semantic TS2322 /interfaces/a.ts(94,96): Type 'string' is not assignable to type 'number'.
+  semantic TS2322 /interfaces/a.ts(197,199): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /interfaces/a.ts(311,313): Type 'number[]' is not assignable to type 'string'.
+  semantic TS2322 /interfaces/a.ts(379,381): Type 'Promise<string>' is not assignable to type 'null'.
+  semantic TS2322 /interfaces/a.ts(594,596): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /interfaces/a.ts(706,708): Type 'number' is not assignable to type 'string'.
+  semantic TS2314 /interfaces/a.ts(749,752): Generic type 'Bad<T>' requires 1 type argument(s).
+  semantic TS2322 /interfaces/a.ts(820,823): Type 'string' is not assignable to type 'number'.
+=== /interfaces2/tsconfig.json
+file /interfaces2/a.ts
+  semantic TS2322 /interfaces2/a.ts(146,149): Type 'number' is not assignable to type 'string'.
+  semantic TS2344 /interfaces2/a.ts(383,396): Type '{ value: A2; }' does not satisfy the constraint '{ value: { n: string; }; }'.
+=== /interfaces3/tsconfig.json
+file /interfaces3/a.ts
+  semantic TS2310 /interfaces3/a.ts(21,23): Type 'CA' recursively references itself as a base type.
+  semantic TS2310 /interfaces3/a.ts(48,50): Type 'CB' recursively references itself as a base type.
+  semantic TS2310 /interfaces3/a.ts(99,101): Type 'C2' recursively references itself as a base type.
+=== /thistypes/tsconfig.json
+file /thistypes/a.ts
+  semantic TS2322 /thistypes/a.ts(135,137): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /thistypes/a.ts(167,169): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /thistypes/a.ts(295,297): Type 'string' is not assignable to type 'number'.
+  semantic TS2322 /thistypes/a.ts(423,425): Type 'Map<string, number>' is not assignable to type 'string'.
+  semantic TS2322 /thistypes/a.ts(602,604): Type 'string' is not assignable to type 'number'.
+  semantic TS2322 /thistypes/a.ts(716,718): Type 'string' is not assignable to type 'number'.
+=== /thistypes2/tsconfig.json
+file /thistypes2/a.ts
+  semantic TS2322 /thistypes2/a.ts(522,528): Type 'C' is not assignable to type 'this'.
+  semantic TS2322 /thistypes2/a.ts(560,561): Type 'this' is not assignable to type 'string'.
+  semantic TS2540 /thistypes2/a.ts(646,647): Cannot assign to 'n' because it is a read-only property.
+=== /thistypes3/tsconfig.json
+file /thistypes3/a.ts
+=== /thistypes4/tsconfig.json
+file /thistypes4/a.ts
+  semantic TS2322 /thistypes4/a.ts(106,109): Type 'IC2 & IN2' is not assignable to type '{ next: { self: IC2 & IN2; }; n: number; }'.
+  semantic TS2322 /thistypes4/a.ts(438,441): Type 'this' is not assignable to type 'number'.
+  semantic TS2339 /thistypes4/a.ts(630,631): Property 'n' does not exist on type 'DBase'.
+=== /thistypes5/tsconfig.json
+file /thistypes5/a.ts
+  semantic TS2339 /thistypes5/a.ts(38,42): Property 'nope' does not exist on type 'GC<T>'.
+  semantic TS2339 /thistypes5/a.ts(93,98): Property 'nope2' does not exist on type 'GP<T>'.
+  semantic TS2322 /thistypes5/a.ts(240,242): Type 'number' is not assignable to type 'string'.
+=== /thistypes6/tsconfig.json
+file /thistypes6/a.ts
+  semantic TS2322 /thistypes6/a.ts(115,117): Type 'number' is not assignable to type 'string'.
+=== /missingprops/tsconfig.json
+file /missingprops/a.ts
+  semantic TS2741 /missingprops/a.ts(91,93): Property 'y' is missing in type 'Q' but required in type 'P'.
+  semantic TS2741 /missingprops/a.ts(130,131): Property 'y' is missing in type 'Q' but required in type 'P'.
+  semantic TS2741 /missingprops/a.ts(154,160): Property 'y' is missing in type 'Q' but required in type 'P'.
+  semantic TS2741 /missingprops/a.ts(172,174): Property 'y' is missing in type '{ x: number; }' but required in type 'P'.
+  semantic TS2741 /missingprops/a.ts(217,222): Property 'y' is missing in type '{ x: number; }' but required in type 'P'.
+  semantic TS2322 /missingprops/a.ts(274,276): Type '{ inner: Q; }' is not assignable to type '{ inner: P; }'.
+  semantic TS2739 /missingprops/a.ts(387,389): Type '{ a: number; }' is missing the following properties from type 'Big': b, c, d, e, f
+  semantic TS2739 /missingprops/a.ts(413,415): Type '{ a: number; b: number; c: number; }' is missing the following properties from type 'Big': d, e, f
+  semantic TS2741 /missingprops/a.ts(492,494): Property 'x' is missing in type '{}' but required in type 'Opt'.
+  semantic TS2322 /missingprops/a.ts(512,514): Type 'Q' is not assignable to type 'string | P'.
+  semantic TS2741 /missingprops/a.ts(557,559): Property 'k' is missing in type '{}' but required in type 'K'.
+  semantic TS2741 /missingprops/a.ts(587,588): Property 'y' is missing in type 'Q' but required in type 'P'.
+  semantic TS2322 /missingprops/a.ts(597,600): Type 'number' is not assignable to type 'P'.
+  semantic TS2739 /missingprops/a.ts(615,618): Type 'number[]' is missing the following properties from type 'P': x, y
+  semantic TS2740 /missingprops/a.ts(700,702): Type '{}' is missing the following properties from type 'Seven': a, b, c, d, and 3 more.
+  semantic TS2322 /missingprops/a.ts(722,725): Type 'number[]' is not assignable to type '[number, number]'.
+  semantic TS2322 /missingprops/a.ts(817,820): Type '() => void' is not assignable to type 'WithFn'.
+  semantic TS2741 /missingprops/a.ts(884,887): Property 'y' is missing in type 'Q & { z: string; }' but required in type 'P'.
+  semantic TS2741 /missingprops/a.ts(903,906): Property 'b' is missing in type '{ a: 1; }' but required in type '{ a: 1; b: 2; }'.
+=== /missingprops2/tsconfig.json
+file /missingprops2/a.ts
+  semantic TS2739 /missingprops2/a.ts(52,55): Type '{ [key: string]: number; }' is missing the following properties from type '{ x: number; y: number; }': x, y
+  semantic TS2741 /missingprops2/a.ts(95,98): Property 'x' is missing in type '{ [key: string]: number; }' but required in type '{ x: number; }'.
+  semantic TS2741 /missingprops2/a.ts(190,193): Property 'x' is missing in type '{ [key: string]: number; } & { z: string; }' but required in type '{ x: number; z: string; }'.
+  semantic TS2741 /missingprops2/a.ts(264,267): Property 'foo' is missing in type 'string[]' but required in type '{ length: number; push(...x: string[]): number; foo: number; }'.
+=== /missingprops3/tsconfig.json
+file /missingprops3/a.ts
+  semantic TS2741 /missingprops3/a.ts(35,37): Property 'tag' is missing in type '[number]' but required in type '{ 0: number; tag: string; }'.
+  semantic TS2322 /missingprops3/a.ts(79,81): Type '[number]' is not assignable to type '{ a: number; b: number; }'.
+  semantic TS2741 /missingprops3/a.ts(209,211): Property 'h' is missing in type '{ f: (x: number) => string; g: number; }' but required in type '{ f: (x: number) => string; g: number; h: string; }'.
+  semantic TS2741 /missingprops3/a.ts(297,299): Property 'k' is missing in type '{ n: number; }' but required in type '{ n: number; m?(): void; k: string; }'.
+=== /missingprops4/tsconfig.json
+file /missingprops4/a.ts
+  semantic TS2741 /missingprops4/a.ts(28,30): Property '"a-b"' is missing in type '{}' but required in type '{ "a-b": number; }'.
+  semantic TS2739 /missingprops4/a.ts(62,64): Type '{}' is missing the following properties from type '{ "it's": number; 'x"y': string; }': "it's", 'x"y'
+  semantic TS2322 /missingprops4/a.ts(174,176): Type '[number]' is not assignable to type '{ 0: string; }'.
+=== /missingprops5/tsconfig.json
+file /missingprops5/a.ts
+  semantic TS2741 /missingprops5/a.ts(28,30): Property '"a\nb"' is missing in type '{}' but required in type '{ "a\nb": number; }'.
+  semantic TS2739 /missingprops5/a.ts(63,65): Type '{}' is missing the following properties from type '{ "t\tb": number; "c\\d": number; }': "t\tb", "c\\d"
+=== /missingprops6/tsconfig.json
+file /missingprops6/a.ts
+  semantic TS2741 /missingprops6/a.ts(28,30): Property '"a\u2028b"' is missing in type '{}' but required in type '{ "a\u2028b": number; }'.
+  semantic TS2741 /missingprops6/a.ts(67,69): Property '"a\u2029b"' is missing in type '{}' but required in type '{ "a\u2029b": number; }'.
+  semantic TS2741 /missingprops6/a.ts(106,108): Property '"a\u0085b"' is missing in type '{}' but required in type '{ "a\u0085b": number; }'.
+  semantic TS2741 /missingprops6/a.ts(145,147): Property '"caf\u00e9"' is missing in type '{}' but required in type '{ café: number; }'.
+=== /missingprops7/tsconfig.json
+file /missingprops7/a.ts
+  semantic TS2741 /missingprops7/a.ts(28,30): Property '1.5' is missing in type '{}' but required in type '{ 1.5: number; }'.
+  semantic TS2739 /missingprops7/a.ts(60,62): Type '{}' is missing the following properties from type '{ 1e+21: number; 0.5: string; }': 1e+21, 0.5
+  semantic TS2741 /missingprops7/a.ts(107,109): Property '"-1"' is missing in type '{}' but required in type '{ "-1": number; }'.
+  semantic TS2322 /missingprops7/a.ts(181,184): Type '[number, ...string[]]' is not assignable to type '{ 0: number; 1: string; tag: string; }'.
+  semantic TS2741 /missingprops7/a.ts(275,278): Property 'tag' is missing in type '[number] & { z: 1; }' but required in type '{ 0: number; z: 1; tag: string; }'.
+=== /missingprops8/tsconfig.json
+file /missingprops8/a.ts
+  semantic TS2741 /missingprops8/a.ts(138,139): Property '""' is missing in type '{}' but required in type '{ "": number; }'.
+  semantic TS2741 /missingprops8/a.ts(188,190): Property '""' is missing in type '{}' but required in type 'E'.
+  semantic TS2741 /missingprops8/a.ts(233,234): Property '""' is missing in type '{}' but required in type 'I'.
+=== /missingprops9/tsconfig.json
+file /missingprops9/a.ts
+  semantic TS2304 /missingprops9/a.ts(32,39): Cannot find name 'Missing'.
+  semantic TS2304 /missingprops9/a.ts(57,64): Cannot find name 'Missing'.
+  semantic TS2304 /missingprops9/a.ts(67,74): Cannot find name 'Missing'.
+  semantic TS2322 /missingprops9/a.ts(365,366): Type '() => string' is not assignable to type '() => number'.
+  semantic TS2739 /missingprops9/a.ts(393,395): Type '{}' is missing the following properties from type '{ m(): number; k: number; }': m, k
+=== /missingprops10/tsconfig.json
+file /missingprops10/a.ts
+  semantic TS2322 /missingprops10/a.ts(36,37): Type '() => Promise<number>' is not assignable to type '() => number'.
+  semantic TS2322 /missingprops10/a.ts(166,167): Type 'Promise<number>' is not assignable to type 'number'.
+  semantic TS2322 /missingprops10/a.ts(245,247): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /missingprops10/a.ts(317,320): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /missingprops10/a.ts(477,480): Type '(x: string) => void' is not assignable to type '(x: string | number) => void'.
+=== /missingprops11/tsconfig.json
+file /missingprops11/a.ts
+  semantic TS2322 /missingprops11/a.ts(6,9): Type '() => AsyncGenerator<never, void, unknown>' is not assignable to type '() => Promise<void>'.
+  semantic TS2322 /missingprops11/a.ts(160,164): Type 'Promise<number>' is not assignable to type 'Promise<PromiseLike<number>>'.
+  semantic TS2322 /missingprops11/a.ts(382,384): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /missingprops11/a.ts(613,615): Type 'Generator<"a" | 1, boolean, unknown>' is not assignable to type 'Generator<number, boolean, unknown>'.
+=== /missingprops12/tsconfig.json
+file /missingprops12/a.ts
+  semantic TS2304 /missingprops12/a.ts(77,88): Cannot find name 'missingName'.
+  semantic TS2322 /missingprops12/a.ts(114,115): Type 'number' is not assignable to type 'string'.
+=== /missingprops13/tsconfig.json
+file /missingprops13/a.ts
+  semantic TS2322 /missingprops13/a.ts(276,282): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /missingprops13/a.ts(423,426): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /missingprops13/a.ts(526,529): Type 'Generator<string, void, unknown>' is not assignable to type 'Generator<number, void, unknown>'.
+  semantic TS2322 /missingprops13/a.ts(764,768): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /missingprops13/a.ts(876,881): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /missingprops13/a.ts(925,926): Type 'number' is not assignable to type 'string'.
+=== /missingprops14/tsconfig.json
+file /missingprops14/a.ts
+  semantic TS2322 /missingprops14/a.ts(213,219): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /missingprops14/a.ts(390,396): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /missingprops14/a.ts(741,746): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /missingprops14/a.ts(833,838): Type 'number' is not assignable to type 'string'.
+=== /missingprops15/tsconfig.json
+file /missingprops15/a.ts
+  semantic TS2322 /missingprops15/a.ts(194,200): Type 'string' is not assignable to type 'number'.
+  semantic TS2322 /missingprops15/a.ts(325,329): Type 'Generator<number, void, unknown>' is not assignable to type 'Generator<string, void, unknown>'.
+  semantic TS2322 /missingprops15/a.ts(470,475): Type 'AsyncGenerator<number, void, unknown>' is not assignable to type 'AsyncGenerator<string, void, unknown>'.
+=== /missingprops16/tsconfig.json
+file /missingprops16/a.ts
+  semantic TS2322 /missingprops16/a.ts(264,267): Type 'Generator<number, void, any>' is not assignable to type 'Generator<string, void, unknown>'.
+  semantic TS2322 /missingprops16/a.ts(357,360): Type 'Generator<number, void, any>' is not assignable to type 'Generator<string, void, unknown>'.
+  semantic TS2322 /missingprops16/a.ts(449,452): Type 'Generator<number, void, unknown>' is not assignable to type 'Generator<string, void, unknown>'.
+  semantic TS2322 /missingprops16/a.ts(541,544): Type 'Generator<[string, number], void, unknown>' is not assignable to type 'Generator<string, void, unknown>'.
+  semantic TS2322 /missingprops16/a.ts(632,635): Type 'Generator<string, void, unknown>' is not assignable to type 'Generator<number, void, unknown>'.
+  semantic TS2322 /missingprops16/a.ts(731,734): Type 'AsyncGenerator<number, void, any>' is not assignable to type 'AsyncGenerator<string, void, unknown>'.
+  semantic TS2322 /missingprops16/a.ts(834,837): Type 'AsyncGenerator<number, void, any>' is not assignable to type 'AsyncGenerator<string, void, unknown>'.
+=== /missingprops17/tsconfig.json
+file /missingprops17/a.ts
+  semantic TS2322 /missingprops17/a.ts(128,133): Type 'string' is not assignable to type 'number'.
+  semantic TS2322 /missingprops17/a.ts(190,196): Type 'string' is not assignable to type 'number'.
+=== /missingprops18/tsconfig.json
+file /missingprops18/a.ts
+  semantic TS2322 /missingprops18/a.ts(145,150): Type 'number' is not assignable to type 'string'.
+=== /missingprops19/tsconfig.json
+file /missingprops19/a.ts
+  semantic TS2322 /missingprops19/a.ts(99,104): Type 'Generator<string | number, void, any>' is not assignable to type 'Generator<number, void, unknown>'.
+  semantic TS2322 /missingprops19/a.ts(203,208): Type 'Generator<number, void, unknown>' is not assignable to type 'Generator<string, void, unknown>'.
+  semantic TS2322 /missingprops19/a.ts(330,335): Type 'Generator<[string, number], void, unknown>' is not assignable to type 'Generator<string, void, unknown>'.
+=== /ctxreturn/tsconfig.json
+file /ctxreturn/a.ts
+  semantic TS2322 /ctxreturn/a.ts(247,250): Type '"b"' is not assignable to type '"a"'.
+  semantic TS2322 /ctxreturn/a.ts(345,348): Type '"a" | "b"' is not assignable to type '"a"'.
+  semantic TS2322 /ctxreturn/a.ts(427,430): Type '1 | 2' is not assignable to type '1'.
+  semantic TS2322 /ctxreturn/a.ts(470,473): Type 'string' is not assignable to type '"a"'.
+=== /ctxreturn2/tsconfig.json
+file /ctxreturn2/a.ts
+  semantic TS2322 /ctxreturn2/a.ts(59,62): Type 'string' is not assignable to type '"a"'.
+  semantic TS2313 /ctxreturn2/a.ts(120,121): Type parameter 'T' has a circular constraint.
+  semantic TS2313 /ctxreturn2/a.ts(133,134): Type parameter 'U' has a circular constraint.
+  semantic TS2322 /ctxreturn2/a.ts(169,172): Type 'string' is not assignable to type 'T'.
+  semantic TS2322 /ctxreturn2/a.ts(292,295): Type 'string' is not assignable to type '"a" | "b"'.
+=== /ctxreturn3/tsconfig.json
+file /ctxreturn3/a.ts
+  semantic TS2313 /ctxreturn3/a.ts(25,35): Type parameter 'T' has a circular constraint.
+  semantic TS2322 /ctxreturn3/a.ts(70,73): Type 'string' is not assignable to type 'T'.
+  semantic TS2313 /ctxreturn3/a.ts(99,109): Type parameter 'T' has a circular constraint.
+  semantic TS2322 /ctxreturn3/a.ts(121,122): Type 'string' is not assignable to type 'T'.
+  semantic TS2322 /ctxreturn3/a.ts(203,206): Type 'string' is not assignable to type 'T'.
+  semantic TS2322 /ctxreturn3/a.ts(254,257): Type 'string' is not assignable to type 'T'.
+=== /ctxreturn4/tsconfig.json
+file /ctxreturn4/a.ts
+  semantic TS2322 /ctxreturn4/a.ts(32,33): Type '() => "a" | undefined' is not assignable to type '() => "a"'.
+  semantic TS2322 /ctxreturn4/a.ts(83,84): Type '() => "a" | undefined' is not assignable to type '() => "a"'.
+  semantic TS2322 /ctxreturn4/a.ts(250,252): Type 'number | undefined' is not assignable to type 'number'.
+  semantic TS2322 /ctxreturn4/a.ts(320,322): Type 'number | undefined' is not assignable to type 'number'.
+  semantic TS2322 /ctxreturn4/a.ts(373,375): Type 'void' is not assignable to type 'undefined'.
+=== /declreturn/tsconfig.json
+file /declreturn/a.ts
+  semantic TS2322 /declreturn/a.ts(60,63): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /declreturn/a.ts(196,199): Type '"a" | "b"' is not assignable to type '"a"'.
+  semantic TS2322 /declreturn/a.ts(237,240): Type 'void' is not assignable to type 'string'.
+  semantic TS2322 /declreturn/a.ts(298,301): Type 'number | undefined' is not assignable to type 'number'.
+  semantic TS2322 /declreturn/a.ts(390,393): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /declreturn/a.ts(451,454): Type 'Promise<number>' is not assignable to type 'Promise<string>'.
+  semantic TS2322 /declreturn/a.ts(514,517): Type 'Generator<number, void, unknown>' is not assignable to type 'Generator<string, void, unknown>'.
+  semantic TS2322 /declreturn/a.ts(625,628): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /declreturn/a.ts(749,752): Type 'string' is not assignable to type 'boolean'.
+  semantic TS2322 /declreturn/a.ts(855,861): Type 'number' is not assignable to type 'string'.
+=== /declreturn2/tsconfig.json
+file /declreturn2/a.ts
+  semantic TS2322 /declreturn2/a.ts(92,95): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /declreturn2/a.ts(187,191): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /declreturn2/a.ts(354,358): Type '{ na: number; }' is not assignable to type 'number'.
+=== /declreturn3/tsconfig.json
+file /declreturn3/a.ts
+  semantic TS2345 /declreturn3/a.ts(77,80): Argument of type 'number' is not assignable to parameter of type 'string'.
+  semantic TS2322 /declreturn3/a.ts(89,92): Type 'string' is not assignable to type 'number'.
+  semantic TS2322 /declreturn3/a.ts(213,217): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /declreturn3/a.ts(243,247): Type 'number' is not assignable to type 'string'.
+=== /methodreturn/tsconfig.json
+file /methodreturn/a.ts
+  semantic TS2322 /methodreturn/a.ts(332,334): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /methodreturn/a.ts(359,361): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /methodreturn/a.ts(386,388): Type 'string' is not assignable to type 'number'.
+  semantic TS2322 /methodreturn/a.ts(413,415): Type '"a" | "b"' is not assignable to type '"a"'.
+  semantic TS2322 /methodreturn/a.ts(437,439): Type 'Promise<number>' is not assignable to type 'Promise<string>'.
+  semantic TS2322 /methodreturn/a.ts(473,475): Type 'string' is not assignable to type 'boolean'.
+  semantic TS2322 /methodreturn/a.ts(591,594): Type 'number' is not assignable to type 'string'.
+=== /methodreturn2/tsconfig.json
+file /methodreturn2/a.ts
+  semantic TS2322 /methodreturn2/a.ts(40,46): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /methodreturn2/a.ts(238,243): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /methodreturn2/a.ts(272,274): Type 'number' is not assignable to type 'string'.
+=== /methodreturn3/tsconfig.json
+file /methodreturn3/a.ts
+  semantic TS2322 /methodreturn3/a.ts(129,133): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /methodreturn3/a.ts(298,302): Type 'Promise<number>' is not assignable to type 'number'.
+  semantic TS2322 /methodreturn3/a.ts(386,390): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /methodreturn3/a.ts(625,629): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /methodreturn3/a.ts(864,868): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /methodreturn3/a.ts(954,958): Type 'number' is not assignable to type 'string'.
+=== /ctxparams/tsconfig.json
+file /ctxparams/a.ts
+  semantic TS2322 /ctxparams/a.ts(54,55): Type 'boolean' is not assignable to type 'string'.
+  semantic TS2322 /ctxparams/a.ts(133,134): Type 'string' is not assignable to type 'boolean'.
+  semantic TS2322 /ctxparams/a.ts(202,203): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /ctxparams/a.ts(278,279): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /ctxparams/a.ts(347,348): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /ctxparams/a.ts(432,435): Type 'string[]' is not assignable to type 'number[]'.
+  semantic TS2322 /ctxparams/a.ts(477,478): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /ctxparams/a.ts(571,572): Type 'string' is not assignable to type 'number'.
+  semantic TS2322 /ctxparams/a.ts(646,647): Type 'number' is not assignable to type 'string'.
+=== /ctxparams2/tsconfig.json
+file /ctxparams2/a.ts
+  semantic TS2322 /ctxparams2/a.ts(58,59): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /ctxparams2/a.ts(441,444): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /ctxparams2/a.ts(665,666): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /ctxparams2/a.ts(828,829): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /ctxparams2/a.ts(934,935): Type 'string | number' is not assignable to type 'string'.
+=== /ctxparams3/tsconfig.json
+file /ctxparams3/a.ts
+  semantic TS2322 /ctxparams3/a.ts(89,90): Type 'number | undefined' is not assignable to type 'number'.
+  semantic TS2322 /ctxparams3/a.ts(257,258): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /ctxparams3/a.ts(364,365): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /ctxparams3/a.ts(522,523): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /ctxparams3/a.ts(740,743): Type 'number' is not assignable to type '"x"'.
+  semantic TS2769 /ctxparams3/a.ts(869,875): No overload matches this call.
+  semantic TS2322 /ctxparams3/a.ts(886,889): Type 'string' is not assignable to type 'number'.
+=== /ctxparams4/tsconfig.json
+file /ctxparams4/a.ts
+  semantic TS2322 /ctxparams4/a.ts(148,149): Type 'number' is not assignable to type 'string'.
+=== /tuplerest/tsconfig.json
+file /tuplerest/a.ts
+  semantic TS2554 /tuplerest/a.ts(50,51): Expected 2 arguments, but got 1.
+  semantic TS2554 /tuplerest/a.ts(79,80): Expected 2 arguments, but got 3.
+  semantic TS2554 /tuplerest/a.ts(152,153): Expected 1-2 arguments, but got 3.
+  semantic TS2322 /tuplerest/a.ts(162,164): Type '(a_0: string, a_1: number) => void' is not assignable to type '(x: string) => void'.
+  semantic TS2322 /tuplerest/a.ts(226,228): Type '(a_0: string, a_1: number) => void' is not assignable to type '(x: string, y: string) => void'.
+=== /tuplerest2/tsconfig.json
+file /tuplerest2/a.ts
+  semantic TS2322 /tuplerest2/a.ts(96,97): Type 'string' is not assignable to type 'number'.
+  semantic TS2322 /tuplerest2/a.ts(196,197): Type 'string' is not assignable to type 'number'.
+=== /tuplerest3/tsconfig.json
+file /tuplerest3/a.ts
+=== /spreadrest/tsconfig.json
+file /spreadrest/a.ts
+  semantic TS2345 /spreadrest/a.ts(92,96): Argument of type '[]' is not assignable to parameter of type '[...string[], number]'.
+  semantic TS2345 /spreadrest/a.ts(101,104): Argument of type '["s"]' is not assignable to parameter of type '[...string[], number]'.
+  semantic TS2345 /spreadrest/a.ts(110,119): Argument of type '["s", 1, 2]' is not assignable to parameter of type '[...string[], number]'.
+  semantic TS2345 /spreadrest/a.ts(247,261): Argument of type '[]' is not assignable to parameter of type '[...number[], string]'.
+  semantic TS2345 /spreadrest/a.ts(278,287): Argument of type '[1, "b", 2]' is not assignable to parameter of type '[...number[], string]'.
+=== /spreadrest2/tsconfig.json
+file /spreadrest2/a.ts
+  semantic TS2345 /spreadrest2/a.ts(79,82): Argument of type 'string' is not assignable to parameter of type 'number'.
+  semantic TS2554 /spreadrest2/a.ts(85,86): Expected 2 arguments, but got 1.
+  semantic TS2345 /spreadrest2/a.ts(294,314): Argument of type '["a", "b", (n: number) => string]' is not assignable to parameter of type '[...string[], (n: number) => number]'.
+  semantic TS2322 /spreadrest2/a.ts(429,432): Type 'number' is not assignable to type 'string'.
+=== /spreadrest3/tsconfig.json
+file /spreadrest3/a.ts
+  semantic TS2345 /spreadrest3/a.ts(178,183): Argument of type 'string | undefined' is not assignable to parameter of type 'number'.
+=== /overloadnest/tsconfig.json
+file /overloadnest/a.ts
+  semantic TS2322 /overloadnest/a.ts(196,197): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /overloadnest/a.ts(370,371): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /overloadnest/a.ts(416,419): Type 'string' is not assignable to type 'number'.
+=== /overloadnest2/tsconfig.json
+file /overloadnest2/a.ts
+  semantic TS2322 /overloadnest2/a.ts(243,244): Type 'number' is not assignable to type 'string'.
+  semantic TS2554 /overloadnest2/a.ts(261,262): Expected 1 arguments, but got 2.
+  semantic TS2344 /overloadnest2/a.ts(336,342): Type 'number' does not satisfy the constraint 'string'.
+  semantic TS2322 /overloadnest2/a.ts(357,358): Type 'number' is not assignable to type 'string'.
+=== /overloadnest3/tsconfig.json
+file /overloadnest3/a.ts
+  semantic TS2322 /overloadnest3/a.ts(195,196): Type 'number' is not assignable to type 'string'.
+  semantic TS2554 /overloadnest3/a.ts(213,214): Expected 1 arguments, but got 2.
+=== /overloadnest4/tsconfig.json
+file /overloadnest4/a.ts
+  semantic TS2322 /overloadnest4/a.ts(243,246): Type 'number' is not assignable to type 'string'.
+=== /overloadnest5/tsconfig.json
+file /overloadnest5/a.ts
+  semantic TS2322 /overloadnest5/a.ts(241,242): Type 'string' is not assignable to type 'number'.
+=== /overloadnest6/tsconfig.json
+file /overloadnest6/a.ts
+  semantic TS2322 /overloadnest6/a.ts(466,467): Type 'string' is not assignable to type 'number'.
+=== /overloadnest7/tsconfig.json
+file /overloadnest7/a.ts
+  semantic TS2304 /overloadnest7/a.ts(279,286): Cannot find name 'Missing'.
+=== /overloadnest8/tsconfig.json
+file /overloadnest8/a.ts
+  semantic TS2345 /overloadnest8/a.ts(324,325): Argument of type 'number' is not assignable to parameter of type 'string'.
+  semantic TS2322 /overloadnest8/a.ts(344,349): Type 'number' is not assignable to type 'string'.
+=== /overloadnest9/tsconfig.json
+file /overloadnest9/a.ts
+  semantic TS2345 /overloadnest9/a.ts(333,334): Argument of type 'number' is not assignable to parameter of type 'string'.
+  semantic TS2322 /overloadnest9/a.ts(353,358): Type 'number' is not assignable to type 'string'.
+=== /staticmembers/tsconfig.json
+file /staticmembers/a.ts
+  semantic TS2322 /staticmembers/a.ts(113,115): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /staticmembers/a.ts(139,141): Type 'string' is not assignable to type 'number'.
+  semantic TS2540 /staticmembers/a.ts(159,160): Cannot assign to 'r' because it is a read-only property.
+  semantic TS2339 /staticmembers/a.ts(168,175): Property 'missing' does not exist on type 'typeof C'.
+  semantic TS2322 /staticmembers/a.ts(234,237): Type 'typeof C' is not assignable to type 'number'.
+  semantic TS2322 /staticmembers/a.ts(308,310): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /staticmembers/a.ts(334,336): Type 'number' is not assignable to type 'string'.

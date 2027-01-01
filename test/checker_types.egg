@@ -92,12 +92,12 @@ fn main(a: Allocator, io: Io) void {
 
     const obj_a = ts.new_object_type(a, tf.OBJECT_FLAGS_ANONYMOUS, "",
         [_]types.TypeId{ types.TYPE_ID_NONE }[0..0], [_]types.TypeId{ types.TYPE_ID_NONE }[0..0],
-        [_]types.PropertyInfo{ types.PropertyInfo{ .name = "a", .type_id = ts.number_type, .is_optional = false, .is_readonly = false } }[0..],
+        [_]types.PropertyInfo{ types.PropertyInfo{ .name = "a", .type_id = ts.number_type, .is_optional = false, .is_readonly = false, .is_method = false, .written_name = "" } }[0..],
         [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0], [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0],
         [_]types.IndexInfo{ types.IndexInfo{ .param_name = "", .key_type = types.TYPE_ID_NONE, .value_type = types.TYPE_ID_NONE, .is_readonly = false } }[0..0])
     const obj_b = ts.new_object_type(a, tf.OBJECT_FLAGS_ANONYMOUS, "",
         [_]types.TypeId{ types.TYPE_ID_NONE }[0..0], [_]types.TypeId{ types.TYPE_ID_NONE }[0..0],
-        [_]types.PropertyInfo{ types.PropertyInfo{ .name = "b", .type_id = ts.string_type, .is_optional = false, .is_readonly = false } }[0..],
+        [_]types.PropertyInfo{ types.PropertyInfo{ .name = "b", .type_id = ts.string_type, .is_optional = false, .is_readonly = false, .is_method = false, .written_name = "" } }[0..],
         [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0], [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0],
         [_]types.IndexInfo{ types.IndexInfo{ .param_name = "", .key_type = types.TYPE_ID_NONE, .value_type = types.TYPE_ID_NONE, .is_readonly = false } }[0..0])
 
@@ -142,8 +142,8 @@ fn main(a: Allocator, io: Io) void {
     const obj_props = ts.new_object_type(a, tf.OBJECT_FLAGS_ANONYMOUS, "",
         [_]types.TypeId{ types.TYPE_ID_NONE }[0..0], [_]types.TypeId{ types.TYPE_ID_NONE }[0..0],
         [_]types.PropertyInfo{
-            types.PropertyInfo{ .name = "x", .type_id = ts.number_type, .is_optional = false, .is_readonly = true },
-            types.PropertyInfo{ .name = "y", .type_id = str_or_undef, .is_optional = true, .is_readonly = false },
+            types.PropertyInfo{ .name = "x", .type_id = ts.number_type, .is_optional = false, .is_readonly = true, .is_method = false, .written_name = "" },
+            types.PropertyInfo{ .name = "y", .type_id = str_or_undef, .is_optional = true, .is_readonly = false, .is_method = false, .written_name = "" },
         }[0..],
         [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0], [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0],
         [_]types.IndexInfo{ types.IndexInfo{ .param_name = "k", .key_type = ts.string_type, .value_type = ts.unknown_type, .is_readonly = false } }[0..])

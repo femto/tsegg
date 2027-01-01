@@ -54,6 +54,13 @@ const TYPE_ONLY_NONE: u8 = 0
 const TYPE_ONLY_IMPORT: u8 = 1
 const TYPE_ONLY_EXPORT: u8 = 2
 
+// A derived constructor's static member inherited from a base constructor.
+const StaticLink = struct {
+    base: types.TypeId
+    derived: types.TypeId
+    name: str
+}
+
 // An overload trial (begin_trial): the suppression level it records at,
 // and where its recorded diagnostics and journaled types start.
 const TrialFrame = struct {
@@ -264,6 +271,7 @@ const Checker = struct {
     method_signatures: map.HashMap(ast.NodeId, types.SignatureId) // class methods' provisional signatures, by declaration
     classes_inferred: map.HashMap(types.TypeId, bool) // infer_class_methods_early has run for the class type
     provisional_statics: map.HashMap(ast.NodeId, bool) // unannotated static properties typed by the class statement
+    static_links: Buf(StaticLink)
     class_name_text: str // the class being checked (its constructor is this in static members)
     provisional_sigs: map.HashMap(types.SignatureId, bool) // provisional method signatures and their copies
     sig_copies: Buf(SignatureCopy)
@@ -388,6 +396,7 @@ const Checker = struct {
         a.free(self.method_signatures)
         a.free(self.classes_inferred)
         a.free(self.provisional_statics)
+        a.free(self.static_links)
         a.free(self.provisional_sigs)
         a.free(self.sig_copies)
         a.free(self.sig_copy_pool)
@@ -4493,6 +4502,7 @@ const Checker = struct {
         defer a.free(static_props)
         var base_statics: Buf(types.PropertyInfo) = .empty
         defer a.free(base_statics)
+        var base_ctor = types.TYPE_ID_NONE
 
         // Inherit base class properties if `extends Base`
         const hclauses = f.node_list_nodes(cd.heritage_clauses)
@@ -4507,6 +4517,7 @@ const Checker = struct {
                         const base_t = self.lookup_type(a, f, f.identifier(ewta.expression).text)
                         const bvi = self.lookup_value(f.identifier(ewta.expression).text)
                         if (bvi >= 0 and self.ts.kind(self.values[bvi].type_id) == types.TYPE_KIND_OBJECT) {
+                            base_ctor = self.values[bvi].type_id
                             for (self.ts.props_of(self.ts.objects[self.ts.data_idx(self.values[bvi].type_id)].props)) |bsp| {
                                 a.push(&base_statics, bsp)
                             }
@@ -4732,6 +4743,21 @@ const Checker = struct {
             [_]types.SignatureId{ ctor_sig }[0..],
             [_]types.IndexInfo{ types.IndexInfo{ .param_name = "", .key_type = types.TYPE_ID_NONE, .value_type = types.TYPE_ID_NONE, .is_readonly = false } }[0..0],
         )
+        // Inherited statics follow the base's, which may still be typed by
+        // its class statement (set_static_property_type).
+        if (base_ctor != types.TYPE_ID_NONE) {
+            for (base_statics) |bsp| {
+                var own = false
+                for (self.ts.props_of(self.ts.objects[self.ts.data_idx(ctor_t)].props)) |cp| {
+                    if (cp.name == bsp.name and cp.type_id != bsp.type_id) {
+                        own = true
+                    }
+                }
+                if (!own) {
+                    a.push(&self.static_links, StaticLink{ .base = base_ctor, .derived = ctor_t, .name = bsp.name })
+                }
+            }
+        }
         self.define_value_at_scope(a, name, ctor_t, true, decl_depth)
         return instance_t
     }
@@ -7889,19 +7915,37 @@ const Checker = struct {
             return
         }
         const ctor = self.values[vi].type_id
-        const span = self.ts.objects[self.ts.data_idx(ctor)].props
         const name = literal_property_name(f, pd.name)
         const opt = pd.postfix_token != ast.NODE_ID_NONE and f.kind(pd.postfix_token) == kind_gen.KIND_QUESTION_TOKEN
         const pt = if (opt) self.add_undefined_if_strict(a, t) else t
+        self.set_ctor_member_type(a, ctor, name, pt, 0)
+        self.relater.clear_cache(a)
+    }
+
+    // Sets a constructor's static member type in place, and the derived
+    // constructors' that inherit it (static_links).
+    fn set_ctor_member_type(inout self: Checker, a: Allocator, ctor: types.TypeId, name: str, t: types.TypeId, depth: i64) void {
+        if (depth > 64) {
+            return
+        }
+        const span = self.ts.objects[self.ts.data_idx(ctor)].props
         var k: i64 = 0
         while (k < @as(i64, span.len)) {
             const idx = @as(i64, span.start) + k
             if (self.ts.prop_pool[idx].name == name) {
-                self.ts.prop_pool[idx].type_id = pt
-                self.relater.clear_cache(a)
-                return
+                self.ts.prop_pool[idx].type_id = t
             }
             k = k + 1
+        }
+        var derived: Buf(types.TypeId) = .empty
+        defer a.free(derived)
+        for (self.static_links) |l| {
+            if (l.base == ctor and l.name == name) {
+                a.push(&derived, l.derived)
+            }
+        }
+        for (derived) |d| {
+            self.set_ctor_member_type(a, d, name, t, depth + 1)
         }
     }
 
@@ -10098,6 +10142,7 @@ fn check_program(a: Allocator, f: ast.AstStore, sink symbols: sym.SymbolStore, s
         .method_signatures = map.HashMap(ast.NodeId, types.SignatureId).init(),
         .classes_inferred = map.HashMap(types.TypeId, bool).init(),
         .provisional_statics = map.HashMap(ast.NodeId, bool).init(),
+        .static_links = .empty,
         .class_name_text = "",
         .provisional_sigs = map.HashMap(types.SignatureId, bool).init(),
         .sig_copies = .empty,
@@ -10284,6 +10329,7 @@ fn check_program(a: Allocator, f: ast.AstStore, sink symbols: sym.SymbolStore, s
     a.free(c.method_signatures)
     a.free(c.classes_inferred)
     a.free(c.provisional_statics)
+    a.free(c.static_links)
     a.free(c.provisional_sigs)
     a.free(c.sig_copies)
     a.free(c.sig_copy_pool)

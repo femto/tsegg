@@ -272,6 +272,8 @@ const Checker = struct {
     classes_inferred: map.HashMap(types.TypeId, bool) // infer_class_methods_early has run for the class type
     provisional_statics: map.HashMap(ast.NodeId, bool) // unannotated static properties typed by the class statement
     static_links: Buf(StaticLink)
+    static_forbidden_tps: Buf(types.TypeId) // class type parameters a static member cannot use (TS2302)
+    stmt_class_tps: Buf(types.TypeId) // the type parameters of the class statement being checked
     class_name_text: str // the class being checked (its constructor is this in static members)
     provisional_sigs: map.HashMap(types.SignatureId, bool) // provisional method signatures and their copies
     sig_copies: Buf(SignatureCopy)
@@ -397,6 +399,8 @@ const Checker = struct {
         a.free(self.classes_inferred)
         a.free(self.provisional_statics)
         a.free(self.static_links)
+        a.free(self.static_forbidden_tps)
+        a.free(self.stmt_class_tps)
         a.free(self.provisional_sigs)
         a.free(self.sig_copies)
         a.free(self.sig_copy_pool)
@@ -4560,6 +4564,11 @@ const Checker = struct {
                 kind_gen.KIND_PROPERTY_DECLARATION => {
                     const pd = f.property_declaration(m)
                     if (te.has_any_modifier(f, pd.modifiers, mf.MODIFIER_FLAGS_STATIC)) {
+                        const saved_forbidden = @len(self.static_forbidden_tps)
+                        for (cls_tps) |ctp| {
+                            a.push(&self.static_forbidden_tps, ctp)
+                        }
+                        defer self.truncate_forbidden(a, saved_forbidden)
                         // A member of the constructor type.
                         // An unannotated initializer is provisional (any) here:
                         // the class statement types it, with this as the
@@ -4612,6 +4621,11 @@ const Checker = struct {
                 kind_gen.KIND_METHOD_DECLARATION => {
                     const md = f.method_declaration(m)
                     if (te.has_any_modifier(f, md.modifiers, mf.MODIFIER_FLAGS_STATIC)) {
+                        const saved_forbidden = @len(self.static_forbidden_tps)
+                        for (cls_tps) |ctp| {
+                            a.push(&self.static_forbidden_tps, ctp)
+                        }
+                        defer self.truncate_forbidden(a, saved_forbidden)
                         // A member of the constructor type, its return
                         // inferred as an instance method's is.
                         var sfn = types.TYPE_ID_NONE
@@ -5412,6 +5426,14 @@ const Checker = struct {
                     }
                     const found = self.lookup_type(a, f, nm)
                     if (found != types.TYPE_ID_NONE) {
+                        // A static member cannot use its class's type
+                        // parameters (checkTypeReferenceNode, TS2302).
+                        for (self.static_forbidden_tps) |ftp| {
+                            if (ftp == found) {
+                                self.error_at_node(a, f, tr.type_name, dg.STATIC_MEMBERS_CANNOT_REFERENCE_CLASS_TYPE_PARAMETERS, [_]str{ "" }[0..0])
+                                return self.ts.error_type
+                            }
+                        }
                         return self.get_type_from_generic_reference(a, f, n, nm, found, targs)
                     }
                     self.error_at_node(a, f, tr.type_name, dg.CANNOT_FIND_NAME_0, [_]str{ nm }[0..])
@@ -5839,6 +5861,7 @@ const Checker = struct {
                 // bodies and initializers (constructor(v: T)).
                 self.push_scope()
                 const stmt_cls_t = if (cd.name != ast.NODE_ID_NONE and f.kind(cd.name) == kind_gen.KIND_IDENTIFIER) self.lookup_type(a, f, f.identifier(cd.name).text) else types.TYPE_ID_NONE
+                const saved_stmt_tps = @replace(&self.stmt_class_tps, .empty)
                 if (stmt_cls_t != types.TYPE_ID_NONE and self.ts.kind(stmt_cls_t) == types.TYPE_KIND_OBJECT) {
                     var sctps: Buf(types.TypeId) = .empty
                     defer a.free(sctps)
@@ -5848,7 +5871,17 @@ const Checker = struct {
                     for (sctps) |tp| {
                         if (self.ts.kind(tp) == types.TYPE_KIND_TYPE_PARAMETER) {
                             self.define_type(a, self.ts.type_params[self.ts.data_idx(tp)].name, tp)
+                            a.push(&self.stmt_class_tps, tp)
                         }
+                    }
+                } else if (cd.name == ast.NODE_ID_NONE) {
+                    // An anonymous (default-exported) class is bound only
+                    // after this check: its type parameters are bound here.
+                    var atps: Buf(types.TypeId) = .empty
+                    defer a.free(atps)
+                    self.bind_type_parameters(a, f, cd.type_parameters, &atps)
+                    for (atps) |tp| {
+                        a.push(&self.stmt_class_tps, tp)
                     }
                 }
                 var i: i64 = 0
@@ -5858,10 +5891,11 @@ const Checker = struct {
                         kind_gen.KIND_PROPERTY_DECLARATION => {
                             const pd = f.property_declaration(m)
                             const is_static = te.has_any_modifier(f, pd.modifiers, mf.MODIFIER_FLAGS_STATIC)
+                            const forbidden_mark = @len(self.static_forbidden_tps)
                             const inst_this = self.current_this_type
                             const inst_param = self.current_this_param
                             if (is_static) {
-                                self.enter_static_this(cd)
+                                self.enter_static_this(a, cd)
                             }
                             if (pd.initializer != ast.NODE_ID_NONE and pd.type_ != ast.NODE_ID_NONE) {
                                 const target_t = self.get_type_from_type_node(a, f, pd.type_)
@@ -5875,6 +5909,7 @@ const Checker = struct {
                             }
                             self.current_this_type = inst_this
                             self.current_this_param = inst_param
+                            self.truncate_forbidden(a, forbidden_mark)
                         }
                         kind_gen.KIND_CONSTRUCTOR => {
                             const c = f.constructor_declaration(m)
@@ -5886,14 +5921,16 @@ const Checker = struct {
                             const md = f.method_declaration(m)
                             if (md.body != ast.NODE_ID_NONE and self.method_signatures.get(m) == null) {
                                 // this in a static method is the constructor.
+                                const forbidden_mark = @len(self.static_forbidden_tps)
                                 const inst_this = self.current_this_type
                                 const inst_param = self.current_this_param
                                 if (te.has_any_modifier(f, md.modifiers, mf.MODIFIER_FLAGS_STATIC)) {
-                                    self.enter_static_this(cd)
+                                    self.enter_static_this(a, cd)
                                 }
                                 _ = self.check_function_body(a, f, md.type_parameters, md.parameters, md.type_, md.body)
                                 self.current_this_type = inst_this
                                 self.current_this_param = inst_param
+                                self.truncate_forbidden(a, forbidden_mark)
                             }
                         }
                         else => {}
@@ -5902,6 +5939,8 @@ const Checker = struct {
                 }
                 self.check_class_methods(a, f, members, stmt_cls_t)
                 self.pop_scope(a)
+                const old_stmt_tps = @replace(&self.stmt_class_tps, saved_stmt_tps)
+                a.free(old_stmt_tps)
                 self.current_this_type = saved_this
                 self.current_this_param = saved_this_param
                 self.this_param_used = saved_this_used
@@ -7909,10 +7948,19 @@ const Checker = struct {
         return s == vd.symbol or s == vd.local_symbol
     }
 
+    fn truncate_forbidden(inout self: Checker, a: Allocator, n: i64) void {
+        while (@len(self.static_forbidden_tps) > n) {
+            _ = a.pop(&self.static_forbidden_tps)
+        }
+    }
+
     // this as the class's constructor (typeof C), for a static member: the
     // instance's this type parameter does not apply.
-    fn enter_static_this(inout self: Checker, cd: ast.ClassDeclarationData) void {
+    fn enter_static_this(inout self: Checker, a: Allocator, cd: ast.ClassDeclarationData) void {
         self.current_this_param = types.TYPE_ID_NONE
+        for (self.stmt_class_tps) |ctp| {
+            a.push(&self.static_forbidden_tps, ctp)
+        }
         if (cd.name == ast.NODE_ID_NONE or @len(self.class_name_text) == 0) {
             return
         }
@@ -8054,8 +8102,10 @@ const Checker = struct {
                 j = j + 1
             }
         }
-        // this in a static method is the constructor (typeof C).
+        // this in a static method is the constructor (typeof C), and the
+        // class's type parameters are not its (TS2302).
         const saved_this = self.current_this_type
+        const forbidden_mark = @len(self.static_forbidden_tps)
         if (te.has_any_modifier(f, md.modifiers, mf.MODIFIER_FLAGS_STATIC)) {
             const cls = f.parent(methods[k])
             if (cls != ast.NODE_ID_NONE and (f.kind(cls) == kind_gen.KIND_CLASS_DECLARATION)) {
@@ -8064,10 +8114,22 @@ const Checker = struct {
                 if (vi >= 0) {
                     self.current_this_type = self.values[vi].type_id
                 }
+                const ct = if (cn != ast.NODE_ID_NONE and f.kind(cn) == kind_gen.KIND_IDENTIFIER) self.lookup_type(a, f, f.identifier(cn).text) else types.TYPE_ID_NONE
+                if (ct != types.TYPE_ID_NONE and self.ts.kind(ct) == types.TYPE_KIND_OBJECT) {
+                    var ctps: Buf(types.TypeId) = .empty
+                    defer a.free(ctps)
+                    for (self.ts.type_ids_of(self.ts.objects[self.ts.data_idx(ct)].type_params)) |tp| {
+                        a.push(&ctps, tp)
+                    }
+                    for (ctps) |tp| {
+                        a.push(&self.static_forbidden_tps, tp)
+                    }
+                }
             }
         }
         const ft = self.function_expression_type(a, f, md.type_parameters, md.parameters, md.type_, md.body, true)
         self.current_this_type = saved_this
+        self.truncate_forbidden(a, forbidden_mark)
         if (self.method_signatures.get(methods[k])) |psig| {
             const new_sigs = self.object_signatures(ft, tf.SIGNATURE_KIND_CALL)
             if (@len(new_sigs) == 1) {
@@ -10161,6 +10223,8 @@ fn check_program(a: Allocator, f: ast.AstStore, sink symbols: sym.SymbolStore, s
         .classes_inferred = map.HashMap(types.TypeId, bool).init(),
         .provisional_statics = map.HashMap(ast.NodeId, bool).init(),
         .static_links = .empty,
+        .static_forbidden_tps = .empty,
+        .stmt_class_tps = .empty,
         .class_name_text = "",
         .provisional_sigs = map.HashMap(types.SignatureId, bool).init(),
         .sig_copies = .empty,
@@ -10348,6 +10412,8 @@ fn check_program(a: Allocator, f: ast.AstStore, sink symbols: sym.SymbolStore, s
     a.free(c.classes_inferred)
     a.free(c.provisional_statics)
     a.free(c.static_links)
+    a.free(c.static_forbidden_tps)
+    a.free(c.stmt_class_tps)
     a.free(c.provisional_sigs)
     a.free(c.sig_copies)
     a.free(c.sig_copy_pool)

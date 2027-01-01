@@ -5884,6 +5884,18 @@ const Checker = struct {
                         a.push(&self.stmt_class_tps, tp)
                     }
                 }
+                // A base class referenced before its declaration (TS2449).
+                for (f.node_list_nodes(cd.heritage_clauses)) |hcn| {
+                    const hc = f.heritage_clause(hcn)
+                    if (hc.token == kind_gen.KIND_EXTENDS_KEYWORD) {
+                        for (f.node_list_nodes(hc.types)) |htn| {
+                            const he = f.expression_with_type_arguments(htn).expression
+                            if (he != ast.NODE_ID_NONE and f.kind(he) == kind_gen.KIND_IDENTIFIER) {
+                                self.check_class_declared_before_use(a, f, he)
+                            }
+                        }
+                    }
+                }
                 var i: i64 = 0
                 while (i < @len(members)) {
                     const m = members[i]
@@ -5892,6 +5904,9 @@ const Checker = struct {
                             const pd = f.property_declaration(m)
                             const is_static = te.has_any_modifier(f, pd.modifiers, mf.MODIFIER_FLAGS_STATIC)
                             const forbidden_mark = @len(self.static_forbidden_tps)
+                            if (pd.initializer != ast.NODE_ID_NONE) {
+                                self.check_property_used_before_init(a, f, cd, members, i, is_static, pd.initializer)
+                            }
                             const inst_this = self.current_this_type
                             const inst_param = self.current_this_param
                             if (is_static) {
@@ -5938,6 +5953,7 @@ const Checker = struct {
                     i = i + 1
                 }
                 self.check_class_methods(a, f, members, stmt_cls_t)
+                self.check_static_side_extends(a, f, cd)
                 self.pop_scope(a)
                 const old_stmt_tps = @replace(&self.stmt_class_tps, saved_stmt_tps)
                 a.free(old_stmt_tps)
@@ -7675,6 +7691,7 @@ const Checker = struct {
                         // a global whose initializer is not typed yet
                         self.suppressed_count = self.suppressed_count + 1
                                 }
+                    self.check_class_declared_before_use(a, f, n)
                     return self.check_identifier(a, f, n, idx)
                 }
                 if (self.lookup_type(a, f, nm) != types.TYPE_ID_NONE) {
@@ -8374,6 +8391,134 @@ const Checker = struct {
 
     // The type of an identifier referencing a variable or parameter, narrowed by
     // control flow (Go: checkIdentifier).
+    // TS2729 (checkPropertyAccessibility's used-before-initialization): a
+    // property initializer reading a property of the same class, and the
+    // same staticness, that is declared after it (C.x or this.x), outside
+    // deferred functions.
+    fn check_property_used_before_init(inout self: Checker, a: Allocator, f: ast.AstStore, cd: ast.ClassDeclarationData, members: []ast.NodeId, at: i64, is_static: bool, init: ast.NodeId) void {
+        const cls_name = if (cd.name != ast.NODE_ID_NONE and f.kind(cd.name) == kind_gen.KIND_IDENTIFIER) f.identifier(cd.name).text else ""
+        var stack: Buf(ast.NodeId) = .empty
+        defer a.free(stack)
+        a.push(&stack, init)
+        while (a.pop(&stack)) |node| {
+            const k = f.kind(node)
+            if (k == kind_gen.KIND_FUNCTION_EXPRESSION or k == kind_gen.KIND_ARROW_FUNCTION or k == kind_gen.KIND_FUNCTION_DECLARATION or
+                k == kind_gen.KIND_CLASS_EXPRESSION or k == kind_gen.KIND_CLASS_DECLARATION or k == kind_gen.KIND_METHOD_DECLARATION) {
+                continue
+            }
+            if (k == kind_gen.KIND_PROPERTY_ACCESS_EXPRESSION) {
+                const pa = f.property_access_expression(node)
+                const e = pa.expression
+                const through_this = f.kind(e) == kind_gen.KIND_THIS_KEYWORD
+                const through_class = is_static and @len(cls_name) != 0 and f.kind(e) == kind_gen.KIND_IDENTIFIER and f.identifier(e).text == cls_name
+                if ((through_this or through_class) and f.kind(pa.name) == kind_gen.KIND_IDENTIFIER) {
+                    const nm = f.identifier(pa.name).text
+                    var j = at + 1
+                    while (j < @len(members)) {
+                        const m = members[j]
+                        if (f.kind(m) == kind_gen.KIND_PROPERTY_DECLARATION) {
+                            const opd = f.property_declaration(m)
+                            if (te.has_any_modifier(f, opd.modifiers, mf.MODIFIER_FLAGS_STATIC) == is_static and has_literal_property_name(f, opd.name) and literal_property_name(f, opd.name) == nm) {
+                                self.error_at_node(a, f, pa.name, dg.PROPERTY_0_IS_USED_BEFORE_ITS_INITIALIZATION, [_]str{ nm }[0..])
+                                j = @len(members)
+                            }
+                        }
+                        j = j + 1
+                    }
+                }
+            }
+            _ = f.for_each_child(node, fn(c: ast.NodeId) bool {
+                a.push(&stack, c)
+                return false
+            })
+        }
+    }
+
+    // TS2417: the derived constructor's statics against the base
+    // constructor's (Go relates the static sides without their construct
+    // signatures); reported at the class name.
+    fn check_static_side_extends(inout self: Checker, a: Allocator, f: ast.AstStore, cd: ast.ClassDeclarationData) void {
+        if (cd.name == ast.NODE_ID_NONE or f.kind(cd.name) != kind_gen.KIND_IDENTIFIER) {
+            return
+        }
+        var base_name = ""
+        for (f.node_list_nodes(cd.heritage_clauses)) |hcn| {
+            const hc = f.heritage_clause(hcn)
+            if (hc.token == kind_gen.KIND_EXTENDS_KEYWORD) {
+                for (f.node_list_nodes(hc.types)) |htn| {
+                    const he = f.expression_with_type_arguments(htn).expression
+                    if (he != ast.NODE_ID_NONE and f.kind(he) == kind_gen.KIND_IDENTIFIER) {
+                        base_name = f.identifier(he).text
+                    }
+                }
+            }
+        }
+        if (@len(base_name) == 0) {
+            return
+        }
+        const dvi = self.lookup_value(f.identifier(cd.name).text)
+        const bvi = self.lookup_value(base_name)
+        if (dvi < 0 or bvi < 0) {
+            return
+        }
+        const dct = self.values[dvi].type_id
+        const bct = self.values[bvi].type_id
+        if (self.ts.kind(dct) != types.TYPE_KIND_OBJECT or self.ts.kind(bct) != types.TYPE_KIND_OBJECT) {
+            return
+        }
+        var bprops: Buf(types.PropertyInfo) = .empty
+        defer a.free(bprops)
+        for (self.ts.props_of(self.ts.objects[self.ts.data_idx(bct)].props)) |bp| {
+            a.push(&bprops, bp)
+        }
+        var dprops: Buf(types.PropertyInfo) = .empty
+        defer a.free(dprops)
+        for (self.ts.props_of(self.ts.objects[self.ts.data_idx(dct)].props)) |dp| {
+            a.push(&dprops, dp)
+        }
+        var bad = false
+        for (bprops) |bp| {
+            for (dprops) |dp| {
+                if (!bad and dp.name == bp.name and dp.type_id != bp.type_id and !self.relater.is_type_assignable_to(a, self.ts, dp.type_id, bp.type_id)) {
+                    bad = true
+                }
+            }
+        }
+        if (bad) {
+            self.error_at_node(a, f, cd.name, dg.CLASS_STATIC_SIDE_0_INCORRECTLY_EXTENDS_BASE_CLASS_STATIC_SIDE_1, [_]str{ self.type_str_leaked(a, dct), self.type_str_leaked(a, bct) }[0..])
+        }
+    }
+
+    // TS2449 (isBlockScopedNameDeclaredBeforeUse): a class referenced as a
+    // value before its declaration, where the use is not deferred (inside
+    // a function-like body).
+    fn check_class_declared_before_use(inout self: Checker, a: Allocator, f: ast.AstStore, n: ast.NodeId) void {
+        const sy = self.get_resolved_symbol(a, f, n)
+        if (sy == sym.SYMBOL_ID_NONE) {
+            return
+        }
+        const decl = self.symbols.value_declaration(sy)
+        if (decl == ast.NODE_ID_NONE or f.kind(decl) != kind_gen.KIND_CLASS_DECLARATION) {
+            return
+        }
+        if (ast_util.get_source_file_of_node(f, decl) != ast_util.get_source_file_of_node(f, n) or f.pos(n) >= f.pos(decl)) {
+            return
+        }
+        // Deferred: a use inside a function-like container below the
+        // declaration's container.
+        const decl_container = f.parent(decl)
+        var p = f.parent(n)
+        while (p != ast.NODE_ID_NONE and p != decl_container) {
+            const k = f.kind(p)
+            if (k == kind_gen.KIND_FUNCTION_DECLARATION or k == kind_gen.KIND_FUNCTION_EXPRESSION or k == kind_gen.KIND_ARROW_FUNCTION or
+                k == kind_gen.KIND_METHOD_DECLARATION or k == kind_gen.KIND_CONSTRUCTOR or k == kind_gen.KIND_GET_ACCESSOR or k == kind_gen.KIND_SET_ACCESSOR) {
+                return
+            }
+            p = f.parent(p)
+        }
+        self.error_at_node(a, f, n, dg.CLASS_0_USED_BEFORE_ITS_DECLARATION, [_]str{ f.identifier(n).text }[0..])
+    }
+
     fn check_identifier(inout self: Checker, a: Allocator, f: ast.AstStore, n: ast.NodeId, idx: i64) types.TypeId {
         const b = self.values[idx]
         const t = b.type_id

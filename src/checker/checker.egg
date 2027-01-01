@@ -263,6 +263,8 @@ const Checker = struct {
     inferable_decls: map.HashMap(ast.NodeId, bool) // the declarations whose returns hoist_values infers
     method_signatures: map.HashMap(ast.NodeId, types.SignatureId) // class methods' provisional signatures, by declaration
     classes_inferred: map.HashMap(types.TypeId, bool) // infer_class_methods_early has run for the class type
+    provisional_statics: map.HashMap(ast.NodeId, bool) // unannotated static properties typed by the class statement
+    class_name_text: str // the class being checked (its constructor is this in static members)
     provisional_sigs: map.HashMap(types.SignatureId, bool) // provisional method signatures and their copies
     sig_copies: Buf(SignatureCopy)
     sig_copy_pool: Buf(types.TypeId)
@@ -385,6 +387,7 @@ const Checker = struct {
         a.free(self.inferable_decls)
         a.free(self.method_signatures)
         a.free(self.classes_inferred)
+        a.free(self.provisional_statics)
         a.free(self.provisional_sigs)
         a.free(self.sig_copies)
         a.free(self.sig_copy_pool)
@@ -4547,12 +4550,15 @@ const Checker = struct {
                     const pd = f.property_declaration(m)
                     if (te.has_any_modifier(f, pd.modifiers, mf.MODIFIER_FLAGS_STATIC)) {
                         // A member of the constructor type.
+                        // An unannotated initializer is provisional (any) here:
+                        // the class statement types it, with this as the
+                        // constructor, once the names it uses exist
+                        // (check_static_property).
                         var spt = self.ts.any_type
                         if (pd.type_ != ast.NODE_ID_NONE) {
                             spt = self.get_type_from_type_node(a, f, pd.type_)
                         } else if (pd.initializer != ast.NODE_ID_NONE) {
-                            const sinit = self.check_expression(a, f, pd.initializer)
-                            spt = self.widen_literal_type(sinit)
+                            self.provisional_statics.put(a, m, true)
                         }
                         const s_opt = pd.postfix_token != ast.NODE_ID_NONE and f.kind(pd.postfix_token) == kind_gen.KIND_QUESTION_TOKEN
                         if (s_opt) {
@@ -5786,6 +5792,8 @@ const Checker = struct {
                 const saved_this = self.current_this_type
                 const saved_this_param = self.current_this_param
                 const saved_this_used = self.this_param_used
+                const saved_cls_name = self.class_name_text
+                self.class_name_text = if (cd.name != ast.NODE_ID_NONE and f.kind(cd.name) == kind_gen.KIND_IDENTIFIER) f.identifier(cd.name).text else ""
                 if (cd.name != ast.NODE_ID_NONE and f.kind(cd.name) == kind_gen.KIND_IDENTIFIER) {
                     self.current_this_type = self.lookup_type(a, f, f.identifier(cd.name).text)
                     // `this` in a class with a this type is that type, as
@@ -5805,13 +5813,24 @@ const Checker = struct {
                     switch (f.kind(m)) {
                         kind_gen.KIND_PROPERTY_DECLARATION => {
                             const pd = f.property_declaration(m)
+                            const is_static = te.has_any_modifier(f, pd.modifiers, mf.MODIFIER_FLAGS_STATIC)
+                            const inst_this = self.current_this_type
+                            const inst_param = self.current_this_param
+                            if (is_static) {
+                                self.enter_static_this(cd)
+                            }
                             if (pd.initializer != ast.NODE_ID_NONE and pd.type_ != ast.NODE_ID_NONE) {
                                 const target_t = self.get_type_from_type_node(a, f, pd.type_)
                                 const init_t = self.check_expression(a, f, pd.initializer)
                                 self.check_assignable_and_elaborate(a, f, init_t, target_t, pd.name, pd.initializer)
                             } else if (pd.initializer != ast.NODE_ID_NONE) {
-                                _ = self.check_expression(a, f, pd.initializer)
+                                const init_t = self.check_expression(a, f, pd.initializer)
+                                if (is_static and self.provisional_statics.get(m) != null) {
+                                    self.set_static_property_type(a, f, cd, pd, self.widen_literal_type(init_t))
+                                }
                             }
+                            self.current_this_type = inst_this
+                            self.current_this_param = inst_param
                         }
                         kind_gen.KIND_CONSTRUCTOR => {
                             const c = f.constructor_declaration(m)
@@ -5822,7 +5841,15 @@ const Checker = struct {
                         kind_gen.KIND_METHOD_DECLARATION => {
                             const md = f.method_declaration(m)
                             if (md.body != ast.NODE_ID_NONE and self.method_signatures.get(m) == null) {
+                                // this in a static method is the constructor.
+                                const inst_this = self.current_this_type
+                                const inst_param = self.current_this_param
+                                if (te.has_any_modifier(f, md.modifiers, mf.MODIFIER_FLAGS_STATIC)) {
+                                    self.enter_static_this(cd)
+                                }
                                 _ = self.check_function_body(a, f, md.type_parameters, md.parameters, md.type_, md.body)
+                                self.current_this_type = inst_this
+                                self.current_this_param = inst_param
                             }
                         }
                         else => {}
@@ -5834,6 +5861,7 @@ const Checker = struct {
                 self.current_this_type = saved_this
                 self.current_this_param = saved_this_param
                 self.this_param_used = saved_this_used
+                self.class_name_text = saved_cls_name
             }
             kind_gen.KIND_RETURN_STATEMENT => {
                 const rs = f.return_statement(n)
@@ -7835,6 +7863,46 @@ const Checker = struct {
         }
         const vd = f.variable_declaration(decl)
         return s == vd.symbol or s == vd.local_symbol
+    }
+
+    // this as the class's constructor (typeof C), for a static member: the
+    // instance's this type parameter does not apply.
+    fn enter_static_this(inout self: Checker, cd: ast.ClassDeclarationData) void {
+        self.current_this_param = types.TYPE_ID_NONE
+        if (cd.name == ast.NODE_ID_NONE or @len(self.class_name_text) == 0) {
+            return
+        }
+        const vi = self.lookup_value(self.class_name_text)
+        if (vi >= 0) {
+            self.current_this_type = self.values[vi].type_id
+        }
+    }
+
+    // A provisional static property's type, set in place on the
+    // constructor type once its initializer is typed.
+    fn set_static_property_type(inout self: Checker, a: Allocator, f: ast.AstStore, cd: ast.ClassDeclarationData, pd: ast.PropertyDeclarationData, t: types.TypeId) void {
+        if (!has_literal_property_name(f, pd.name)) {
+            return
+        }
+        const vi = self.lookup_value(self.class_name_text)
+        if (vi < 0 or self.ts.kind(self.values[vi].type_id) != types.TYPE_KIND_OBJECT) {
+            return
+        }
+        const ctor = self.values[vi].type_id
+        const span = self.ts.objects[self.ts.data_idx(ctor)].props
+        const name = literal_property_name(f, pd.name)
+        const opt = pd.postfix_token != ast.NODE_ID_NONE and f.kind(pd.postfix_token) == kind_gen.KIND_QUESTION_TOKEN
+        const pt = if (opt) self.add_undefined_if_strict(a, t) else t
+        var k: i64 = 0
+        while (k < @as(i64, span.len)) {
+            const idx = @as(i64, span.start) + k
+            if (self.ts.prop_pool[idx].name == name) {
+                self.ts.prop_pool[idx].type_id = pt
+                self.relater.clear_cache(a)
+                return
+            }
+            k = k + 1
+        }
     }
 
     // The class's methods with provisional signatures, each checked once
@@ -10029,6 +10097,8 @@ fn check_program(a: Allocator, f: ast.AstStore, sink symbols: sym.SymbolStore, s
         .inferable_decls = map.HashMap(ast.NodeId, bool).init(),
         .method_signatures = map.HashMap(ast.NodeId, types.SignatureId).init(),
         .classes_inferred = map.HashMap(types.TypeId, bool).init(),
+        .provisional_statics = map.HashMap(ast.NodeId, bool).init(),
+        .class_name_text = "",
         .provisional_sigs = map.HashMap(types.SignatureId, bool).init(),
         .sig_copies = .empty,
         .sig_copy_pool = .empty,
@@ -10213,6 +10283,7 @@ fn check_program(a: Allocator, f: ast.AstStore, sink symbols: sym.SymbolStore, s
     a.free(c.inferable_decls)
     a.free(c.method_signatures)
     a.free(c.classes_inferred)
+    a.free(c.provisional_statics)
     a.free(c.provisional_sigs)
     a.free(c.sig_copies)
     a.free(c.sig_copy_pool)

@@ -454,3 +454,10 @@ file /staticmembers/a.ts
   semantic TS2322 /staticmembers/a.ts(234,237): Type 'typeof C' is not assignable to type 'number'.
   semantic TS2322 /staticmembers/a.ts(308,310): Type 'number' is not assignable to type 'string'.
   semantic TS2322 /staticmembers/a.ts(334,336): Type 'number' is not assignable to type 'string'.
+=== /staticmembers2/tsconfig.json
+file /staticmembers2/a.ts
+  semantic TS2322 /staticmembers2/a.ts(273,275): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /staticmembers2/a.ts(298,300): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /staticmembers2/a.ts(323,325): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /staticmembers2/a.ts(348,350): Type 'C2' is not assignable to type 'number'.
+  semantic TS2322 /staticmembers2/a.ts(380,382): Type 'number' is not assignable to type 'string'.

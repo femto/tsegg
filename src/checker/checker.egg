@@ -4484,12 +4484,6 @@ const Checker = struct {
         defer a.free(props)
         var ctor_params: Buf(types.SignatureParam) = .empty
         defer a.free(ctor_params)
-        // The constructor's own members (static), and the base
-        // constructor's it inherits.
-        var static_props: Buf(types.PropertyInfo) = .empty
-        defer a.free(static_props)
-        var base_statics: Buf(types.PropertyInfo) = .empty
-        defer a.free(base_statics)
 
         // Inherit base class properties if `extends Base`
         const hclauses = f.node_list_nodes(cd.heritage_clauses)
@@ -4502,12 +4496,6 @@ const Checker = struct {
                     const ewta = f.expression_with_type_arguments(htypes[0])
                     if (ewta.expression != ast.NODE_ID_NONE and f.kind(ewta.expression) == kind_gen.KIND_IDENTIFIER) {
                         const base_t = self.lookup_type(a, f, f.identifier(ewta.expression).text)
-                        const bvi = self.lookup_value(f.identifier(ewta.expression).text)
-                        if (bvi >= 0 and self.ts.kind(self.values[bvi].type_id) == types.TYPE_KIND_OBJECT) {
-                            for (self.ts.props_of(self.ts.objects[self.ts.data_idx(self.values[bvi].type_id)].props)) |bsp| {
-                                a.push(&base_statics, bsp)
-                            }
-                        }
                         if (base_t != types.TYPE_ID_NONE and self.ts.kind(base_t) == types.TYPE_KIND_OBJECT) {
                             const bo = self.ts.objects[self.ts.data_idx(base_t)]
                             var bp: Buf(types.PropertyInfo) = .empty
@@ -4546,27 +4534,10 @@ const Checker = struct {
                 kind_gen.KIND_PROPERTY_DECLARATION => {
                     const pd = f.property_declaration(m)
                     if (te.has_any_modifier(f, pd.modifiers, mf.MODIFIER_FLAGS_STATIC)) {
-                        // A member of the constructor type.
-                        var spt = self.ts.any_type
+                        // Static members belong to the constructor type, but
+                        // their annotations still resolve (TS2304 etc.).
                         if (pd.type_ != ast.NODE_ID_NONE) {
-                            spt = self.get_type_from_type_node(a, f, pd.type_)
-                        } else if (pd.initializer != ast.NODE_ID_NONE) {
-                            const sinit = self.check_expression(a, f, pd.initializer)
-                            spt = self.widen_literal_type(sinit)
-                        }
-                        const s_opt = pd.postfix_token != ast.NODE_ID_NONE and f.kind(pd.postfix_token) == kind_gen.KIND_QUESTION_TOKEN
-                        if (s_opt) {
-                            spt = self.add_undefined_if_strict(a, spt)
-                        }
-                        if (has_literal_property_name(f, pd.name)) {
-                            a.push(&static_props, types.PropertyInfo{
-                                .name = literal_property_name(f, pd.name),
-                                .type_id = spt,
-                                .is_optional = s_opt,
-                                .is_readonly = te.has_any_modifier(f, pd.modifiers, mf.MODIFIER_FLAGS_READONLY),
-                                .is_method = false,
-                                .written_name = string_literal_source_text(f, pd.name),
-                            })
+                            _ = self.get_type_from_type_node(a, f, pd.type_)
                         }
                     } else if (has_literal_property_name(f, pd.name)) {
                         const is_opt = pd.postfix_token != ast.NODE_ID_NONE and f.kind(pd.postfix_token) == kind_gen.KIND_QUESTION_TOKEN
@@ -4595,28 +4566,7 @@ const Checker = struct {
                 kind_gen.KIND_METHOD_DECLARATION => {
                     const md = f.method_declaration(m)
                     if (te.has_any_modifier(f, md.modifiers, mf.MODIFIER_FLAGS_STATIC)) {
-                        // A member of the constructor type, its return
-                        // inferred as an instance method's is.
-                        var sfn = types.TYPE_ID_NONE
-                        if (is_inferable_method(f, members, m)) {
-                            const psig = self.build_signature_ex(a, f, md.type_parameters, md.parameters, md.type_, self.ts.any_type, tf.SIGNATURE_KIND_CALL)
-                            self.ts.signatures[@as(i64, @as(u32, psig))].is_method = true
-                            self.method_signatures.put(a, m, psig)
-                            self.provisional_sigs.put(a, psig, true)
-                            sfn = self.ts.new_function_type(a, psig)
-                        } else {
-                            sfn = self.get_method_type(a, f, md.type_parameters, md.parameters, md.type_)
-                        }
-                        if (has_literal_property_name(f, md.name)) {
-                            a.push(&static_props, types.PropertyInfo{
-                                .name = literal_property_name(f, md.name),
-                                .type_id = sfn,
-                                .is_optional = false,
-                                .is_readonly = false,
-                                .is_method = true,
-                                .written_name = string_literal_source_text(f, md.name),
-                            })
-                        }
+                        _ = self.get_method_type(a, f, md.type_parameters, md.parameters, md.type_)
                     } else if (has_literal_property_name(f, md.name)) {
                         const m_opt = md.postfix_token != ast.NODE_ID_NONE and f.kind(md.postfix_token) == kind_gen.KIND_QUESTION_TOKEN
                         var fn_t = types.TYPE_ID_NONE
@@ -4698,34 +4648,7 @@ const Checker = struct {
         self.current_this_param = saved_this_param
         self.this_param_used = saved_this_used
         const ctor_sig = self.ts.new_signature(a, tf.SIGNATURE_KIND_CONSTRUCT, [_]types.TypeId{ types.TYPE_ID_NONE }[0..0], ctor_params[0..], instance_t)
-        // The constructor type (typeof C): its construct signature and the
-        // static members, own ones over inherited ones.
-        for (base_statics) |bsp| {
-            var own = false
-            for (static_props) |sp| {
-                if (sp.name == bsp.name) {
-                    own = true
-                }
-            }
-            if (!own) {
-                a.push(&static_props, bsp)
-            }
-        }
-        var ctor_name: Buf(u8) = .empty
-        defer a.free(ctor_name)
-        a.append_str(&ctor_name, "typeof ")
-        a.append_str(&ctor_name, name)
-        const ctor_t = self.ts.new_object_type(
-            a,
-            tf.OBJECT_FLAGS_ANONYMOUS,
-            a.leak(ctor_name),
-            [_]types.TypeId{ types.TYPE_ID_NONE }[0..0],
-            [_]types.TypeId{ types.TYPE_ID_NONE }[0..0],
-            static_props[0..],
-            [_]types.SignatureId{ types.SIGNATURE_ID_NONE }[0..0],
-            [_]types.SignatureId{ ctor_sig }[0..],
-            [_]types.IndexInfo{ types.IndexInfo{ .param_name = "", .key_type = types.TYPE_ID_NONE, .value_type = types.TYPE_ID_NONE, .is_readonly = false } }[0..0],
-        )
+        const ctor_t = self.ts.new_function_type(a, ctor_sig)
         self.define_value_at_scope(a, name, ctor_t, true, decl_depth)
         return instance_t
     }
@@ -7924,20 +7847,7 @@ const Checker = struct {
                 j = j + 1
             }
         }
-        // this in a static method is the constructor (typeof C).
-        const saved_this = self.current_this_type
-        if (te.has_any_modifier(f, md.modifiers, mf.MODIFIER_FLAGS_STATIC)) {
-            const cls = f.parent(methods[k])
-            if (cls != ast.NODE_ID_NONE and (f.kind(cls) == kind_gen.KIND_CLASS_DECLARATION)) {
-                const cn = f.class_declaration(cls).name
-                const vi = if (cn != ast.NODE_ID_NONE and f.kind(cn) == kind_gen.KIND_IDENTIFIER) self.lookup_value(f.identifier(cn).text) else -1
-                if (vi >= 0) {
-                    self.current_this_type = self.values[vi].type_id
-                }
-            }
-        }
         const ft = self.function_expression_type(a, f, md.type_parameters, md.parameters, md.type_, md.body, true)
-        self.current_this_type = saved_this
         if (self.method_signatures.get(methods[k])) |psig| {
             const new_sigs = self.object_signatures(ft, tf.SIGNATURE_KIND_CALL)
             if (@len(new_sigs) == 1) {
@@ -9815,14 +9725,13 @@ fn literal_name_text(f: ast.AstStore, n: ast.NodeId) str {
 // return annotation, the only declaration of its name among members.
 fn is_inferable_method(f: ast.AstStore, members: []ast.NodeId, m: ast.NodeId) bool {
     const md = f.method_declaration(m)
-    const is_static = te.has_any_modifier(f, md.modifiers, mf.MODIFIER_FLAGS_STATIC)
-    if (md.body == ast.NODE_ID_NONE or md.type_ != ast.NODE_ID_NONE or !has_literal_property_name(f, md.name)) {
+    if (te.has_any_modifier(f, md.modifiers, mf.MODIFIER_FLAGS_STATIC) or md.body == ast.NODE_ID_NONE or md.type_ != ast.NODE_ID_NONE or !has_literal_property_name(f, md.name)) {
         return false
     }
     const name = literal_property_name(f, md.name)
     var count: i64 = 0
     for (members) |o| {
-        if (f.kind(o) == kind_gen.KIND_METHOD_DECLARATION and te.has_any_modifier(f, f.method_declaration(o).modifiers, mf.MODIFIER_FLAGS_STATIC) == is_static and
+        if (f.kind(o) == kind_gen.KIND_METHOD_DECLARATION and !te.has_any_modifier(f, f.method_declaration(o).modifiers, mf.MODIFIER_FLAGS_STATIC) and
             has_literal_property_name(f, f.method_declaration(o).name) and literal_property_name(f, f.method_declaration(o).name) == name) {
             count = count + 1
         }

@@ -7075,6 +7075,12 @@ const Checker = struct {
         if (self.report_missing_properties(a, f, source, target, error_node)) {
             return
         }
+        // A readonly array or tuple to a mutable one (TS4104, the relater's
+        // mutability elaboration).
+        if (!is_argument and self.is_readonly_array_like(source) and self.is_mutable_array_like(target)) {
+            self.error_at_node(a, f, error_node, dg.THE_TYPE_0_IS_READONLY_AND_CANNOT_BE_ASSIGNED_TO_THE_MUTABLE_TYPE_1, [_]str{ self.type_str_leaked(a, source), self.type_str_leaked(a, target) }[0..])
+            return
+        }
         const disp_src = self.widen_for_error(a, source, target)
         const s_str = self.type_str_leaked(a, disp_src)
         const t_str = self.type_str_leaked(a, target)
@@ -7994,11 +8000,17 @@ const Checker = struct {
             }
             kind_gen.KIND_AS_EXPRESSION => {
                 const ae = f.as_expression(n)
+                if (is_const_type_reference(f, ae.type_)) {
+                    return self.check_const_assertion(a, f, ae.expression)
+                }
                 _ = self.check_expression(a, f, ae.expression)
                 return self.get_type_from_type_node(a, f, ae.type_)
             }
             kind_gen.KIND_TYPE_ASSERTION_EXPRESSION => {
                 const ta = f.type_assertion(n)
+                if (is_const_type_reference(f, ta.type_)) {
+                    return self.check_const_assertion(a, f, ta.expression)
+                }
                 _ = self.check_expression(a, f, ta.expression)
                 return self.get_type_from_type_node(a, f, ta.type_)
             }
@@ -8570,6 +8582,16 @@ const Checker = struct {
         const be = f.binary_expression(n)
         const op = f.kind(be.operator_token)
         if (op == kind_gen.KIND_EQUALS_TOKEN) {
+            const dleft = ast_util.skip_parentheses(f, a, be.left)
+            if (dleft != ast.NODE_ID_NONE and (f.kind(dleft) == kind_gen.KIND_ARRAY_LITERAL_EXPRESSION or f.kind(dleft) == kind_gen.KIND_OBJECT_LITERAL_EXPRESSION)) {
+                // A destructuring assignment (checkDestructuringAssignment):
+                // an array literal source is contextually typed by the
+                // targets (a tuple of their types).
+                const pat_t = if (f.kind(dleft) == kind_gen.KIND_ARRAY_LITERAL_EXPRESSION) self.assignment_pattern_type(a, f, dleft) else types.TYPE_ID_NONE
+                const src_t = if (pat_t != types.TYPE_ID_NONE) self.check_expression_with_contextual_type(a, f, be.right, pat_t) else self.check_expression(a, f, be.right)
+                self.check_destructuring_assignment(a, f, dleft, src_t)
+                return src_t
+            }
             const right_t = self.check_expression(a, f, be.right)
             if (f.kind(be.left) == kind_gen.KIND_IDENTIFIER) {
                 const nm = f.identifier(be.left).text
@@ -8959,61 +8981,9 @@ const Checker = struct {
                                 }
                             }
                         }
-                    } else if (self.ts.kind(t) == types.TYPE_KIND_ARRAY) {
-                        et = if (be.dot_dot_dot_token != ast.NODE_ID_NONE) t else self.ts.arrays[self.ts.data_idx(t)].element_type
-                    } else if (self.ts.kind(t) == types.TYPE_KIND_TUPLE and be.dot_dot_dot_token == ast.NODE_ID_NONE) {
-                        const tels = self.ts.type_ids_of(self.ts.tuples[self.ts.data_idx(t)].element_types)
-                        var open = false
-                        for (self.ts.elem_flags_of(self.ts.tuples[self.ts.data_idx(t)].element_flags)) |efl| {
-                            if ((efl & (tf.ELEMENT_FLAGS_REST | tf.ELEMENT_FLAGS_VARIADIC)) != 0) {
-                                open = true
-                            }
-                        }
-                        // Past the leading fixed elements, the union of the
-                        // rest (getTupleElementTypeOutOfStartCount).
-                        var fixed: i64 = 0
-                        const efls = self.ts.elem_flags_of(self.ts.tuples[self.ts.data_idx(t)].element_flags)
-                        while (fixed < @len(efls) and (efls[fixed] & (tf.ELEMENT_FLAGS_REST | tf.ELEMENT_FLAGS_VARIADIC)) == 0) {
-                            fixed = fixed + 1
-                        }
-                        if (idx < fixed) {
-                            et = tels[idx]
-                        } else if (open) {
-                            var outs: Buf(types.TypeId) = .empty
-                            defer a.free(outs)
-                            var oi = fixed
-                            while (oi < @len(tels)) {
-                                a.push(&outs, tels[oi])
-                                oi = oi + 1
-                            }
-                            et = self.ts.get_union_type(a, outs[0..])
-                        } else if (idx < @len(tels)) {
-                            et = tels[idx]
-                        } else {
-                            var len_buf: Buf(u8) = .empty
-                            defer a.free(len_buf)
-                            a.append_int(&len_buf, @len(tels))
-                            var idx_buf: Buf(u8) = .empty
-                            defer a.free(idx_buf)
-                            a.append_int(&idx_buf, idx)
-                            self.error_at_node(a, f, el, dg.TUPLE_TYPE_0_OF_LENGTH_1_HAS_NO_ELEMENT_AT_INDEX_2, [_]str{ self.type_str_leaked(a, t), a.leak(len_buf), a.leak(idx_buf) }[0..])
-                        }
-                    } else if (self.ts.kind(t) == types.TYPE_KIND_TUPLE) {
-                        // The elements from the rest's position on.
-                        var rels: Buf(types.TypeId) = .empty
-                        defer a.free(rels)
-                        var rfls: Buf(tf.ElementFlags) = .empty
-                        defer a.free(rfls)
-                        const td = self.ts.tuples[self.ts.data_idx(t)]
-                        const tels = self.ts.type_ids_of(td.element_types)
-                        const tfls = self.ts.elem_flags_of(td.element_flags)
-                        var ri = idx
-                        while (ri < @len(tels)) {
-                            a.push(&rels, if (widen) self.widen_literal_type(tels[ri]) else tels[ri])
-                            a.push(&rfls, tfls[ri])
-                            ri = ri + 1
-                        }
-                        et = self.ts.new_tuple_type(a, rels[0..], rfls[0..], td.is_readonly)
+                    } else {
+                        // With a default, no tuple bounds check.
+                        et = self.array_pattern_part(a, f, t, idx, be.dot_dot_dot_token != ast.NODE_ID_NONE, if (be.initializer != ast.NODE_ID_NONE) ast.NODE_ID_NONE else el, widen)
                     }
                 }
                 if (be.initializer != ast.NODE_ID_NONE) {
@@ -9040,6 +9010,346 @@ const Checker = struct {
             }
             idx = idx + 1
         }
+    }
+
+    // An array pattern's part of t at idx (a rest's from idx on): an array's
+    // element (the array for a rest); a tuple's element, past the leading
+    // fixed ones the union of the rest (getTupleElementTypeOutOfStartCount),
+    // TS2493 at err_node (none: no bounds check) past a closed tuple's end;
+    // for a rest the tuple of
+    // the elements from idx; any otherwise.
+    fn array_pattern_part(inout self: Checker, a: Allocator, f: ast.AstStore, t: types.TypeId, idx: i64, is_rest: bool, err_node: ast.NodeId, widen: bool) types.TypeId {
+        var et = self.ts.any_type
+        if (t == types.TYPE_ID_NONE or tf.type_flags_has(self.ts.flags(t), tf.TYPE_FLAGS_ANY)) {
+            return et
+        }
+        if (self.ts.kind(t) == types.TYPE_KIND_ARRAY) {
+            return if (is_rest) t else self.ts.arrays[self.ts.data_idx(t)].element_type
+        }
+        if (self.ts.kind(t) != types.TYPE_KIND_TUPLE) {
+            return et
+        }
+        if (!is_rest) {
+            const tels = self.ts.type_ids_of(self.ts.tuples[self.ts.data_idx(t)].element_types)
+            var open = false
+            for (self.ts.elem_flags_of(self.ts.tuples[self.ts.data_idx(t)].element_flags)) |efl| {
+                if ((efl & (tf.ELEMENT_FLAGS_REST | tf.ELEMENT_FLAGS_VARIADIC)) != 0) {
+                    open = true
+                }
+            }
+            // Past the leading fixed elements, the union of the
+            // rest (getTupleElementTypeOutOfStartCount).
+            var fixed: i64 = 0
+            const efls = self.ts.elem_flags_of(self.ts.tuples[self.ts.data_idx(t)].element_flags)
+            while (fixed < @len(efls) and (efls[fixed] & (tf.ELEMENT_FLAGS_REST | tf.ELEMENT_FLAGS_VARIADIC)) == 0) {
+                fixed = fixed + 1
+            }
+            if (idx < fixed) {
+                et = tels[idx]
+            } else if (open) {
+                var outs: Buf(types.TypeId) = .empty
+                defer a.free(outs)
+                var oi = fixed
+                while (oi < @len(tels)) {
+                    a.push(&outs, tels[oi])
+                    oi = oi + 1
+                }
+                et = self.ts.get_union_type(a, outs[0..])
+            } else if (idx < @len(tels)) {
+                et = tels[idx]
+            } else if (err_node != ast.NODE_ID_NONE) {
+                var len_buf: Buf(u8) = .empty
+                defer a.free(len_buf)
+                a.append_int(&len_buf, @len(tels))
+                var idx_buf: Buf(u8) = .empty
+                defer a.free(idx_buf)
+                a.append_int(&idx_buf, idx)
+                self.error_at_node(a, f, err_node, dg.TUPLE_TYPE_0_OF_LENGTH_1_HAS_NO_ELEMENT_AT_INDEX_2, [_]str{ self.type_str_leaked(a, t), a.leak(len_buf), a.leak(idx_buf) }[0..])
+            }
+            return et
+        }
+        // The elements from the rest's position on.
+        var rels: Buf(types.TypeId) = .empty
+        defer a.free(rels)
+        var rfls: Buf(tf.ElementFlags) = .empty
+        defer a.free(rfls)
+        const td = self.ts.tuples[self.ts.data_idx(t)]
+        const tels = self.ts.type_ids_of(td.element_types)
+        const tfls = self.ts.elem_flags_of(td.element_flags)
+        var ri = idx
+        while (ri < @len(tels)) {
+            a.push(&rels, if (widen) self.widen_literal_type(tels[ri]) else tels[ri])
+            a.push(&rfls, tfls[ri])
+            ri = ri + 1
+        }
+        return self.ts.new_tuple_type(a, rels[0..], rfls[0..], td.is_readonly)
+    }
+
+    fn is_readonly_array_like(self: Checker, t: types.TypeId) bool {
+        if (t == types.TYPE_ID_NONE) {
+            return false
+        }
+        if (self.ts.kind(t) == types.TYPE_KIND_TUPLE) {
+            return self.ts.tuples[self.ts.data_idx(t)].is_readonly
+        }
+        if (self.ts.kind(t) == types.TYPE_KIND_ARRAY) {
+            return self.ts.arrays[self.ts.data_idx(t)].is_readonly
+        }
+        return false
+    }
+
+    fn is_mutable_array_like(self: Checker, t: types.TypeId) bool {
+        if (t == types.TYPE_ID_NONE) {
+            return false
+        }
+        if (self.ts.kind(t) == types.TYPE_KIND_TUPLE) {
+            return !self.ts.tuples[self.ts.data_idx(t)].is_readonly
+        }
+        if (self.ts.kind(t) == types.TYPE_KIND_ARRAY) {
+            return !self.ts.arrays[self.ts.data_idx(t)].is_readonly
+        }
+        return false
+    }
+
+    // checkConstAssertion: TS1355 unless the operand may be asserted const.
+    fn check_const_assertion(inout self: Checker, a: Allocator, f: ast.AstStore, e: ast.NodeId) types.TypeId {
+        const t = self.const_context_type(a, f, e)
+        if (!is_valid_const_assertion_argument(f, e)) {
+            self.error_at_node(a, f, e, dg.A_CONST_ASSERTION_CAN_ONLY_BE_APPLIED_TO_REFERENCES_TO_ENUM_MEMBERS_OR_STRING_NUMBER_BOOLEAN_ARRAY_OR_OBJECT_LITERALS, [_]str{ "" }[0..0])
+        }
+        return t
+    }
+
+    // An expression in a const context (checkConstAssertion): literals keep
+    // their literal types, an array literal is a readonly tuple and an
+    // object literal's properties are readonly, all the way down.
+    fn const_context_type(inout self: Checker, a: Allocator, f: ast.AstStore, e: ast.NodeId) types.TypeId {
+        const k = f.kind(e)
+        if (k == kind_gen.KIND_PARENTHESIZED_EXPRESSION) {
+            return self.const_context_type(a, f, f.parenthesized_expression(e).expression)
+        }
+        if (k == kind_gen.KIND_ARRAY_LITERAL_EXPRESSION) {
+            const els = f.node_list_nodes(f.array_literal_expression(e).elements)
+            var ets: Buf(types.TypeId) = .empty
+            defer a.free(ets)
+            var efs: Buf(tf.ElementFlags) = .empty
+            defer a.free(efs)
+            for (els) |el| {
+                if (f.kind(el) == kind_gen.KIND_SPREAD_ELEMENT or f.kind(el) == kind_gen.KIND_OMITTED_EXPRESSION) {
+                    // Not modeled in a const context.
+                    return self.check_expression(a, f, e)
+                }
+            }
+            for (els) |el| {
+                a.push(&ets, self.const_context_type(a, f, el))
+                a.push(&efs, tf.ELEMENT_FLAGS_REQUIRED)
+            }
+            const t = self.ts.new_tuple_type(a, ets[0..], efs[0..], true)
+            self.cache_node_type(a, e, t)
+            return t
+        }
+        if (k == kind_gen.KIND_OBJECT_LITERAL_EXPRESSION) {
+            const nodes = f.node_list_nodes(f.object_literal_expression(e).properties)
+            for (nodes) |p| {
+                const pk = f.kind(p)
+                if ((pk != kind_gen.KIND_PROPERTY_ASSIGNMENT and pk != kind_gen.KIND_SHORTHAND_PROPERTY_ASSIGNMENT) or
+                    (pk == kind_gen.KIND_PROPERTY_ASSIGNMENT and !has_literal_property_name(f, f.property_assignment(p).name))) {
+                    // Methods, accessors, spreads and computed names: not
+                    // modeled in a const context.
+                    return self.check_expression(a, f, e)
+                }
+            }
+            var props: Buf(types.PropertyInfo) = .empty
+            defer a.free(props)
+            for (nodes) |p| {
+                if (f.kind(p) == kind_gen.KIND_PROPERTY_ASSIGNMENT) {
+                    const pa = f.property_assignment(p)
+                    a.push(&props, types.PropertyInfo{
+                        .name = literal_property_name(f, pa.name),
+                        .type_id = self.const_context_type(a, f, pa.initializer),
+                        .is_optional = false,
+                        .is_readonly = true,
+                        .is_method = false,
+                        .written_name = "",
+                    })
+                } else {
+                    const spa = f.shorthand_property_assignment(p)
+                    a.push(&props, types.PropertyInfo{
+                        .name = f.identifier(spa.name).text,
+                        .type_id = self.check_expression(a, f, spa.name),
+                        .is_optional = false,
+                        .is_readonly = true,
+                        .is_method = false,
+                        .written_name = "",
+                    })
+                }
+            }
+            const t = self.new_object_literal_type(a, props[0..])
+            self.cache_node_type(a, e, t)
+            return t
+        }
+        return self.check_expression(a, f, e)
+    }
+
+    // The type an array destructuring assignment's targets imply, the
+    // contextual type of its source: a tuple of the targets' declared types
+    // (a nested pattern's implied type, a default's target's); none with a
+    // rest or hole.
+    fn assignment_pattern_type(inout self: Checker, a: Allocator, f: ast.AstStore, pat: ast.NodeId) types.TypeId {
+        var ets: Buf(types.TypeId) = .empty
+        defer a.free(ets)
+        var efs: Buf(tf.ElementFlags) = .empty
+        defer a.free(efs)
+        for (f.node_list_nodes(f.array_literal_expression(pat).elements)) |el| {
+            if (f.kind(el) == kind_gen.KIND_SPREAD_ELEMENT or f.kind(el) == kind_gen.KIND_OMITTED_EXPRESSION) {
+                return types.TYPE_ID_NONE
+            }
+            var target = el
+            var optional = false
+            if (f.kind(el) == kind_gen.KIND_BINARY_EXPRESSION and f.kind(f.binary_expression(el).operator_token) == kind_gen.KIND_EQUALS_TOKEN) {
+                target = f.binary_expression(el).left
+                optional = true
+            }
+            const tt = self.assignment_target_type(a, f, target)
+            a.push(&ets, if (tt == types.TYPE_ID_NONE) self.ts.any_type else tt)
+            a.push(&efs, if (optional) tf.ELEMENT_FLAGS_OPTIONAL else tf.ELEMENT_FLAGS_REQUIRED)
+        }
+        return self.ts.new_tuple_type(a, ets[0..], efs[0..], false)
+    }
+
+    // A destructuring target's declared type, without reading it: a
+    // variable's, a property's, or a nested array pattern's implied type.
+    fn assignment_target_type(inout self: Checker, a: Allocator, f: ast.AstStore, target: ast.NodeId) types.TypeId {
+        const t = ast_util.skip_parentheses(f, a, target)
+        if (t == ast.NODE_ID_NONE) {
+            return types.TYPE_ID_NONE
+        }
+        if (f.kind(t) == kind_gen.KIND_IDENTIFIER) {
+            const vi = self.lookup_value(f.identifier(t).text)
+            return if (vi >= 0) self.values[vi].type_id else types.TYPE_ID_NONE
+        }
+        if (f.kind(t) == kind_gen.KIND_ARRAY_LITERAL_EXPRESSION) {
+            return self.assignment_pattern_type(a, f, t)
+        }
+        if (f.kind(t) == kind_gen.KIND_OBJECT_LITERAL_EXPRESSION) {
+            return types.TYPE_ID_NONE
+        }
+        self.suppress_diags = self.suppress_diags + 1
+        const et = self.check_expression(a, f, t)
+        self.suppress_diags = self.suppress_diags - 1
+        return et
+    }
+
+    // checkDestructuringAssignment: each target of an array or object
+    // literal pattern is assigned its part of t (TS2339 for a property t
+    // lacks, TS2493 past a closed tuple), a default standing in for
+    // undefined.
+    fn check_destructuring_assignment(inout self: Checker, a: Allocator, f: ast.AstStore, pat: ast.NodeId, t: types.TypeId) void {
+        const t_any = t == types.TYPE_ID_NONE or tf.type_flags_has(self.ts.flags(t), tf.TYPE_FLAGS_ANY)
+        if (f.kind(pat) == kind_gen.KIND_ARRAY_LITERAL_EXPRESSION) {
+            var idx: i64 = 0
+            for (f.node_list_nodes(f.array_literal_expression(pat).elements)) |el| {
+                if (f.kind(el) == kind_gen.KIND_SPREAD_ELEMENT) {
+                    const part = self.array_pattern_part(a, f, t, idx, true, el, false)
+                    self.assign_to_destructuring_target(a, f, f.spread_element(el).expression, part)
+                } else if (f.kind(el) != kind_gen.KIND_OMITTED_EXPRESSION) {
+                    var target = el
+                    var dflt = ast.NODE_ID_NONE
+                    if (f.kind(el) == kind_gen.KIND_BINARY_EXPRESSION and f.kind(f.binary_expression(el).operator_token) == kind_gen.KIND_EQUALS_TOKEN) {
+                        target = f.binary_expression(el).left
+                        dflt = f.binary_expression(el).right
+                    }
+                    // With a default, no tuple bounds check.
+                    var part = self.array_pattern_part(a, f, t, idx, false, if (dflt != ast.NODE_ID_NONE) ast.NODE_ID_NONE else el, false)
+                    part = self.with_destructuring_default(a, f, part, dflt)
+                    self.assign_to_destructuring_target(a, f, target, part)
+                }
+                idx = idx + 1
+            }
+            return
+        }
+        for (f.node_list_nodes(f.object_literal_expression(pat).properties)) |p| {
+            const pk = f.kind(p)
+            if (pk == kind_gen.KIND_SPREAD_ASSIGNMENT) {
+                self.assign_to_destructuring_target(a, f, f.spread_assignment(p).expression, if (t_any) self.ts.any_type else t)
+                continue
+            }
+            var name_n = ast.NODE_ID_NONE
+            var target = ast.NODE_ID_NONE
+            var dflt = ast.NODE_ID_NONE
+            if (pk == kind_gen.KIND_PROPERTY_ASSIGNMENT) {
+                const pa = f.property_assignment(p)
+                name_n = pa.name
+                target = pa.initializer
+                if (target != ast.NODE_ID_NONE and f.kind(target) == kind_gen.KIND_BINARY_EXPRESSION and f.kind(f.binary_expression(target).operator_token) == kind_gen.KIND_EQUALS_TOKEN) {
+                    dflt = f.binary_expression(target).right
+                    target = f.binary_expression(target).left
+                }
+            } else if (pk == kind_gen.KIND_SHORTHAND_PROPERTY_ASSIGNMENT) {
+                const spa = f.shorthand_property_assignment(p)
+                name_n = spa.name
+                target = spa.name
+                dflt = spa.object_assignment_initializer
+            } else {
+                continue
+            }
+            var part = self.ts.any_type
+            if (!t_any and name_n != ast.NODE_ID_NONE and has_literal_property_name(f, name_n)) {
+                const pt = self.get_property_type(a, t, literal_property_name(f, name_n))
+                if (pt != types.TYPE_ID_NONE) {
+                    part = pt
+                } else if (!tf.type_flags_has(self.ts.flags(t), tf.TYPE_FLAGS_UNKNOWN)) {
+                    self.error_at_node(a, f, name_n, dg.PROPERTY_0_DOES_NOT_EXIST_ON_TYPE_1, [_]str{ literal_property_name(f, name_n), self.type_str_leaked(a, t) }[0..])
+                }
+            }
+            part = self.with_destructuring_default(a, f, part, dflt)
+            self.assign_to_destructuring_target(a, f, target, part)
+        }
+    }
+
+    // A destructured part with a default: undefined replaced by the
+    // default's type.
+    fn with_destructuring_default(inout self: Checker, a: Allocator, f: ast.AstStore, part: types.TypeId, dflt: ast.NodeId) types.TypeId {
+        if (dflt == ast.NODE_ID_NONE) {
+            return part
+        }
+        const dt = self.check_expression(a, f, dflt)
+        if (tf.type_flags_has(self.ts.flags(part), tf.TYPE_FLAGS_ANY)) {
+            return dt
+        }
+        const without = self.remove_undefined(a, part)
+        return self.ts.get_union_type(a, [_]types.TypeId{ without, dt }[0..])
+    }
+
+    // A destructuring target assigned t: a nested pattern is destructured,
+    // a variable or property must accept t (TS2322 at the target, TS2588
+    // for a const).
+    fn assign_to_destructuring_target(inout self: Checker, a: Allocator, f: ast.AstStore, target: ast.NodeId, t: types.TypeId) void {
+        const tn = ast_util.skip_parentheses(f, a, target)
+        if (tn == ast.NODE_ID_NONE) {
+            return
+        }
+        const k = f.kind(tn)
+        if (k == kind_gen.KIND_ARRAY_LITERAL_EXPRESSION or k == kind_gen.KIND_OBJECT_LITERAL_EXPRESSION) {
+            self.check_destructuring_assignment(a, f, tn, t)
+            return
+        }
+        if (k == kind_gen.KIND_IDENTIFIER) {
+            const nm = f.identifier(tn).text
+            const vi = self.lookup_value(nm)
+            if (vi < 0) {
+                _ = self.check_expression(a, f, tn)
+                return
+            }
+            if (self.values[vi].is_const) {
+                self.error_at_node(a, f, tn, dg.CANNOT_ASSIGN_TO_0_BECAUSE_IT_IS_A_CONSTANT, [_]str{ nm }[0..])
+                return
+            }
+            self.check_assignable(a, f, t, self.values[vi].type_id, tn)
+            return
+        }
+        const tt = self.check_expression(a, f, tn)
+        self.check_assignable(a, f, t, tt, tn)
     }
 
     // TS7041: this in an arrow function whose this container is a script's
@@ -11084,6 +11394,35 @@ fn is_same_scoped_binding_element(f: ast.AstStore, n: ast.NodeId, decl: ast.Node
         p = f.parent(p)
     }
     return p != ast.NODE_ID_NONE and root_declaration(f, p) == root_declaration(f, decl)
+}
+
+// `const` as an assertion's type (a const assertion: x as const, <const>x).
+fn is_const_type_reference(f: ast.AstStore, n: ast.NodeId) bool {
+    if (n == ast.NODE_ID_NONE or f.kind(n) != kind_gen.KIND_TYPE_REFERENCE) {
+        return false
+    }
+    const tr = f.type_reference_node(n)
+    return tr.type_name != ast.NODE_ID_NONE and f.kind(tr.type_name) == kind_gen.KIND_IDENTIFIER and f.identifier(tr.type_name).text == "const" and @len(f.node_list_nodes(tr.type_arguments)) == 0
+}
+
+// isValidConstAssertionArgument; an access is taken as an enum member's.
+fn is_valid_const_assertion_argument(f: ast.AstStore, n: ast.NodeId) bool {
+    const k = f.kind(n)
+    if (k == kind_gen.KIND_STRING_LITERAL or k == kind_gen.KIND_NO_SUBSTITUTION_TEMPLATE_LITERAL or k == kind_gen.KIND_NUMERIC_LITERAL or
+        k == kind_gen.KIND_BIG_INT_LITERAL or k == kind_gen.KIND_TRUE_KEYWORD or k == kind_gen.KIND_FALSE_KEYWORD or
+        k == kind_gen.KIND_ARRAY_LITERAL_EXPRESSION or k == kind_gen.KIND_OBJECT_LITERAL_EXPRESSION or k == kind_gen.KIND_TEMPLATE_EXPRESSION or
+        k == kind_gen.KIND_PROPERTY_ACCESS_EXPRESSION or k == kind_gen.KIND_ELEMENT_ACCESS_EXPRESSION) {
+        return true
+    }
+    if (k == kind_gen.KIND_PARENTHESIZED_EXPRESSION) {
+        return is_valid_const_assertion_argument(f, f.parenthesized_expression(n).expression)
+    }
+    if (k == kind_gen.KIND_PREFIX_UNARY_EXPRESSION) {
+        const pu = f.prefix_unary_expression(n)
+        const ok = f.kind(pu.operand)
+        return pu.operator == kind_gen.KIND_MINUS_TOKEN and (ok == kind_gen.KIND_NUMERIC_LITERAL or ok == kind_gen.KIND_BIG_INT_LITERAL)
+    }
+    return false
 }
 
 fn is_binding_pattern(f: ast.AstStore, n: ast.NodeId) bool {

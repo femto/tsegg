@@ -545,3 +545,50 @@ file /accessors4/a.ts
   semantic TS2302 /accessors4/a.ts(54,55): Static members cannot reference class type parameters.
   semantic TS2302 /accessors4/a.ts(105,106): Static members cannot reference class type parameters.
   semantic TS2302 /accessors4/a.ts(168,169): Static members cannot reference class type parameters.
+=== /implicitany/tsconfig.json
+file /implicitany/a.ts
+  semantic TS7006 /implicitany/a.ts(12,13): Parameter 'x' implicitly has an 'any' type.
+  semantic TS7006 /implicitany/a.ts(74,75): Parameter 'y' implicitly has an 'any' type.
+  semantic TS7019 /implicitany/a.ts(112,119): Rest parameter 'rest' implicitly has an 'any[]' type.
+  semantic TS7006 /implicitany/a.ts(151,152): Parameter 'p' implicitly has an 'any' type.
+  semantic TS7006 /implicitany/a.ts(180,181): Parameter 'q' implicitly has an 'any' type.
+  semantic TS7031 /implicitany/a.ts(202,203): Binding element 'a' implicitly has an 'any' type.
+  semantic TS7031 /implicitany/a.ts(205,206): Binding element 'b' implicitly has an 'any' type.
+  semantic TS7010 /implicitany/a.ts(241,243): 'f6', which lacks return-type annotation, implicitly has an 'any' return type.
+  semantic TS7006 /implicitany/a.ts(244,245): Parameter 'x' implicitly has an 'any' type.
+  semantic TS7006 /implicitany/a.ts(259,260): Parameter 'x' implicitly has an 'any' type.
+  semantic TS7006 /implicitany/a.ts(288,289): Parameter 'x' implicitly has an 'any' type.
+  semantic TS7006 /implicitany/a.ts(315,316): Parameter 'x' implicitly has an 'any' type.
+  semantic TS7006 /implicitany/a.ts(416,417): Parameter 'x' implicitly has an 'any' type.
+  semantic TS7006 /implicitany/a.ts(438,439): Parameter 'x' implicitly has an 'any' type.
+  semantic TS7006 /implicitany/a.ts(488,489): Parameter 'w' implicitly has an 'any' type.
+  semantic TS7031 /implicitany/a.ts(520,521): Binding element 'c' implicitly has an 'any' type.
+  semantic TS7031 /implicitany/a.ts(523,524): Binding element 'd' implicitly has an 'any' type.
+=== /implicitthis/tsconfig.json
+file /implicitthis/a.ts
+  semantic TS2683 /implicitthis/a.ts(23,27): 'this' implicitly has type 'any' because it does not have a type annotation.
+  semantic TS2683 /implicitthis/a.ts(100,104): 'this' implicitly has type 'any' because it does not have a type annotation.
+  semantic TS2683 /implicitthis/a.ts(197,201): 'this' implicitly has type 'any' because it does not have a type annotation.
+  semantic TS2683 /implicitthis/a.ts(348,352): 'this' implicitly has type 'any' because it does not have a type annotation.
+  semantic TS2683 /implicitthis/a.ts(476,480): 'this' implicitly has type 'any' because it does not have a type annotation.
+=== /implicitany2/tsconfig.json
+file /implicitany2/a.ts
+  semantic TS2345 /implicitany2/a.ts(8,31): Argument of type '(x: any, i: any, arr: any, extra: any) => any' is not assignable to parameter of type '(value: number, index: number, array: number[]) => any'.
+  semantic TS7006 /implicitany2/a.ts(9,10): Parameter 'x' implicitly has an 'any' type.
+  semantic TS7006 /implicitany2/a.ts(12,13): Parameter 'i' implicitly has an 'any' type.
+  semantic TS7006 /implicitany2/a.ts(15,18): Parameter 'arr' implicitly has an 'any' type.
+  semantic TS7006 /implicitany2/a.ts(20,25): Parameter 'extra' implicitly has an 'any' type.
+  semantic TS7006 /implicitany2/a.ts(78,79): Parameter 'x' implicitly has an 'any' type.
+  semantic TS7020 /implicitany2/a.ts(111,115): Call signature, which lacks return-type annotation, implicitly has an 'any' return type.
+  semantic TS7006 /implicitany2/a.ts(112,113): Parameter 'a' implicitly has an 'any' type.
+  semantic TS7013 /implicitany2/a.ts(116,124): Construct signature, which lacks return-type annotation, implicitly has an 'any' return type.
+  semantic TS7006 /implicitany2/a.ts(121,122): Parameter 'b' implicitly has an 'any' type.
+  semantic TS2322 /implicitany2/a.ts(186,187): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /implicitany2/a.ts(253,254): Type 'number' is not assignable to type 'string'.
+  semantic TS2683 /implicitany2/a.ts(305,309): 'this' implicitly has type 'any' because it does not have a type annotation.
+  semantic TS2683 /implicitany2/a.ts(354,358): 'this' implicitly has type 'any' because it does not have a type annotation.
+  semantic TS2683 /implicitany2/a.ts(448,452): 'this' implicitly has type 'any' because it does not have a type annotation.
+  semantic TS7031 /implicitany2/a.ts(479,480): Binding element 'a' implicitly has an 'any' type.
+  semantic TS7031 /implicitany2/a.ts(483,484): Binding element 'b' implicitly has an 'any' type.
+  semantic TS7041 /implicitany2/a.ts(576,580): The containing arrow function captures the global value of 'this'.
+  semantic TS7006 /implicitany2/a.ts(605,613): Parameter 'z' implicitly has an 'any' type.

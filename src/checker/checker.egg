@@ -35,6 +35,7 @@ const CheckerOptions = struct {
     strict_function_types: bool
     strict_bind_call_apply: bool
     no_implicit_any: bool
+    no_implicit_this: bool
 }
 
 fn default_checker_options() CheckerOptions {
@@ -43,6 +44,7 @@ fn default_checker_options() CheckerOptions {
         .strict_bind_call_apply = true,
         .strict_function_types = true,
         .no_implicit_any = true,
+        .no_implicit_this = true,
     }
 }
 
@@ -292,6 +294,7 @@ const Checker = struct {
     apparent_resolved: bool // resolve_apparent_types has run
     provisional_decls: bool // hoist_values is defining functions before inferring them
     pending_contextual_sig: types.SignatureId // the contextual signature for the function checked next
+    implicit_this: bool // this is implicitly any here: in a function with no declared or contextual this (TS2683)
     param_context_sig: types.SignatureId // the contextual signature unannotated parameters take their types from
     param_context_index: i64 // the position of the parameter being resolved
     pending_contextual_return: types.TypeId // the contextual signature's return type for the function checked next
@@ -3662,6 +3665,9 @@ const Checker = struct {
             self.check_json_module(a, f, file, stmts)
             return
         }
+        if (self.opts.no_implicit_any) {
+            self.check_bodiless_signatures(a, f, file)
+        }
         if (!ast_util.is_external_or_common_js_module(f, file)) {
             for (stmts) |s| {
                 self.check_statement(a, f, s)
@@ -3698,6 +3704,9 @@ const Checker = struct {
         }
         const sf = f.source_file(sf_id)
         const stmts = f.node_list_nodes(sf.statements)
+        if (self.opts.no_implicit_any) {
+            self.check_bodiless_signatures(a, f, sf_id)
+        }
         self.hoist_declarations(a, f, stmts)
         var i: i64 = 0
         while (i < @len(stmts)) {
@@ -5077,6 +5086,10 @@ const Checker = struct {
         } else if (check_init and p.initializer != ast.NODE_ID_NONE) {
             const init_t = self.check_expression(a, f, p.initializer)
             pt = self.widen_literal_type(init_t)
+        } else if (p.initializer == ast.NODE_ID_NONE and is_rest) {
+            pt = self.ts.new_array_type(a, self.ts.any_type, false)
+        } else if (p.initializer == ast.NODE_ID_NONE and p.name != ast.NODE_ID_NONE and (f.kind(p.name) == kind_gen.KIND_OBJECT_BINDING_PATTERN or f.kind(p.name) == kind_gen.KIND_ARRAY_BINDING_PATTERN)) {
+            pt = self.binding_pattern_type(a, f, p.name)
         }
         const add_undef = if (for_body) (p.question_token != ast.NODE_ID_NONE and p.initializer == ast.NODE_ID_NONE) else is_opt
         if (add_undef and !is_rest) {
@@ -5931,6 +5944,8 @@ const Checker = struct {
                 const saved_this_param = self.current_this_param
                 const saved_this_used = self.this_param_used
                 const saved_cls_name = self.class_name_text
+                const saved_class_implicit_this = self.implicit_this
+                self.implicit_this = false
                 self.class_name_text = if (cd.name != ast.NODE_ID_NONE and f.kind(cd.name) == kind_gen.KIND_IDENTIFIER) f.identifier(cd.name).text else ""
                 if (cd.name != ast.NODE_ID_NONE and f.kind(cd.name) == kind_gen.KIND_IDENTIFIER) {
                     self.current_this_type = self.lookup_type(a, f, f.identifier(cd.name).text)
@@ -6038,6 +6053,20 @@ const Checker = struct {
                                 self.truncate_forbidden(a, forbidden_mark)
                             }
                         }
+                        kind_gen.KIND_CLASS_STATIC_BLOCK_DECLARATION => {
+                            // this is the constructor.
+                            const sb_body = f.class_static_block_declaration(m).body
+                            if (sb_body != ast.NODE_ID_NONE) {
+                                const forbidden_mark = @len(self.static_forbidden_tps)
+                                const inst_this = self.current_this_type
+                                const inst_param = self.current_this_param
+                                self.enter_static_this(a, cd)
+                                self.check_statement(a, f, sb_body)
+                                self.current_this_type = inst_this
+                                self.current_this_param = inst_param
+                                self.truncate_forbidden(a, forbidden_mark)
+                            }
+                        }
                         kind_gen.KIND_GET_ACCESSOR => {
                             // An inferred getter is checked with the methods.
                             if (self.provisional_members.get(m) == null) {
@@ -6081,6 +6110,7 @@ const Checker = struct {
                 self.current_this_param = saved_this_param
                 self.this_param_used = saved_this_used
                 self.class_name_text = saved_cls_name
+                self.implicit_this = saved_class_implicit_this
             }
             kind_gen.KIND_RETURN_STATEMENT => {
                 const rs = f.return_statement(n)
@@ -6284,9 +6314,25 @@ const Checker = struct {
             if (!te.is_this_parameter(f, params[i])) {
                 self.param_context_sig = ctx_sig
                 self.param_context_index = pos
+                const ppd = f.parameter_declaration(params[i])
+                var contextual = false
+                if (ppd.type_ == ast.NODE_ID_NONE and ctx_sig != types.SIGNATURE_ID_NONE) {
+                    const cti = if (ppd.dot_dot_dot_token != ast.NODE_ID_NONE) self.contextual_rest_type_at(a, ctx_sig, pos) else self.contextual_param_type_at(ctx_sig, pos)
+                    contextual = cti != types.TYPE_ID_NONE
+                }
                 pos = pos + 1
                 const pinfo = self.resolve_param(a, f, params[i], true, true)
-                self.define_binding(a, pinfo.name, pinfo.type_id, false, self.scope_depth, params[i], VALUE_BINDING_PARAMETER)
+                // Neither annotated, contextually typed nor initialized: any
+                // (reportImplicitAny).
+                const implicit = self.opts.no_implicit_any and ppd.type_ == ast.NODE_ID_NONE and ppd.initializer == ast.NODE_ID_NONE and !contextual
+                if (ppd.name != ast.NODE_ID_NONE and (f.kind(ppd.name) == kind_gen.KIND_OBJECT_BINDING_PATTERN or f.kind(ppd.name) == kind_gen.KIND_ARRAY_BINDING_PATTERN)) {
+                    self.bind_pattern_elements(a, f, ppd.name, pinfo.type_id, implicit)
+                } else {
+                    self.define_binding(a, pinfo.name, pinfo.type_id, false, self.scope_depth, params[i], VALUE_BINDING_PARAMETER)
+                    if (implicit) {
+                        self.report_implicit_any_param(a, f, params[i])
+                    }
+                }
             } else {
                 const this_node = f.parameter_declaration(params[i]).type_
                 if (this_node != ast.NODE_ID_NONE) {
@@ -6297,6 +6343,44 @@ const Checker = struct {
         }
         // The body has no contextual signature of this function's.
         self.param_context_sig = types.SIGNATURE_ID_NONE
+        // this in a function (not an arrow): its this parameter's, else a
+        // contextual one (getContextualThisParameterType), else implicitly
+        // any. Methods, constructors and accessors have the class's or the
+        // literal's.
+        const saved_implicit_this = self.implicit_this
+        const this_fn = if (body != ast.NODE_ID_NONE) f.parent(body) else ast.NODE_ID_NONE
+        if (this_fn != ast.NODE_ID_NONE and (f.kind(this_fn) == kind_gen.KIND_FUNCTION_DECLARATION or f.kind(this_fn) == kind_gen.KIND_FUNCTION_EXPRESSION)) {
+            var declared_this = false
+            for (params) |pn| {
+                if (te.is_this_parameter(f, pn) and f.parameter_declaration(pn).type_ != ast.NODE_ID_NONE) {
+                    declared_this = true
+                }
+            }
+            if (!declared_this) {
+                self.implicit_this = false
+                const ctx_this = if (ctx_sig != types.SIGNATURE_ID_NONE) self.ts.signature(ctx_sig).this_type else types.TYPE_ID_NONE
+                if (ctx_this != types.TYPE_ID_NONE) {
+                    self.current_this_type = ctx_this
+                } else if (f.kind(this_fn) == kind_gen.KIND_FUNCTION_EXPRESSION and self.contextual_this_site(f, this_fn) != ast.NODE_ID_NONE) {
+                    // A property of an object literal (this the literal,
+                    // not modeled: any), or obj.x = function: this is obj.
+                    const site = self.contextual_this_site(f, this_fn)
+                    if (f.kind(site) == kind_gen.KIND_OBJECT_LITERAL_EXPRESSION) {
+                        self.current_this_type = types.TYPE_ID_NONE
+                    } else {
+                        const site_t = self.get_type_of_expression(a, f, site)
+                        self.current_this_type = self.widen_literal_type(site_t)
+                    }
+                } else {
+                    self.current_this_type = types.TYPE_ID_NONE
+                    self.implicit_this = true
+                }
+            } else {
+                self.implicit_this = false
+            }
+        } else if (this_fn != ast.NODE_ID_NONE and f.kind(this_fn) != kind_gen.KIND_ARROW_FUNCTION) {
+            self.implicit_this = false
+        }
         const saved_ret = self.current_return_type
         const saved_returns = @len(self.inferred_returns)
         self.current_return_type = if (ret_node != ast.NODE_ID_NONE) self.get_type_from_type_node(a, f, ret_node) else types.TYPE_ID_NONE
@@ -6418,6 +6502,7 @@ const Checker = struct {
         self.saw_bare_return = saved_bare
         self.current_function_async = saved_async
         self.current_this_type = saved_this
+        self.implicit_this = saved_implicit_this
         self.pop_scope(a)
         // The signature binds its type parameters afresh; the inferred return
         // refers to the body's, so it is kept with them (rebind_inferred_return).
@@ -6865,7 +6950,32 @@ const Checker = struct {
         // signature (getContextuallyTypedParameterType), in the body and in
         // the signature made for the function.
         const saved_param_sig = self.param_context_sig
-        const fn_ctx_sig = self.pending_contextual_sig
+        var fn_ctx_sig = self.pending_contextual_sig
+        // isAritySmaller: a contextual signature without a rest parameter and
+        // with fewer parameters than the function's leading required ones
+        // does not type it.
+        if (fn_ctx_sig != types.SIGNATURE_ID_NONE) {
+            const cps = self.ts.params_of(self.ts.signature(fn_ctx_sig).params)
+            const has_rest = @len(cps) > 0 and cps[@len(cps) - 1].is_rest
+            var required: i64 = 0
+            var stop = false
+            for (f.node_list_nodes(param_list)) |pn| {
+                const pd = f.parameter_declaration(pn)
+                if (te.is_this_parameter(f, pn)) {
+                    continue
+                }
+                if (pd.initializer != ast.NODE_ID_NONE or pd.question_token != ast.NODE_ID_NONE or pd.dot_dot_dot_token != ast.NODE_ID_NONE) {
+                    stop = true
+                }
+                if (!stop) {
+                    required = required + 1
+                }
+            }
+            if (!has_rest and @len(cps) < required) {
+                fn_ctx_sig = types.SIGNATURE_ID_NONE
+                self.pending_contextual_return = types.TYPE_ID_NONE
+            }
+        }
         self.param_context_sig = fn_ctx_sig
         self.pending_contextual_sig = types.SIGNATURE_ID_NONE
         const ret = self.check_function_body(a, f, tp_list, param_list, ret_node, body)
@@ -7789,6 +7899,11 @@ const Checker = struct {
             kind_gen.KIND_FALSE_KEYWORD => { return self.ts.false_type }
             kind_gen.KIND_NULL_KEYWORD => { return self.ts.null_type }
             kind_gen.KIND_THIS_KEYWORD => {
+                if (self.implicit_this and self.current_this_type == types.TYPE_ID_NONE and self.opts.no_implicit_this) {
+                    self.error_at_node(a, f, n, dg.X_THIS_IMPLICITLY_HAS_TYPE_ANY_BECAUSE_IT_DOES_NOT_HAVE_A_TYPE_ANNOTATION, [_]str{ "" }[0..0])
+                } else if (!self.implicit_this and self.current_this_type == types.TYPE_ID_NONE and self.opts.no_implicit_this and self.arrow_captures_global_this(f, n)) {
+                    self.error_at_node(a, f, n, dg.THE_CONTAINING_ARROW_FUNCTION_CAPTURES_THE_GLOBAL_VALUE_OF_THIS, [_]str{ "" }[0..0])
+                }
                 return if (self.current_this_type != types.TYPE_ID_NONE) self.current_this_type else self.ts.any_type
             }
             kind_gen.KIND_IDENTIFIER => {
@@ -8539,6 +8654,258 @@ const Checker = struct {
 
     // The type of an identifier referencing a variable or parameter, narrowed by
     // control flow (Go: checkIdentifier).
+    // Signatures without a body (declarations, overloads, function types,
+    // interface members), which are never checked as functions: their
+    // unannotated parameters are implicitly any, as is a missing return
+    // type (TS7010, TS7020, TS7013).
+    fn check_bodiless_signatures(inout self: Checker, a: Allocator, f: ast.AstStore, file: ast.NodeId) void {
+        var stack: Buf(ast.NodeId) = .empty
+        defer a.free(stack)
+        a.push(&stack, file)
+        while (a.pop(&stack)) |n| {
+            const k = f.kind(n)
+            var params = ast.NODE_LIST_ID_NONE
+            var ret_missing = false
+            var name = ast.NODE_ID_NONE
+            if (k == kind_gen.KIND_FUNCTION_TYPE) {
+                params = f.function_type_node(n).parameters
+            } else if (k == kind_gen.KIND_CONSTRUCTOR_TYPE) {
+                params = f.constructor_type_node(n).parameters
+            } else if (k == kind_gen.KIND_CALL_SIGNATURE) {
+                params = f.call_signature_declaration(n).parameters
+                ret_missing = f.call_signature_declaration(n).type_ == ast.NODE_ID_NONE
+            } else if (k == kind_gen.KIND_CONSTRUCT_SIGNATURE) {
+                params = f.construct_signature_declaration(n).parameters
+                ret_missing = f.construct_signature_declaration(n).type_ == ast.NODE_ID_NONE
+            } else if (k == kind_gen.KIND_METHOD_SIGNATURE) {
+                params = f.method_signature_declaration(n).parameters
+                ret_missing = f.method_signature_declaration(n).type_ == ast.NODE_ID_NONE
+                name = f.method_signature_declaration(n).name
+            } else if (k == kind_gen.KIND_FUNCTION_DECLARATION and f.function_declaration(n).body == ast.NODE_ID_NONE) {
+                params = f.function_declaration(n).parameters
+                ret_missing = f.function_declaration(n).type_ == ast.NODE_ID_NONE
+                name = f.function_declaration(n).name
+            } else if (k == kind_gen.KIND_METHOD_DECLARATION and f.method_declaration(n).body == ast.NODE_ID_NONE) {
+                params = f.method_declaration(n).parameters
+                ret_missing = f.method_declaration(n).type_ == ast.NODE_ID_NONE
+                name = f.method_declaration(n).name
+            } else if (k == kind_gen.KIND_CONSTRUCTOR and f.constructor_declaration(n).body == ast.NODE_ID_NONE) {
+                params = f.constructor_declaration(n).parameters
+            }
+            if (params != ast.NODE_LIST_ID_NONE) {
+                for (f.node_list_nodes(params)) |pn| {
+                    const pd = f.parameter_declaration(pn)
+                    if (!te.is_this_parameter(f, pn) and pd.type_ == ast.NODE_ID_NONE and pd.initializer == ast.NODE_ID_NONE and pd.name != ast.NODE_ID_NONE) {
+                        if (f.kind(pd.name) == kind_gen.KIND_IDENTIFIER) {
+                            self.report_implicit_any_param(a, f, pn)
+                        } else {
+                            self.report_implicit_pattern(a, f, pd.name)
+                        }
+                    }
+                }
+                if (ret_missing and k == kind_gen.KIND_CALL_SIGNATURE) {
+                    self.error_at_node(a, f, n, dg.CALL_SIGNATURE_WHICH_LACKS_RETURN_TYPE_ANNOTATION_IMPLICITLY_HAS_AN_ANY_RETURN_TYPE, [_]str{ "" }[0..0])
+                } else if (ret_missing and k == kind_gen.KIND_CONSTRUCT_SIGNATURE) {
+                    self.error_at_node(a, f, n, dg.CONSTRUCT_SIGNATURE_WHICH_LACKS_RETURN_TYPE_ANNOTATION_IMPLICITLY_HAS_AN_ANY_RETURN_TYPE, [_]str{ "" }[0..0])
+                } else if (ret_missing and name != ast.NODE_ID_NONE and has_literal_property_name(f, name)) {
+                    self.error_at_node(a, f, name, dg.X_0_WHICH_LACKS_RETURN_TYPE_ANNOTATION_IMPLICITLY_HAS_AN_1_RETURN_TYPE, [_]str{ literal_property_name(f, name), "any" }[0..])
+                }
+            }
+            _ = f.for_each_child(n, fn(c: ast.NodeId) bool {
+                a.push(&stack, c)
+                return false
+            })
+        }
+    }
+
+    // TS7031 for each uninitialized name of a binding pattern.
+    fn report_implicit_pattern(inout self: Checker, a: Allocator, f: ast.AstStore, pat: ast.NodeId) void {
+        for (f.node_list_nodes(f.binding_pattern(pat).elements)) |el| {
+            if (f.kind(el) == kind_gen.KIND_BINDING_ELEMENT) {
+                const be = f.binding_element(el)
+                if (be.initializer == ast.NODE_ID_NONE and be.name != ast.NODE_ID_NONE) {
+                    if (f.kind(be.name) == kind_gen.KIND_IDENTIFIER) {
+                        self.error_at_node(a, f, el, dg.BINDING_ELEMENT_0_IMPLICITLY_HAS_AN_1_TYPE, [_]str{ f.identifier(be.name).text, "any" }[0..])
+                    } else {
+                        self.report_implicit_pattern(a, f, be.name)
+                    }
+                }
+            }
+        }
+    }
+
+    // TS7006, or TS7019 for a rest parameter: a parameter implicitly any.
+    fn report_implicit_any_param(inout self: Checker, a: Allocator, f: ast.AstStore, p_node: ast.NodeId) void {
+        const pd = f.parameter_declaration(p_node)
+        if (pd.name == ast.NODE_ID_NONE or f.kind(pd.name) != kind_gen.KIND_IDENTIFIER) {
+            return
+        }
+        const nm = f.identifier(pd.name).text
+        if (pd.dot_dot_dot_token != ast.NODE_ID_NONE) {
+            self.error_at_node(a, f, p_node, dg.REST_PARAMETER_0_IMPLICITLY_HAS_AN_ANY_TYPE, [_]str{ nm }[0..])
+        } else {
+            self.error_at_node(a, f, p_node, dg.PARAMETER_0_IMPLICITLY_HAS_AN_1_TYPE, [_]str{ nm, "any" }[0..])
+        }
+    }
+
+    // The type a binding pattern implies (getTypeFromBindingPattern): an
+    // object of its properties, optional when initialized, or a tuple of
+    // its elements; each any, an initializer's widened type, or a nested
+    // pattern's.
+    fn binding_pattern_type(inout self: Checker, a: Allocator, f: ast.AstStore, pat: ast.NodeId) types.TypeId {
+        const is_obj = f.kind(pat) == kind_gen.KIND_OBJECT_BINDING_PATTERN
+        var props: Buf(types.PropertyInfo) = .empty
+        defer a.free(props)
+        var els: Buf(types.TypeId) = .empty
+        defer a.free(els)
+        var fls: Buf(tf.ElementFlags) = .empty
+        defer a.free(fls)
+        for (f.node_list_nodes(f.binding_pattern(pat).elements)) |el| {
+            if (f.kind(el) != kind_gen.KIND_BINDING_ELEMENT) {
+                a.push(&els, self.ts.any_type)
+                a.push(&fls, tf.ELEMENT_FLAGS_OPTIONAL)
+                continue
+            }
+            const be = f.binding_element(el)
+            var et = self.ts.any_type
+            if (be.initializer != ast.NODE_ID_NONE) {
+                self.suppress_diags = self.suppress_diags + 1
+                const bit = self.check_expression(a, f, be.initializer)
+                et = self.widen_literal_type(bit)
+                self.suppress_diags = self.suppress_diags - 1
+            } else if (be.name != ast.NODE_ID_NONE and f.kind(be.name) != kind_gen.KIND_IDENTIFIER) {
+                et = self.binding_pattern_type(a, f, be.name)
+            }
+            if (is_obj) {
+                const pn = if (be.property_name != ast.NODE_ID_NONE) be.property_name else be.name
+                if (be.dot_dot_dot_token == ast.NODE_ID_NONE and pn != ast.NODE_ID_NONE and has_literal_property_name(f, pn)) {
+                    a.push(&props, types.PropertyInfo{
+                        .name = literal_property_name(f, pn),
+                        .type_id = et,
+                        .is_optional = be.initializer != ast.NODE_ID_NONE,
+                        .is_readonly = false,
+                        .is_method = false,
+                        .written_name = "",
+                    })
+                }
+            } else if (be.dot_dot_dot_token != ast.NODE_ID_NONE) {
+                a.push(&els, self.ts.new_array_type(a, self.ts.any_type, false))
+                a.push(&fls, tf.ELEMENT_FLAGS_REST)
+            } else {
+                a.push(&els, et)
+                a.push(&fls, if (be.initializer != ast.NODE_ID_NONE) tf.ELEMENT_FLAGS_OPTIONAL else tf.ELEMENT_FLAGS_REQUIRED)
+            }
+        }
+        if (is_obj) {
+            return self.new_object_literal_type(a, props[0..])
+        }
+        return self.ts.new_tuple_type(a, els[0..], fls[0..], false)
+    }
+
+    // A parameter's binding pattern: each name bound to its part of t, an
+    // initializer's type standing in for undefined; implicit when the
+    // parameter is implicitly any (TS7031 for an uninitialized name).
+    fn bind_pattern_elements(inout self: Checker, a: Allocator, f: ast.AstStore, pat: ast.NodeId, t: types.TypeId, implicit: bool) void {
+        const is_obj = f.kind(pat) == kind_gen.KIND_OBJECT_BINDING_PATTERN
+        const t_any = t == types.TYPE_ID_NONE or tf.type_flags_has(self.ts.flags(t), tf.TYPE_FLAGS_ANY)
+        var idx: i64 = 0
+        for (f.node_list_nodes(f.binding_pattern(pat).elements)) |el| {
+            if (f.kind(el) == kind_gen.KIND_BINDING_ELEMENT) {
+                const be = f.binding_element(el)
+                var et = self.ts.any_type
+                if (!t_any) {
+                    if (is_obj) {
+                        if (be.dot_dot_dot_token != ast.NODE_ID_NONE) {
+                            et = t
+                        } else {
+                            const pn = if (be.property_name != ast.NODE_ID_NONE) be.property_name else be.name
+                            if (pn != ast.NODE_ID_NONE and has_literal_property_name(f, pn)) {
+                                const pt = self.get_property_type(a, t, literal_property_name(f, pn))
+                                if (pt != types.TYPE_ID_NONE) {
+                                    et = pt
+                                }
+                            }
+                        }
+                    } else if (self.ts.kind(t) == types.TYPE_KIND_ARRAY) {
+                        et = if (be.dot_dot_dot_token != ast.NODE_ID_NONE) t else self.ts.arrays[self.ts.data_idx(t)].element_type
+                    } else if (self.ts.kind(t) == types.TYPE_KIND_TUPLE and be.dot_dot_dot_token == ast.NODE_ID_NONE) {
+                        const tels = self.ts.type_ids_of(self.ts.tuples[self.ts.data_idx(t)].element_types)
+                        if (idx < @len(tels)) {
+                            et = tels[idx]
+                        }
+                    }
+                }
+                if (be.initializer != ast.NODE_ID_NONE) {
+                    const bit = self.check_expression(a, f, be.initializer)
+                    const it = self.widen_literal_type(bit)
+                    et = if (tf.type_flags_has(self.ts.flags(et), tf.TYPE_FLAGS_ANY)) it else self.ts.get_union_type(a, [_]types.TypeId{ self.remove_undefined(a, et), it }[0..])
+                }
+                const el_implicit = implicit and be.initializer == ast.NODE_ID_NONE
+                if (be.name != ast.NODE_ID_NONE and f.kind(be.name) == kind_gen.KIND_IDENTIFIER) {
+                    self.define_binding(a, f.identifier(be.name).text, et, false, self.scope_depth, el, VALUE_BINDING_PARAMETER)
+                    if (el_implicit) {
+                        self.error_at_node(a, f, el, dg.BINDING_ELEMENT_0_IMPLICITLY_HAS_AN_1_TYPE, [_]str{ f.identifier(be.name).text, "any" }[0..])
+                    }
+                } else if (be.name != ast.NODE_ID_NONE) {
+                    self.bind_pattern_elements(a, f, be.name, et, el_implicit)
+                }
+            }
+            idx = idx + 1
+        }
+    }
+
+    // TS7041: this in an arrow function whose this container is a script's
+    // top level (this there is globalThis).
+    fn arrow_captures_global_this(self: Checker, f: ast.AstStore, n: ast.NodeId) bool {
+        var in_arrow = false
+        var p = f.parent(n)
+        while (p != ast.NODE_ID_NONE) {
+            const k = f.kind(p)
+            if (k == kind_gen.KIND_ARROW_FUNCTION) {
+                in_arrow = true
+            } else if (k == kind_gen.KIND_SOURCE_FILE) {
+                return in_arrow and !ast_util.is_external_or_common_js_module(f, p)
+            } else if (k == kind_gen.KIND_FUNCTION_DECLARATION or k == kind_gen.KIND_FUNCTION_EXPRESSION or k == kind_gen.KIND_METHOD_DECLARATION or
+                k == kind_gen.KIND_CONSTRUCTOR or k == kind_gen.KIND_GET_ACCESSOR or k == kind_gen.KIND_SET_ACCESSOR or k == kind_gen.KIND_CLASS_DECLARATION or
+                k == kind_gen.KIND_CLASS_EXPRESSION or k == kind_gen.KIND_MODULE_DECLARATION or k == kind_gen.KIND_PROPERTY_DECLARATION or k == kind_gen.KIND_CLASS_STATIC_BLOCK_DECLARATION) {
+                return false
+            }
+            p = f.parent(p)
+        }
+        return false
+    }
+
+    // Where a function expression's this is contextual
+    // (getContextualThisParameterType): the object literal it is a property
+    // of, or obj in obj.x = function / obj[x] = function; else NONE.
+    fn contextual_this_site(self: Checker, f: ast.AstStore, fe: ast.NodeId) ast.NodeId {
+        var child = fe
+        var p = f.parent(fe)
+        while (p != ast.NODE_ID_NONE and f.kind(p) == kind_gen.KIND_PARENTHESIZED_EXPRESSION) {
+            child = p
+            p = f.parent(p)
+        }
+        if (p == ast.NODE_ID_NONE) {
+            return ast.NODE_ID_NONE
+        }
+        if (f.kind(p) == kind_gen.KIND_PROPERTY_ASSIGNMENT and f.parent(p) != ast.NODE_ID_NONE and f.kind(f.parent(p)) == kind_gen.KIND_OBJECT_LITERAL_EXPRESSION) {
+            return f.parent(p)
+        }
+        if (f.kind(p) == kind_gen.KIND_BINARY_EXPRESSION) {
+            const be = f.binary_expression(p)
+            if (be.right == child and f.kind(be.operator_token) == kind_gen.KIND_EQUALS_TOKEN) {
+                const lk = f.kind(be.left)
+                if (lk == kind_gen.KIND_PROPERTY_ACCESS_EXPRESSION) {
+                    return f.property_access_expression(be.left).expression
+                }
+                if (lk == kind_gen.KIND_ELEMENT_ACCESS_EXPRESSION) {
+                    return f.element_access_expression(be.left).expression
+                }
+            }
+        }
+        return ast.NODE_ID_NONE
+    }
+
     // The value binding of a class declaration's constructor: by its name,
     // or an anonymous (default-exported) class's under default, or -1.
     fn class_ctor_value(self: Checker, f: ast.AstStore, cls: ast.NodeId) i64 {
@@ -10733,6 +11100,7 @@ fn check_program(a: Allocator, f: ast.AstStore, sink symbols: sym.SymbolStore, s
         .provisional_decls = false,
         .apparent_resolved = false,
         .pending_contextual_sig = types.SIGNATURE_ID_NONE,
+        .implicit_this = false,
         .param_context_sig = types.SIGNATURE_ID_NONE,
         .param_context_index = 0,
         .pending_contextual_return = types.TYPE_ID_NONE,

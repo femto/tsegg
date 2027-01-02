@@ -636,3 +636,29 @@ file /vardestr3/a.ts
   semantic TS2322 /vardestr3/a.ts(248,249): Type 'number' is not assignable to type 'string'.
   semantic TS2322 /vardestr3/a.ts(347,349): Type 'string' is not assignable to type 'number'.
   semantic TS2322 /vardestr3/a.ts(441,443): Type 'string | number' is not assignable to type 'string'.
+=== /constassert/tsconfig.json
+file /constassert/a.ts
+  semantic TS2322 /constassert/a.ts(36,38): Type 'readonly [1, "x"]' is not assignable to type 'number'.
+  semantic TS2322 /constassert/a.ts(104,106): Type '{ readonly k: "v"; readonly n: { readonly m: 1; }; }' is not assignable to type 'number'.
+  semantic TS2540 /constassert/a.ts(124,125): Cannot assign to 'k' because it is a read-only property.
+  semantic TS2339 /constassert/a.ts(136,140): Property 'push' does not exist on type 'readonly [1, "x"]'.
+  semantic TS2322 /constassert/a.ts(178,180): Type 'string' is not assignable to type 'number'.
+  semantic TS2322 /constassert/a.ts(236,238): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /constassert/a.ts(288,290): Type 'readonly ["a", 2]' is not assignable to type 'string'.
+  semantic TS2322 /constassert/a.ts(344,346): Type 'readonly [true, readonly [1]]' is not assignable to type 'number'.
+  semantic TS4104 /constassert/a.ts(401,403): The type 'readonly [1, "x"]' is 'readonly' and cannot be assigned to the mutable type '[1, "x"]'.
+=== /destrassign/tsconfig.json
+file /destrassign/a.ts
+  semantic TS2322 /destrassign/a.ts(50,52): Type 'string' is not assignable to type 'number'.
+  semantic TS2322 /destrassign/a.ts(54,56): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /destrassign/a.ts(89,91): Type 'string' is not assignable to type 'number'.
+  semantic TS2339 /destrassign/a.ts(174,178): Property 'nope' does not exist on type '{ ox: number; }'.
+  semantic TS2322 /destrassign/a.ts(333,335): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /destrassign/a.ts(337,339): Type 'string' is not assignable to type 'number'.
+=== /constassert2/tsconfig.json
+file /constassert2/a.ts
+  semantic TS2322 /constassert2/a.ts(30,32): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /constassert2/a.ts(80,82): Type 'string' is not assignable to type 'number'.
+  semantic TS2322 /constassert2/a.ts(154,156): Type '{ readonly list: readonly [1, 2]; readonly flag: false; }' is not assignable to type 'number'.
+  semantic TS1355 /constassert2/a.ts(270,273): A 'const' assertion can only be applied to references to enum members, or string, number, boolean, array, or object literals.
+  semantic TS2322 /constassert2/a.ts(361,363): Type 'string' is not assignable to type 'number'.

@@ -592,3 +592,13 @@ file /implicitany2/a.ts
   semantic TS7031 /implicitany2/a.ts(483,484): Binding element 'b' implicitly has an 'any' type.
   semantic TS7041 /implicitany2/a.ts(576,580): The containing arrow function captures the global value of 'this'.
   semantic TS7006 /implicitany2/a.ts(605,613): Parameter 'z' implicitly has an 'any' type.
+=== /implicitany3/tsconfig.json
+file /implicitany3/a.ts
+  semantic TS2339 /implicitany3/a.ts(79,80): Property 'p' does not exist on type '{ q: string; }'.
+  semantic TS2322 /implicitany3/a.ts(88,89): Type 'string' is not assignable to type 'number'.
+  semantic TS2322 /implicitany3/a.ts(168,169): Type '[string, boolean]' is not assignable to type 'number'.
+  semantic TS2322 /implicitany3/a.ts(226,227): Type 'number[]' is not assignable to type 'string'.
+  semantic TS2322 /implicitany3/a.ts(313,314): Type 'number' is not assignable to type 'string'.
+=== /implicitany4/tsconfig.json
+file /implicitany4/a.ts
+  semantic TS2322 /implicitany4/a.ts(52,53): Type 'number' is not assignable to type 'string'.

@@ -3482,6 +3482,7 @@ const Checker = struct {
                 self.infer_class_methods_early(a, f, s, instance_t)
                 const ci = self.lookup_value_in_current_scope("default")
                 const ctor_t = if (ci >= 0) self.values[ci].type_id else self.ts.any_type
+                self.check_anonymous_static_blocks(a, f, s, instance_t, ctor_t)
                 add_export(a, &entries, export_entry("default", ctor_t, instance_t))
             }
         }
@@ -6055,8 +6056,10 @@ const Checker = struct {
                         }
                         kind_gen.KIND_CLASS_STATIC_BLOCK_DECLARATION => {
                             // this is the constructor.
+                            // (An anonymous class's, once it is bound:
+                            // check_anonymous_static_blocks.)
                             const sb_body = f.class_static_block_declaration(m).body
-                            if (sb_body != ast.NODE_ID_NONE) {
+                            if (sb_body != ast.NODE_ID_NONE and cd.name != ast.NODE_ID_NONE) {
                                 const forbidden_mark = @len(self.static_forbidden_tps)
                                 const inst_this = self.current_this_type
                                 const inst_param = self.current_this_param
@@ -8734,6 +8737,59 @@ const Checker = struct {
         }
     }
 
+    // An anonymous class's static blocks, this its constructor (bound only
+    // after its statement was checked), its type parameters not theirs.
+    fn check_anonymous_static_blocks(inout self: Checker, a: Allocator, f: ast.AstStore, cls: ast.NodeId, instance_t: types.TypeId, ctor_t: types.TypeId) void {
+        const saved_this = self.current_this_type
+        const saved_this_param = self.current_this_param
+        const saved_implicit_this = self.implicit_this
+        const forbidden_mark = @len(self.static_forbidden_tps)
+        self.current_this_type = ctor_t
+        self.current_this_param = types.TYPE_ID_NONE
+        self.implicit_this = false
+        if (instance_t != types.TYPE_ID_NONE and self.ts.kind(instance_t) == types.TYPE_KIND_OBJECT) {
+            var ctps: Buf(types.TypeId) = .empty
+            defer a.free(ctps)
+            for (self.ts.type_ids_of(self.ts.objects[self.ts.data_idx(instance_t)].type_params)) |tp| {
+                a.push(&ctps, tp)
+            }
+            for (ctps) |tp| {
+                a.push(&self.static_forbidden_tps, tp)
+            }
+        }
+        // Its unannotated statics first (their diagnostics were the
+        // statement's).
+        if (ctor_t != types.TYPE_ID_NONE and self.ts.kind(ctor_t) == types.TYPE_KIND_OBJECT) {
+            for (f.node_list_nodes(f.class_declaration(cls).members)) |m| {
+                if (f.kind(m) == kind_gen.KIND_PROPERTY_DECLARATION and self.provisional_members.get(m) != null) {
+                    const pd = f.property_declaration(m)
+                    if (te.has_any_modifier(f, pd.modifiers, mf.MODIFIER_FLAGS_STATIC) and pd.initializer != ast.NODE_ID_NONE and has_literal_property_name(f, pd.name)) {
+                        self.suppress_diags = self.suppress_diags + 1
+                        const init_t = self.check_expression(a, f, pd.initializer)
+                        self.suppress_diags = self.suppress_diags - 1
+                        const opt = pd.postfix_token != ast.NODE_ID_NONE and f.kind(pd.postfix_token) == kind_gen.KIND_QUESTION_TOKEN
+                        const wt = self.widen_literal_type(init_t)
+                        const st = if (opt) self.add_undefined_if_strict(a, wt) else wt
+                        self.set_ctor_member_type(a, ctor_t, literal_property_name(f, pd.name), st, 0)
+                        self.relater.clear_cache(a)
+                    }
+                }
+            }
+        }
+        for (f.node_list_nodes(f.class_declaration(cls).members)) |m| {
+            if (f.kind(m) == kind_gen.KIND_CLASS_STATIC_BLOCK_DECLARATION) {
+                const sb_body = f.class_static_block_declaration(m).body
+                if (sb_body != ast.NODE_ID_NONE) {
+                    self.check_statement(a, f, sb_body)
+                }
+            }
+        }
+        self.truncate_forbidden(a, forbidden_mark)
+        self.current_this_type = saved_this
+        self.current_this_param = saved_this_param
+        self.implicit_this = saved_implicit_this
+    }
+
     // TS7006, or TS7019 for a rest parameter: a parameter implicitly any.
     fn report_implicit_any_param(inout self: Checker, a: Allocator, f: ast.AstStore, p_node: ast.NodeId) void {
         const pd = f.parameter_declaration(p_node)
@@ -8816,7 +8872,7 @@ const Checker = struct {
                 if (!t_any) {
                     if (is_obj) {
                         if (be.dot_dot_dot_token != ast.NODE_ID_NONE) {
-                            et = t
+                            et = self.object_rest_type(a, f, pat, t)
                         } else {
                             const pn = if (be.property_name != ast.NODE_ID_NONE) be.property_name else be.name
                             if (pn != ast.NODE_ID_NONE and has_literal_property_name(f, pn)) {
@@ -8833,6 +8889,22 @@ const Checker = struct {
                         if (idx < @len(tels)) {
                             et = tels[idx]
                         }
+                    } else if (self.ts.kind(t) == types.TYPE_KIND_TUPLE) {
+                        // The elements from the rest's position on.
+                        var rels: Buf(types.TypeId) = .empty
+                        defer a.free(rels)
+                        var rfls: Buf(tf.ElementFlags) = .empty
+                        defer a.free(rfls)
+                        const td = self.ts.tuples[self.ts.data_idx(t)]
+                        const tels = self.ts.type_ids_of(td.element_types)
+                        const tfls = self.ts.elem_flags_of(td.element_flags)
+                        var ri = idx
+                        while (ri < @len(tels)) {
+                            a.push(&rels, tels[ri])
+                            a.push(&rfls, tfls[ri])
+                            ri = ri + 1
+                        }
+                        et = self.ts.new_tuple_type(a, rels[0..], rfls[0..], td.is_readonly)
                     }
                 }
                 if (be.initializer != ast.NODE_ID_NONE) {
@@ -8873,6 +8945,39 @@ const Checker = struct {
             p = f.parent(p)
         }
         return false
+    }
+
+    // An object binding pattern's rest: t's properties but the ones its
+    // other elements name (getRestType); t itself when not an object.
+    fn object_rest_type(inout self: Checker, a: Allocator, f: ast.AstStore, pat: ast.NodeId, t: types.TypeId) types.TypeId {
+        if (self.ts.kind(t) != types.TYPE_KIND_OBJECT) {
+            return t
+        }
+        var named: Buf(str) = .empty
+        defer a.free(named)
+        for (f.node_list_nodes(f.binding_pattern(pat).elements)) |el| {
+            if (f.kind(el) == kind_gen.KIND_BINDING_ELEMENT) {
+                const be = f.binding_element(el)
+                const pn = if (be.property_name != ast.NODE_ID_NONE) be.property_name else be.name
+                if (be.dot_dot_dot_token == ast.NODE_ID_NONE and pn != ast.NODE_ID_NONE and has_literal_property_name(f, pn)) {
+                    a.push(&named, literal_property_name(f, pn))
+                }
+            }
+        }
+        var props: Buf(types.PropertyInfo) = .empty
+        defer a.free(props)
+        for (self.ts.props_of(self.ts.objects[self.ts.data_idx(t)].props)) |tp| {
+            var omit = false
+            for (named) |nm| {
+                if (nm == tp.name) {
+                    omit = true
+                }
+            }
+            if (!omit and !tp.is_method) {
+                a.push(&props, tp)
+            }
+        }
+        return self.new_object_literal_type(a, props[0..])
     }
 
     // Where a function expression's this is contextual

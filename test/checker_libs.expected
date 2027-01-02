@@ -602,3 +602,30 @@ file /implicitany3/a.ts
 === /implicitany4/tsconfig.json
 file /implicitany4/a.ts
   semantic TS2322 /implicitany4/a.ts(52,53): Type 'number' is not assignable to type 'string'.
+=== /vardestr/tsconfig.json
+file /vardestr/a.ts
+  semantic TS2322 /vardestr/a.ts(54,56): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /vardestr/a.ts(99,101): Type 'string' is not assignable to type 'number'.
+  semantic TS2322 /vardestr/a.ts(161,163): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /vardestr/a.ts(209,211): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /vardestr/a.ts(269,271): Type '[number, number]' is not assignable to type 'string'.
+  semantic TS2339 /vardestr/a.ts(296,303): Property 'missing' does not exist on type '{ a: number; b: string; }'.
+  semantic TS2322 /vardestr/a.ts(330,332): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /vardestr/a.ts(391,393): Type 'boolean' is not assignable to type 'number'.
+  semantic TS2322 /vardestr/a.ts(490,491): Type 'string' is not assignable to type 'number'.
+  semantic TS2322 /vardestr/a.ts(572,574): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /vardestr/a.ts(627,629): Type 'number' is not assignable to type 'string'.
+  semantic TS2493 /vardestr/a.ts(657,659): Tuple type '[number]' of length '1' has no element at index '1'.
+  semantic TS2322 /vardestr/a.ts(710,712): Type '{ a: number; b: string; }' is not assignable to type 'number'.
+=== /litthis/tsconfig.json
+file /litthis/a.ts
+  semantic TS2322 /litthis/a.ts(43,44): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /litthis/a.ts(107,109): Type 'number' is not assignable to type 'string'.
+=== /vardestr2/tsconfig.json
+file /vardestr2/a.ts
+  semantic TS2322 /vardestr2/a.ts(32,34): Type 'string' is not assignable to type 'number'.
+  semantic TS2322 /vardestr2/a.ts(112,114): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /vardestr2/a.ts(204,206): Type 'string' is not assignable to type 'number'.
+  semantic TS2322 /vardestr2/a.ts(226,228): Type 'boolean' is not assignable to type 'number'.
+  semantic TS2322 /vardestr2/a.ts(316,318): Type 'string' is not assignable to type 'number'.
+  semantic TS2322 /vardestr2/a.ts(387,389): Type 'number' is not assignable to type 'string'.

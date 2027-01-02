@@ -295,6 +295,7 @@ const Checker = struct {
     provisional_decls: bool // hoist_values is defining functions before inferring them
     pending_contextual_sig: types.SignatureId // the contextual signature for the function checked next
     implicit_this: bool // this is implicitly any here: in a function with no declared or contextual this (TS2683)
+    literal_this: types.TypeId // the object literal type a deferred function-expression property is checked with as this
     param_context_sig: types.SignatureId // the contextual signature unannotated parameters take their types from
     param_context_index: i64 // the position of the parameter being resolved
     pending_contextual_return: types.TypeId // the contextual signature's return type for the function checked next
@@ -3110,8 +3111,29 @@ const Checker = struct {
 
     // for...of iterates through the Iterable types of lib.d.ts, which is not bundled
     // yet; without it, as in Go with noLib, the element type is any.
+    // The iterated type of a for-of's expression (getIteratedTypeOrElementType,
+    // for what generator_yield_of recognizes): a tuple's elements' union, an
+    // array's element, string, the library iterables' T; any for for await
+    // and otherwise.
     fn get_for_of_element_type(inout self: Checker, a: Allocator, f: ast.AstStore, for_stmt: ast.NodeId) types.TypeId {
-        return self.ts.any_type
+        const fs = f.for_in_or_of_statement(for_stmt)
+        // Without the lib's Array (noLib) nothing is iterable: any.
+        if (fs.await_modifier != ast.NODE_ID_NONE or self.global_array_type == types.TYPE_ID_NONE) {
+            return self.ts.any_type
+        }
+        const t = self.checked_expression_type(a, f, fs.expression)
+        if (t == types.TYPE_ID_NONE or tf.type_flags_has(self.ts.flags(t), tf.TYPE_FLAGS_ANY)) {
+            return self.ts.any_type
+        }
+        if (self.ts.kind(t) == types.TYPE_KIND_TUPLE) {
+            var tes: Buf(types.TypeId) = .empty
+            defer a.free(tes)
+            for (self.ts.type_ids_of(self.ts.tuples[self.ts.data_idx(t)].element_types)) |e| {
+                a.push(&tes, e)
+            }
+            return if (@len(tes) == 0) self.ts.never_type else self.ts.get_union_type(a, tes[0..])
+        }
+        return self.generator_yield_of(a, t)
     }
 
     // `ns.T` where ns is a namespace import: T among the module's exported
@@ -3830,6 +3852,8 @@ const Checker = struct {
                             if (vd.name != ast.NODE_ID_NONE and f.kind(vd.name) == kind_gen.KIND_IDENTIFIER) {
                                 const vt = if (vd.type_ != ast.NODE_ID_NONE) self.get_type_from_type_node(a, f, vd.type_) else self.ts.any_type
                                 self.define_binding(a, f.identifier(vd.name).text, vt, false, self.scope_depth, decls[j], VALUE_BINDING_VARIABLE)
+                            } else if (vd.name != ast.NODE_ID_NONE and is_binding_pattern(f, vd.name)) {
+                                self.hoist_pattern_names(a, f, vd.name)
                             }
                             j = j + 1
                         }
@@ -6184,6 +6208,8 @@ const Checker = struct {
                             if (vd.name != ast.NODE_ID_NONE and f.kind(vd.name) == kind_gen.KIND_IDENTIFIER) {
                                 const vt = if (vd.type_ != ast.NODE_ID_NONE) self.get_type_from_type_node(a, f, vd.type_) else elem_t
                                 self.update_or_define_value(a, f.identifier(vd.name).text, vt, is_const, d)
+                            } else if (vd.name != ast.NODE_ID_NONE and is_binding_pattern(f, vd.name)) {
+                                self.bind_pattern_elements(a, f, vd.name, elem_t, false, VALUE_BINDING_VARIABLE, is_const, false)
                             }
                         }
                     } else {
@@ -6278,6 +6304,11 @@ const Checker = struct {
                     const init_t = self.check_expression_with_contextual_type(a, f, vd.initializer, var_type)
                     self.check_assignable_and_elaborate(a, f, init_t, var_type, vd.name, vd.initializer)
                 }
+            } else if (vd.initializer != ast.NODE_ID_NONE and vd.name != ast.NODE_ID_NONE and is_binding_pattern(f, vd.name)) {
+                // The pattern's implied type is the initializer's
+                // contextual type (an array literal is a tuple for it).
+                const pat_t = self.binding_pattern_type(a, f, vd.name)
+                var_type = self.check_expression_with_contextual_type(a, f, vd.initializer, pat_t)
             } else if (vd.initializer != ast.NODE_ID_NONE) {
                 const init_t = self.check_expression(a, f, vd.initializer)
                 var_type = if (is_const) init_t else self.widen_literal_type(init_t)
@@ -6288,6 +6319,8 @@ const Checker = struct {
             self.pending_lit_decl = saved_pending_decl
             if (vd.name != ast.NODE_ID_NONE and f.kind(vd.name) == kind_gen.KIND_IDENTIFIER) {
                 self.update_or_define_value(a, f.identifier(vd.name).text, var_type, is_const, decls[i])
+            } else if (vd.name != ast.NODE_ID_NONE and is_binding_pattern(f, vd.name)) {
+                self.bind_pattern_elements(a, f, vd.name, var_type, false, VALUE_BINDING_VARIABLE, is_const, vd.type_ == ast.NODE_ID_NONE)
             }
             i = i + 1
         }
@@ -6329,7 +6362,7 @@ const Checker = struct {
                 // (reportImplicitAny).
                 const implicit = self.opts.no_implicit_any and ppd.type_ == ast.NODE_ID_NONE and ppd.initializer == ast.NODE_ID_NONE and !contextual
                 if (ppd.name != ast.NODE_ID_NONE and (f.kind(ppd.name) == kind_gen.KIND_OBJECT_BINDING_PATTERN or f.kind(ppd.name) == kind_gen.KIND_ARRAY_BINDING_PATTERN)) {
-                    self.bind_pattern_elements(a, f, ppd.name, pinfo.type_id, implicit)
+                    self.bind_pattern_elements(a, f, ppd.name, pinfo.type_id, implicit, VALUE_BINDING_PARAMETER, false, false)
                 } else {
                     self.define_binding(a, pinfo.name, pinfo.type_id, false, self.scope_depth, params[i], VALUE_BINDING_PARAMETER)
                     if (implicit) {
@@ -6365,11 +6398,13 @@ const Checker = struct {
                 if (ctx_this != types.TYPE_ID_NONE) {
                     self.current_this_type = ctx_this
                 } else if (f.kind(this_fn) == kind_gen.KIND_FUNCTION_EXPRESSION and self.contextual_this_site(f, this_fn) != ast.NODE_ID_NONE) {
-                    // A property of an object literal (this the literal,
-                    // not modeled: any), or obj.x = function: this is obj.
+                    // A property of an object literal (this the literal, when
+                    // the literal defers it: literal_this; else any), or
+                    // obj.x = function: this is obj.
                     const site = self.contextual_this_site(f, this_fn)
                     if (f.kind(site) == kind_gen.KIND_OBJECT_LITERAL_EXPRESSION) {
-                        self.current_this_type = types.TYPE_ID_NONE
+                        self.current_this_type = self.literal_this
+                        self.literal_this = types.TYPE_ID_NONE
                     } else {
                         const site_t = self.get_type_of_expression(a, f, site)
                         self.current_this_type = self.widen_literal_type(site_t)
@@ -8006,10 +8041,30 @@ const Checker = struct {
                     }
                 }
                 const saved_this = self.current_this_type
+                // Function-expression properties that use this: checked once
+                // the literal is made, this the literal.
+                var deferred_fes: Buf(ast.NodeId) = .empty
+                defer a.free(deferred_fes)
+                var deferred_slots: Buf(i64) = .empty
+                defer a.free(deferred_slots)
                 var i: i64 = 0
                 while (i < @len(nodes)) {
                     const p = nodes[i]
-                    if (f.kind(p) == kind_gen.KIND_PROPERTY_ASSIGNMENT) {
+                    if (f.kind(p) == kind_gen.KIND_PROPERTY_ASSIGNMENT and is_this_using_function_expression(a, f, f.property_assignment(p).initializer)) {
+                        const pa = f.property_assignment(p)
+                        a.push(&deferred_fes, p)
+                        a.push(&deferred_slots, if (has_literal_property_name(f, pa.name)) @len(props) else -1)
+                        if (has_literal_property_name(f, pa.name)) {
+                            a.push(&props, types.PropertyInfo{
+                                .name = literal_property_name(f, pa.name),
+                                .type_id = self.ts.any_type,
+                                .is_optional = false,
+                                .is_readonly = false,
+                                .is_method = false,
+                                .written_name = "",
+                            })
+                        }
+                    } else if (f.kind(p) == kind_gen.KIND_PROPERTY_ASSIGNMENT) {
                         const pa = f.property_assignment(p)
                         const raw_val = self.check_expression(a, f, pa.initializer)
                         const val_t = self.widen_literal_type(raw_val)
@@ -8056,6 +8111,20 @@ const Checker = struct {
                     i = i + 1
                 }
                 const lit_t = self.new_object_literal_type(a, props[0..])
+                if (@len(deferred_fes) != 0) {
+                    const fe_start = @as(i64, self.ts.objects[self.ts.data_idx(lit_t)].props.start)
+                    var di: i64 = 0
+                    while (di < @len(deferred_fes)) {
+                        self.literal_this = lit_t
+                        const fe_t = self.check_expression(a, f, f.property_assignment(deferred_fes[di]).initializer)
+                        self.literal_this = types.TYPE_ID_NONE
+                        if (deferred_slots[di] >= 0) {
+                            self.ts.prop_pool[fe_start + deferred_slots[di]].type_id = fe_t
+                            self.relater.clear_cache(a)
+                        }
+                        di = di + 1
+                    }
+                }
                 if (@len(method_nodes) == 0) {
                     return lit_t
                 }
@@ -8858,10 +8927,13 @@ const Checker = struct {
         return self.ts.new_tuple_type(a, els[0..], fls[0..], false)
     }
 
-    // A parameter's binding pattern: each name bound to its part of t, an
-    // initializer's type standing in for undefined; implicit when the
-    // parameter is implicitly any (TS7031 for an uninitialized name).
-    fn bind_pattern_elements(inout self: Checker, a: Allocator, f: ast.AstStore, pat: ast.NodeId, t: types.TypeId, implicit: bool) void {
+    // A parameter's or variable's binding pattern: each name bound to its
+    // part of t (TS2339 for a property t lacks, TS2493 for an element past
+    // its tuple), an initializer's type standing in for undefined; implicit
+    // when the parameter is implicitly any (TS7031 for an uninitialized
+    // name). A variable's parts are widened unless it is annotated
+    // (getWidenedTypeForVariableLikeDeclaration).
+    fn bind_pattern_elements(inout self: Checker, a: Allocator, f: ast.AstStore, pat: ast.NodeId, t: types.TypeId, implicit: bool, kind: ValueBindingKind, is_const: bool, widen: bool) void {
         const is_obj = f.kind(pat) == kind_gen.KIND_OBJECT_BINDING_PATTERN
         const t_any = t == types.TYPE_ID_NONE or tf.type_flags_has(self.ts.flags(t), tf.TYPE_FLAGS_ANY)
         var idx: i64 = 0
@@ -8879,6 +8951,8 @@ const Checker = struct {
                                 const pt = self.get_property_type(a, t, literal_property_name(f, pn))
                                 if (pt != types.TYPE_ID_NONE) {
                                     et = pt
+                                } else if (!tf.type_flags_has(self.ts.flags(t), tf.TYPE_FLAGS_UNKNOWN)) {
+                                    self.error_at_node(a, f, pn, dg.PROPERTY_0_DOES_NOT_EXIST_ON_TYPE_1, [_]str{ literal_property_name(f, pn), self.type_str_leaked(a, t) }[0..])
                                 }
                             }
                         }
@@ -8886,8 +8960,22 @@ const Checker = struct {
                         et = if (be.dot_dot_dot_token != ast.NODE_ID_NONE) t else self.ts.arrays[self.ts.data_idx(t)].element_type
                     } else if (self.ts.kind(t) == types.TYPE_KIND_TUPLE and be.dot_dot_dot_token == ast.NODE_ID_NONE) {
                         const tels = self.ts.type_ids_of(self.ts.tuples[self.ts.data_idx(t)].element_types)
+                        var open = false
+                        for (self.ts.elem_flags_of(self.ts.tuples[self.ts.data_idx(t)].element_flags)) |efl| {
+                            if ((efl & (tf.ELEMENT_FLAGS_REST | tf.ELEMENT_FLAGS_VARIADIC)) != 0) {
+                                open = true
+                            }
+                        }
                         if (idx < @len(tels)) {
                             et = tels[idx]
+                        } else if (!open) {
+                            var len_buf: Buf(u8) = .empty
+                            defer a.free(len_buf)
+                            a.append_int(&len_buf, @len(tels))
+                            var idx_buf: Buf(u8) = .empty
+                            defer a.free(idx_buf)
+                            a.append_int(&idx_buf, idx)
+                            self.error_at_node(a, f, el, dg.TUPLE_TYPE_0_OF_LENGTH_1_HAS_NO_ELEMENT_AT_INDEX_2, [_]str{ self.type_str_leaked(a, t), a.leak(len_buf), a.leak(idx_buf) }[0..])
                         }
                     } else if (self.ts.kind(t) == types.TYPE_KIND_TUPLE) {
                         // The elements from the rest's position on.
@@ -8900,7 +8988,7 @@ const Checker = struct {
                         const tfls = self.ts.elem_flags_of(td.element_flags)
                         var ri = idx
                         while (ri < @len(tels)) {
-                            a.push(&rels, tels[ri])
+                            a.push(&rels, if (widen) self.widen_literal_type(tels[ri]) else tels[ri])
                             a.push(&rfls, tfls[ri])
                             ri = ri + 1
                         }
@@ -8913,13 +9001,20 @@ const Checker = struct {
                     et = if (tf.type_flags_has(self.ts.flags(et), tf.TYPE_FLAGS_ANY)) it else self.ts.get_union_type(a, [_]types.TypeId{ self.remove_undefined(a, et), it }[0..])
                 }
                 const el_implicit = implicit and be.initializer == ast.NODE_ID_NONE
+                if (widen) {
+                    et = self.widen_literal_type(et)
+                }
                 if (be.name != ast.NODE_ID_NONE and f.kind(be.name) == kind_gen.KIND_IDENTIFIER) {
-                    self.define_binding(a, f.identifier(be.name).text, et, false, self.scope_depth, el, VALUE_BINDING_PARAMETER)
+                    if (kind == VALUE_BINDING_VARIABLE) {
+                        self.update_or_define_value(a, f.identifier(be.name).text, et, is_const, el)
+                    } else {
+                        self.define_binding(a, f.identifier(be.name).text, et, false, self.scope_depth, el, kind)
+                    }
                     if (el_implicit) {
                         self.error_at_node(a, f, el, dg.BINDING_ELEMENT_0_IMPLICITLY_HAS_AN_1_TYPE, [_]str{ f.identifier(be.name).text, "any" }[0..])
                     }
                 } else if (be.name != ast.NODE_ID_NONE) {
-                    self.bind_pattern_elements(a, f, be.name, et, el_implicit)
+                    self.bind_pattern_elements(a, f, be.name, et, el_implicit, kind, is_const, widen)
                 }
             }
             idx = idx + 1
@@ -8945,6 +9040,20 @@ const Checker = struct {
             p = f.parent(p)
         }
         return false
+    }
+
+    // A var's binding pattern names, any until the declaration is checked.
+    fn hoist_pattern_names(inout self: Checker, a: Allocator, f: ast.AstStore, pat: ast.NodeId) void {
+        for (f.node_list_nodes(f.binding_pattern(pat).elements)) |el| {
+            if (f.kind(el) == kind_gen.KIND_BINDING_ELEMENT) {
+                const be = f.binding_element(el)
+                if (be.name != ast.NODE_ID_NONE and f.kind(be.name) == kind_gen.KIND_IDENTIFIER) {
+                    self.define_binding(a, f.identifier(be.name).text, self.ts.any_type, false, self.scope_depth, el, VALUE_BINDING_VARIABLE)
+                } else if (be.name != ast.NODE_ID_NONE) {
+                    self.hoist_pattern_names(a, f, be.name)
+                }
+            }
+        }
     }
 
     // An object binding pattern's rest: t's properties but the ones its
@@ -9272,7 +9381,8 @@ const Checker = struct {
         const assume_initialized = is_parameter or is_outer_variable or
             !self.opts.strict_null_checks or tf.type_flags_has(self.ts.flags(t), tf.TYPE_FLAGS_ANY_OR_UNKNOWN | tf.TYPE_FLAGS_VOID) or
             (parent != ast.NODE_ID_NONE and f.kind(parent) == kind_gen.KIND_NON_NULL_EXPRESSION) or
-            has_exclamation or (@as(u32, f.flags(b.decl_node)) & @as(u32, nf.NODE_FLAGS_AMBIENT)) != 0
+            has_exclamation or (@as(u32, f.flags(b.decl_node)) & @as(u32, nf.NODE_FLAGS_AMBIENT)) != 0 or
+            is_same_scoped_binding_element(f, n, b.decl_node)
         const initial_type = if (assume_initialized) t else self.add_undefined_if_strict(a, t)
         const flow_type = flow.get_flow_type_of_reference(&self, a, f, n, t, initial_type, flow_container)
         // A variable is considered uninitialized when it is possible to analyze the entire control flow graph
@@ -10903,6 +11013,42 @@ fn mentions_identifier(a: Allocator, f: ast.AstStore, node: ast.NodeId, name: st
     return found
 }
 
+// A function expression (parenthesized or not) whose body uses this.
+fn is_this_using_function_expression(a: Allocator, f: ast.AstStore, n: ast.NodeId) bool {
+    var e = n
+    while (e != ast.NODE_ID_NONE and f.kind(e) == kind_gen.KIND_PARENTHESIZED_EXPRESSION) {
+        e = f.parenthesized_expression(e).expression
+    }
+    return e != ast.NODE_ID_NONE and f.kind(e) == kind_gen.KIND_FUNCTION_EXPRESSION and body_uses_this(a, f, f.function_expression(e).body)
+}
+
+// The declaration a binding element belongs to (getRootDeclaration): the
+// variable declaration or parameter above its patterns.
+fn root_declaration(f: ast.AstStore, n: ast.NodeId) ast.NodeId {
+    var d = n
+    while (d != ast.NODE_ID_NONE and (f.kind(d) == kind_gen.KIND_BINDING_ELEMENT or is_binding_pattern(f, d))) {
+        d = f.parent(d)
+    }
+    return d
+}
+
+// isSameScopedBindingElement: a reference within a binding element of the
+// declaration its own binding element belongs to (const [a, b = a] = ...).
+fn is_same_scoped_binding_element(f: ast.AstStore, n: ast.NodeId, decl: ast.NodeId) bool {
+    if (decl == ast.NODE_ID_NONE or f.kind(decl) != kind_gen.KIND_BINDING_ELEMENT) {
+        return false
+    }
+    var p = f.parent(n)
+    while (p != ast.NODE_ID_NONE and f.kind(p) != kind_gen.KIND_BINDING_ELEMENT) {
+        p = f.parent(p)
+    }
+    return p != ast.NODE_ID_NONE and root_declaration(f, p) == root_declaration(f, decl)
+}
+
+fn is_binding_pattern(f: ast.AstStore, n: ast.NodeId) bool {
+    return f.kind(n) == kind_gen.KIND_OBJECT_BINDING_PATTERN or f.kind(n) == kind_gen.KIND_ARRAY_BINDING_PATTERN
+}
+
 fn accessor_name(f: ast.AstStore, m: ast.NodeId) ast.NodeId {
     if (f.kind(m) == kind_gen.KIND_GET_ACCESSOR) {
         return f.get_accessor_declaration(m).name
@@ -11206,6 +11352,7 @@ fn check_program(a: Allocator, f: ast.AstStore, sink symbols: sym.SymbolStore, s
         .apparent_resolved = false,
         .pending_contextual_sig = types.SIGNATURE_ID_NONE,
         .implicit_this = false,
+        .literal_this = types.TYPE_ID_NONE,
         .param_context_sig = types.SIGNATURE_ID_NONE,
         .param_context_index = 0,
         .pending_contextual_return = types.TYPE_ID_NONE,

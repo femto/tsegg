@@ -212,3 +212,8 @@ file /r44/a.ts
 file /r45/a.ts
 file /r45/b.ts
   semantic TS2304 /r45/b.ts(13,20): Cannot find name 'Missing'.
+=== /r46/tsconfig.json
+file /r46/lib.ts
+file /r46/main.ts
+  semantic TS2322 /r46/main.ts(29,30): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /r46/main.ts(58,59): Type 'string' is not assignable to type 'number'.

@@ -8258,7 +8258,8 @@ const Checker = struct {
                 if (vi >= 0) {
                     self.current_this_type = self.values[vi].type_id
                 }
-                const ct = if (cn != ast.NODE_ID_NONE and f.kind(cn) == kind_gen.KIND_IDENTIFIER) self.lookup_type(a, f, f.identifier(cn).text) else types.TYPE_ID_NONE
+                // (An anonymous class's instance type is the one given.)
+                const ct = if (cn != ast.NODE_ID_NONE and f.kind(cn) == kind_gen.KIND_IDENTIFIER) self.lookup_type(a, f, f.identifier(cn).text) else cls_t
                 if (ct != types.TYPE_ID_NONE and self.ts.kind(ct) == types.TYPE_KIND_OBJECT) {
                     var ctps: Buf(types.TypeId) = .empty
                     defer a.free(ctps)

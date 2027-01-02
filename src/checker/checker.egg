@@ -34,6 +34,7 @@ const CheckerOptions = struct {
     strict_null_checks: bool
     strict_function_types: bool
     strict_bind_call_apply: bool
+    no_implicit_any: bool
 }
 
 fn default_checker_options() CheckerOptions {
@@ -41,6 +42,7 @@ fn default_checker_options() CheckerOptions {
         .strict_null_checks = true,
         .strict_bind_call_apply = true,
         .strict_function_types = true,
+        .no_implicit_any = true,
     }
 }
 
@@ -59,6 +61,10 @@ const StaticLink = struct {
     base: types.TypeId
     derived: types.TypeId
     name: str
+    // For an instance member, the base's this type, which the derived
+    // class's replaces (NONE for a static one).
+    from_this: types.TypeId
+    to_this: types.TypeId
 }
 
 // An overload trial (begin_trial): the suppression level it records at,
@@ -270,7 +276,7 @@ const Checker = struct {
     inferable_decls: map.HashMap(ast.NodeId, bool) // the declarations whose returns hoist_values infers
     method_signatures: map.HashMap(ast.NodeId, types.SignatureId) // class methods' provisional signatures, by declaration
     classes_inferred: map.HashMap(types.TypeId, bool) // infer_class_methods_early has run for the class type
-    provisional_statics: map.HashMap(ast.NodeId, bool) // unannotated static properties typed by the class statement
+    provisional_members: map.HashMap(ast.NodeId, bool) // members typed by the class statement: unannotated statics, instance properties whose initializer names the class, inferred getters
     static_links: Buf(StaticLink)
     static_forbidden_tps: Buf(types.TypeId) // class type parameters a static member cannot use (TS2302)
     stmt_class_tps: Buf(types.TypeId) // the type parameters of the class statement being checked
@@ -397,7 +403,7 @@ const Checker = struct {
         a.free(self.inferable_decls)
         a.free(self.method_signatures)
         a.free(self.classes_inferred)
-        a.free(self.provisional_statics)
+        a.free(self.provisional_members)
         a.free(self.static_links)
         a.free(self.static_forbidden_tps)
         a.free(self.stmt_class_tps)
@@ -661,7 +667,8 @@ const Checker = struct {
         const members = f.node_list_nodes(f.class_declaration(cls).members)
         var any_pending = false
         for (members) |m| {
-            if (f.kind(m) == kind_gen.KIND_METHOD_DECLARATION and self.method_signatures.get(m) != null) {
+            if ((f.kind(m) == kind_gen.KIND_METHOD_DECLARATION and self.method_signatures.get(m) != null) or
+                (f.kind(m) == kind_gen.KIND_GET_ACCESSOR and self.provisional_members.get(m) != null)) {
                 any_pending = true
             }
         }
@@ -4507,6 +4514,12 @@ const Checker = struct {
         var base_statics: Buf(types.PropertyInfo) = .empty
         defer a.free(base_statics)
         var base_ctor = types.TYPE_ID_NONE
+        // The base's instance type, its this type and its member names, for
+        // links to the members its class statement types in place.
+        var base_inst = types.TYPE_ID_NONE
+        var base_this = types.TYPE_ID_NONE
+        var base_inst_names: Buf(str) = .empty
+        defer a.free(base_inst_names)
 
         // Inherit base class properties if `extends Base`
         const hclauses = f.node_list_nodes(cd.heritage_clauses)
@@ -4541,12 +4554,15 @@ const Checker = struct {
                             const from1 = [_]types.TypeId{ bthis }
                             const to1 = [_]types.TypeId{ this_tp }
                             var k: i64 = 0
+                            base_inst = base_t
+                            base_this = bthis
                             while (k < @len(bp)) {
                                 var q = bp[k]
                                 if (bthis != types.TYPE_ID_NONE) {
                                     q.type_id = self.instantiate_type(a, q.type_id, from1[0..], to1[0..])
                                 }
                                 a.push(&props, q)
+                                a.push(&base_inst_names, q.name)
                                 k = k + 1
                             }
                         }
@@ -4578,7 +4594,7 @@ const Checker = struct {
                         if (pd.type_ != ast.NODE_ID_NONE) {
                             spt = self.get_type_from_type_node(a, f, pd.type_)
                         } else if (pd.initializer != ast.NODE_ID_NONE) {
-                            self.provisional_statics.put(a, m, true)
+                            self.provisional_members.put(a, m, true)
                         }
                         const s_opt = pd.postfix_token != ast.NODE_ID_NONE and f.kind(pd.postfix_token) == kind_gen.KIND_QUESTION_TOKEN
                         if (s_opt) {
@@ -4608,6 +4624,9 @@ const Checker = struct {
                             const init_t = self.check_expression(a, f, pd.initializer)
                             self.suppress_diags = self.suppress_diags - 1
                             pt = self.widen_literal_type(init_t)
+                            if (@len(name) != 0 and mentions_identifier(a, f, pd.initializer, name)) {
+                                self.provisional_members.put(a, m, true)
+                            }
                         }
                         if (is_opt) {
                             pt = self.add_undefined_if_strict(a, pt)
@@ -4684,20 +4703,21 @@ const Checker = struct {
                     // An accessor pair is one property (made at its first
                     // accessor), typed by the getter's return annotation or
                     // else the setter's parameter's, and readonly without a
-                    // setter. An unannotated pair (Go infers it from the
-                    // getter's body) is not modeled.
+                    // setter.
                     const acc_n = accessor_name(f, m)
                     if (has_literal_property_name(f, acc_n) and first_accessor_of(f, members, i)) {
                         const acc_static = accessor_is_static(f, m)
                         const acc_name = literal_property_name(f, acc_n)
                         var getter_t = ast.NODE_ID_NONE
+                        var getter_n = ast.NODE_ID_NONE
                         var setter_t = ast.NODE_ID_NONE
                         var has_setter = false
                         for (members) |o| {
                             if ((f.kind(o) == kind_gen.KIND_GET_ACCESSOR or f.kind(o) == kind_gen.KIND_SET_ACCESSOR) and accessor_is_static(f, o) == acc_static and
                                 has_literal_property_name(f, accessor_name(f, o)) and literal_property_name(f, accessor_name(f, o)) == acc_name) {
                                 if (f.kind(o) == kind_gen.KIND_GET_ACCESSOR) {
-                                    if (getter_t == ast.NODE_ID_NONE) {
+                                    if (getter_n == ast.NODE_ID_NONE) {
+                                        getter_n = o
                                         getter_t = f.get_accessor_declaration(o).type_
                                     }
                                 } else {
@@ -4710,20 +4730,25 @@ const Checker = struct {
                             }
                         }
                         const acc_tn = if (getter_t != ast.NODE_ID_NONE) getter_t else setter_t
-                        if (acc_tn != ast.NODE_ID_NONE) {
-                            const acc_info = types.PropertyInfo{
-                                .name = acc_name,
-                                .type_id = self.get_type_from_type_node(a, f, acc_tn),
-                                .is_optional = false,
-                                .is_readonly = !has_setter,
-                                .is_method = false,
-                                .written_name = string_literal_source_text(f, acc_n),
-                            }
-                            if (acc_static) {
-                                a.push(&static_props, acc_info)
-                            } else {
-                                a.push(&props, acc_info)
-                            }
+                        // Unannotated, the getter's body types the pair (any
+                        // until the class statement infers it in place).
+                        const inferred = acc_tn == ast.NODE_ID_NONE and getter_n != ast.NODE_ID_NONE and f.get_accessor_declaration(getter_n).body != ast.NODE_ID_NONE
+                        if (inferred) {
+                            self.provisional_members.put(a, getter_n, true)
+                        }
+                        // Otherwise (a lone unannotated setter) any (TS7032).
+                        const acc_info = types.PropertyInfo{
+                            .name = acc_name,
+                            .type_id = if (acc_tn == ast.NODE_ID_NONE) self.ts.any_type else self.get_type_from_type_node(a, f, acc_tn),
+                            .is_optional = false,
+                            .is_readonly = !has_setter,
+                            .is_method = false,
+                            .written_name = string_literal_source_text(f, acc_n),
+                        }
+                        if (acc_static) {
+                            a.push(&static_props, acc_info)
+                        } else {
+                            a.push(&props, acc_info)
                         }
                     }
                 }
@@ -4775,8 +4800,20 @@ const Checker = struct {
             if (f.kind(m) == kind_gen.KIND_METHOD_DECLARATION and self.method_signatures.get(m) != null and body_uses_this(a, f, f.method_declaration(m).body)) {
                 self.this_param_used = true
             }
+            if (f.kind(m) == kind_gen.KIND_GET_ACCESSOR and self.provisional_members.get(m) != null and body_uses_this(a, f, f.get_accessor_declaration(m).body)) {
+                self.this_param_used = true
+            }
         }
         self.finish_this_param(a, instance_t, this_tp)
+        // Inherited instance members follow the base's, which its class
+        // statement may type in place.
+        if (base_inst != types.TYPE_ID_NONE) {
+            for (base_inst_names) |bn| {
+                if (first_member_named(f, members, bn, false) < 0) {
+                    a.push(&self.static_links, StaticLink{ .base = base_inst, .derived = instance_t, .name = bn, .from_this = base_this, .to_this = this_tp })
+                }
+            }
+        }
         self.current_this_param = saved_this_param
         self.this_param_used = saved_this_used
         // Generic in the class's type parameters: new Box(1) infers T, and
@@ -4821,7 +4858,7 @@ const Checker = struct {
                     }
                 }
                 if (!own) {
-                    a.push(&self.static_links, StaticLink{ .base = base_ctor, .derived = ctor_t, .name = bsp.name })
+                    a.push(&self.static_links, StaticLink{ .base = base_ctor, .derived = ctor_t, .name = bsp.name, .from_this = types.TYPE_ID_NONE, .to_this = types.TYPE_ID_NONE })
                 }
             }
         }
@@ -5967,9 +6004,11 @@ const Checker = struct {
                                 const target_t = self.get_type_from_type_node(a, f, pd.type_)
                                 const init_t = self.check_expression(a, f, pd.initializer)
                                 self.check_assignable_and_elaborate(a, f, init_t, target_t, pd.name, pd.initializer)
-                            } else if (pd.initializer != ast.NODE_ID_NONE) {
+                            } else if (pd.initializer != ast.NODE_ID_NONE and (is_static or self.provisional_members.get(m) == null)) {
+                                // (An instance one naming the class waits for
+                                // the inferred members it may read.)
                                 const init_t = self.check_expression(a, f, pd.initializer)
-                                if (is_static and self.provisional_statics.get(m) != null) {
+                                if (is_static and self.provisional_members.get(m) != null) {
                                     self.set_static_property_type(a, f, cd, pd, self.widen_literal_type(init_t))
                                 }
                             }
@@ -5999,11 +6038,41 @@ const Checker = struct {
                                 self.truncate_forbidden(a, forbidden_mark)
                             }
                         }
+                        kind_gen.KIND_GET_ACCESSOR => {
+                            // An inferred getter is checked with the methods.
+                            if (self.provisional_members.get(m) == null) {
+                                self.check_accessor_body(a, f, cd, m, stmt_cls_t)
+                            }
+                        }
                         else => {}
                     }
                     i = i + 1
                 }
                 self.check_class_methods(a, f, members, stmt_cls_t)
+                // Unannotated instance properties whose initializers name the
+                // class, typed in place once the class's value and inferred
+                // members are.
+                for (members) |pm| {
+                    if (f.kind(pm) == kind_gen.KIND_PROPERTY_DECLARATION and self.provisional_members.get(pm) != null) {
+                        const ppd = f.property_declaration(pm)
+                        if (!te.has_any_modifier(f, ppd.modifiers, mf.MODIFIER_FLAGS_STATIC) and ppd.initializer != ast.NODE_ID_NONE) {
+                            const init_t = self.check_expression(a, f, ppd.initializer)
+                            if (stmt_cls_t != types.TYPE_ID_NONE and has_literal_property_name(f, ppd.name)) {
+                                const opt = ppd.postfix_token != ast.NODE_ID_NONE and f.kind(ppd.postfix_token) == kind_gen.KIND_QUESTION_TOKEN
+                                const wt = self.widen_literal_type(init_t)
+                                const pt = if (opt) self.add_undefined_if_strict(a, wt) else wt
+                                self.set_ctor_member_type(a, stmt_cls_t, literal_property_name(f, ppd.name), pt, 0)
+                                self.relater.clear_cache(a)
+                            }
+                        }
+                    }
+                }
+                // Setters after the getters that type their parameters.
+                for (members) |sm| {
+                    if (f.kind(sm) == kind_gen.KIND_SET_ACCESSOR) {
+                        self.check_accessor_body(a, f, cd, sm, stmt_cls_t)
+                    }
+                }
                 self.check_static_side_extends(a, f, cd)
                 self.pop_scope(a)
                 const old_stmt_tps = @replace(&self.stmt_class_tps, saved_stmt_tps)
@@ -8071,15 +8140,21 @@ const Checker = struct {
             }
             k = k + 1
         }
-        var derived: Buf(types.TypeId) = .empty
+        var derived: Buf(StaticLink) = .empty
         defer a.free(derived)
         for (self.static_links) |l| {
             if (l.base == ctor and l.name == name) {
-                a.push(&derived, l.derived)
+                a.push(&derived, l)
             }
         }
-        for (derived) |d| {
-            self.set_ctor_member_type(a, d, name, t, depth + 1)
+        for (derived) |l| {
+            var dt = t
+            if (l.from_this != types.TYPE_ID_NONE) {
+                const from1 = [_]types.TypeId{ l.from_this }
+                const to1 = [_]types.TypeId{ l.to_this }
+                dt = self.instantiate_type(a, t, from1[0..], to1[0..])
+            }
+            self.set_ctor_member_type(a, l.derived, name, dt, depth + 1)
         }
     }
 
@@ -8106,7 +8181,8 @@ const Checker = struct {
             }
         }
         for (members) |m| {
-            if (f.kind(m) == kind_gen.KIND_METHOD_DECLARATION and self.method_signatures.get(m) != null) {
+            if ((f.kind(m) == kind_gen.KIND_METHOD_DECLARATION and self.method_signatures.get(m) != null) or
+                (f.kind(m) == kind_gen.KIND_GET_ACCESSOR and self.provisional_members.get(m) != null)) {
                 a.push(&methods, m)
             }
         }
@@ -8118,16 +8194,16 @@ const Checker = struct {
         var k: i64 = 0
         while (k < @len(methods)) {
             if (state[k] == 0) {
-                self.check_class_method_ordered(a, f, methods[0..], &state, k)
+                self.check_class_method_ordered(a, f, methods[0..], &state, k, cls_t)
             }
             k = k + 1
         }
         self.pop_scope(a)
     }
 
-    fn check_class_method_ordered(inout self: Checker, a: Allocator, f: ast.AstStore, methods: []ast.NodeId, inout state: Buf(i64), k: i64) void {
+    fn check_class_method_ordered(inout self: Checker, a: Allocator, f: ast.AstStore, methods: []ast.NodeId, inout state: Buf(i64), k: i64, cls_t: types.TypeId) void {
         state[k] = 1
-        const md = f.method_declaration(methods[k])
+        const md = fn_parts(f, methods[k])
         var refs: Buf(str) = .empty
         defer a.free(refs)
         var via_ids: Buf(ast.NodeId) = .empty
@@ -8164,8 +8240,8 @@ const Checker = struct {
         for (refs) |r| {
             var j: i64 = 0
             while (j < @len(methods)) {
-                if (state[j] == 0 and literal_property_name(f, f.method_declaration(methods[j]).name) == r) {
-                    self.check_class_method_ordered(a, f, methods, &state, j)
+                if (state[j] == 0 and has_literal_property_name(f, fn_parts(f, methods[j]).name) and literal_property_name(f, fn_parts(f, methods[j]).name) == r) {
+                    self.check_class_method_ordered(a, f, methods, &state, j, cls_t)
                 }
                 j = j + 1
             }
@@ -8178,11 +8254,12 @@ const Checker = struct {
             const cls = f.parent(methods[k])
             if (cls != ast.NODE_ID_NONE and (f.kind(cls) == kind_gen.KIND_CLASS_DECLARATION)) {
                 const cn = f.class_declaration(cls).name
-                const vi = if (cn != ast.NODE_ID_NONE and f.kind(cn) == kind_gen.KIND_IDENTIFIER) self.lookup_value(f.identifier(cn).text) else -1
+                const vi = self.class_ctor_value(f, cls)
                 if (vi >= 0) {
                     self.current_this_type = self.values[vi].type_id
                 }
-                const ct = if (cn != ast.NODE_ID_NONE and f.kind(cn) == kind_gen.KIND_IDENTIFIER) self.lookup_type(a, f, f.identifier(cn).text) else types.TYPE_ID_NONE
+                // (An anonymous class's instance type is the one given.)
+                const ct = if (cn != ast.NODE_ID_NONE and f.kind(cn) == kind_gen.KIND_IDENTIFIER) self.lookup_type(a, f, f.identifier(cn).text) else cls_t
                 if (ct != types.TYPE_ID_NONE and self.ts.kind(ct) == types.TYPE_KIND_OBJECT) {
                     var ctps: Buf(types.TypeId) = .empty
                     defer a.free(ctps)
@@ -8195,9 +8272,29 @@ const Checker = struct {
                 }
             }
         }
-        const ft = self.function_expression_type(a, f, md.type_parameters, md.parameters, md.type_, md.body, true)
+        const ft = self.function_expression_type(a, f, md.type_parameters, md.parameters, md.type_, md.body, f.kind(methods[k]) == kind_gen.KIND_METHOD_DECLARATION)
         self.current_this_type = saved_this
         self.truncate_forbidden(a, forbidden_mark)
+        if (f.kind(methods[k]) == kind_gen.KIND_GET_ACCESSOR) {
+            // The getter's return types its accessor property, in place on
+            // the instance or constructor type.
+            const gsigs = self.object_signatures(ft, tf.SIGNATURE_KIND_CALL)
+            const cls = f.parent(methods[k])
+            if (@len(gsigs) == 1 and cls != ast.NODE_ID_NONE and f.kind(cls) == kind_gen.KIND_CLASS_DECLARATION and has_literal_property_name(f, md.name)) {
+                const gt = self.ts.signatures[@as(i64, @as(u32, gsigs[0]))].return_type
+                // The class's instance type (given, as an anonymous class's
+                // is not named) or its constructor's.
+                var owner = cls_t
+                if (te.has_any_modifier(f, md.modifiers, mf.MODIFIER_FLAGS_STATIC)) {
+                    const gvi = self.class_ctor_value(f, cls)
+                    owner = if (gvi >= 0) self.values[gvi].type_id else types.TYPE_ID_NONE
+                }
+                if (owner != types.TYPE_ID_NONE and self.ts.kind(owner) == types.TYPE_KIND_OBJECT) {
+                    self.set_ctor_member_type(a, owner, literal_property_name(f, md.name), gt, 0)
+                    self.relater.clear_cache(a)
+                }
+            }
+        }
         if (self.method_signatures.get(methods[k])) |psig| {
             const new_sigs = self.object_signatures(ft, tf.SIGNATURE_KIND_CALL)
             if (@len(new_sigs) == 1) {
@@ -8442,6 +8539,81 @@ const Checker = struct {
 
     // The type of an identifier referencing a variable or parameter, narrowed by
     // control flow (Go: checkIdentifier).
+    // The value binding of a class declaration's constructor: by its name,
+    // or an anonymous (default-exported) class's under default, or -1.
+    fn class_ctor_value(self: Checker, f: ast.AstStore, cls: ast.NodeId) i64 {
+        const cn = f.class_declaration(cls).name
+        if (cn != ast.NODE_ID_NONE and f.kind(cn) == kind_gen.KIND_IDENTIFIER) {
+            return self.lookup_value(f.identifier(cn).text)
+        }
+        if (cn == ast.NODE_ID_NONE) {
+            return self.lookup_value("default")
+        }
+        return -1
+    }
+
+    // An accessor's body, this the constructor in a static one; a setter's
+    // unannotated parameter takes the accessor property's type.
+    fn check_accessor_body(inout self: Checker, a: Allocator, f: ast.AstStore, cd: ast.ClassDeclarationData, m: ast.NodeId, cls_t: types.TypeId) void {
+        const is_get = f.kind(m) == kind_gen.KIND_GET_ACCESSOR
+        const mods = if (is_get) f.get_accessor_declaration(m).modifiers else f.set_accessor_declaration(m).modifiers
+        const tps = if (is_get) f.get_accessor_declaration(m).type_parameters else f.set_accessor_declaration(m).type_parameters
+        const params = if (is_get) f.get_accessor_declaration(m).parameters else f.set_accessor_declaration(m).parameters
+        const ret = if (is_get) f.get_accessor_declaration(m).type_ else ast.NODE_ID_NONE
+        const body = if (is_get) f.get_accessor_declaration(m).body else f.set_accessor_declaration(m).body
+        if (body == ast.NODE_ID_NONE) {
+            return
+        }
+        const is_static = te.has_any_modifier(f, mods, mf.MODIFIER_FLAGS_STATIC)
+        const forbidden_mark = @len(self.static_forbidden_tps)
+        const inst_this = self.current_this_type
+        const inst_param = self.current_this_param
+        if (is_static) {
+            self.enter_static_this(a, cd)
+        }
+        const saved_ctx = self.param_context_sig
+        if (!is_get) {
+            // The property's type, from the constructor or instance type.
+            var owner = cls_t
+            if (is_static) {
+                const vi = if (cd.name != ast.NODE_ID_NONE and f.kind(cd.name) == kind_gen.KIND_IDENTIFIER) self.lookup_value(f.identifier(cd.name).text) else -1
+                owner = if (vi >= 0) self.values[vi].type_id else types.TYPE_ID_NONE
+            }
+            const an = accessor_name(f, m)
+            if (owner != types.TYPE_ID_NONE and self.ts.kind(owner) == types.TYPE_KIND_OBJECT and has_literal_property_name(f, an)) {
+                const nm = literal_property_name(f, an)
+                var pt = types.TYPE_ID_NONE
+                for (self.ts.props_of(self.ts.objects[self.ts.data_idx(owner)].props)) |p| {
+                    if (p.name == nm) {
+                        pt = p.type_id
+                    }
+                }
+                if (pt != types.TYPE_ID_NONE) {
+                    const sp = [_]types.SignatureParam{ types.SignatureParam{ .name = "", .type_id = pt, .is_optional = false, .is_rest = false } }
+                    self.param_context_sig = self.ts.new_signature(a, tf.SIGNATURE_KIND_CALL, [_]types.TypeId{ types.TYPE_ID_NONE }[0..0], sp[0..], self.ts.void_type)
+                }
+            }
+        }
+        // A setter alone, its parameter unannotated: the property and the
+        // parameter implicitly any (TS7032, TS7006).
+        const ps = f.node_list_nodes(params)
+        if (!is_get and self.opts.no_implicit_any and @len(ps) > 0 and f.parameter_declaration(ps[0]).type_ == ast.NODE_ID_NONE) {
+            const an = accessor_name(f, m)
+            if (has_literal_property_name(f, an) and first_member_named(f, f.node_list_nodes(cd.members), literal_property_name(f, an), is_static) >= 0 and !has_getter_named(f, f.node_list_nodes(cd.members), literal_property_name(f, an), is_static)) {
+                self.error_at_node(a, f, an, dg.PROPERTY_0_IMPLICITLY_HAS_TYPE_ANY_BECAUSE_ITS_SET_ACCESSOR_LACKS_A_PARAMETER_TYPE_ANNOTATION, [_]str{ literal_property_name(f, an) }[0..])
+                const pn = f.parameter_declaration(ps[0]).name
+                if (pn != ast.NODE_ID_NONE and f.kind(pn) == kind_gen.KIND_IDENTIFIER) {
+                    self.error_at_node(a, f, pn, dg.PARAMETER_0_IMPLICITLY_HAS_AN_1_TYPE, [_]str{ f.identifier(pn).text, "any" }[0..])
+                }
+            }
+        }
+        _ = self.check_function_body(a, f, tps, params, ret, body)
+        self.param_context_sig = saved_ctx
+        self.current_this_type = inst_this
+        self.current_this_param = inst_param
+        self.truncate_forbidden(a, forbidden_mark)
+    }
+
     // TS2729 (checkPropertyNotUsedBeforeDeclaration): a property
     // initializer reading, outside deferred functions, a member of this
     // class declared after it, through any receiver but an access
@@ -10222,6 +10394,43 @@ fn literal_name_text(f: ast.AstStore, n: ast.NodeId) str {
     return f.no_substitution_template_literal(n).text
 }
 
+// The parts of a method or get accessor that its body is checked with.
+const FnParts = struct {
+    modifiers: ast.NodeListId
+    name: ast.NodeId
+    type_parameters: ast.NodeListId
+    parameters: ast.NodeListId
+    type_: ast.NodeId
+    body: ast.NodeId
+}
+
+fn fn_parts(f: ast.AstStore, m: ast.NodeId) FnParts {
+    if (f.kind(m) == kind_gen.KIND_GET_ACCESSOR) {
+        const g = f.get_accessor_declaration(m)
+        return FnParts{ .modifiers = g.modifiers, .name = g.name, .type_parameters = g.type_parameters, .parameters = g.parameters, .type_ = g.type_, .body = g.body }
+    }
+    const md = f.method_declaration(m)
+    return FnParts{ .modifiers = md.modifiers, .name = md.name, .type_parameters = md.type_parameters, .parameters = md.parameters, .type_ = md.type_, .body = md.body }
+}
+
+// Whether an identifier named name occurs in node.
+fn mentions_identifier(a: Allocator, f: ast.AstStore, node: ast.NodeId, name: str) bool {
+    var stack: Buf(ast.NodeId) = .empty
+    defer a.free(stack)
+    a.push(&stack, node)
+    var found = false
+    while (a.pop(&stack)) |n| {
+        if (f.kind(n) == kind_gen.KIND_IDENTIFIER and f.identifier(n).text == name) {
+            found = true
+        }
+        _ = f.for_each_child(n, fn(c: ast.NodeId) bool {
+            a.push(&stack, c)
+            return false
+        })
+    }
+    return found
+}
+
 fn accessor_name(f: ast.AstStore, m: ast.NodeId) ast.NodeId {
     if (f.kind(m) == kind_gen.KIND_GET_ACCESSOR) {
         return f.get_accessor_declaration(m).name
@@ -10261,6 +10470,16 @@ fn first_member_named(f: ast.AstStore, members: []ast.NodeId, name: str, is_stat
         j = j + 1
     }
     return -1
+}
+
+fn has_getter_named(f: ast.AstStore, members: []ast.NodeId, name: str, is_static: bool) bool {
+    for (members) |m| {
+        if (f.kind(m) == kind_gen.KIND_GET_ACCESSOR and accessor_is_static(f, m) == is_static and
+            has_literal_property_name(f, accessor_name(f, m)) and literal_property_name(f, accessor_name(f, m)) == name) {
+            return true
+        }
+    }
+    return false
 }
 
 // Whether members[at], an accessor, is the first of its name and staticness.
@@ -10498,7 +10717,7 @@ fn check_program(a: Allocator, f: ast.AstStore, sink symbols: sym.SymbolStore, s
         .inferable_decls = map.HashMap(ast.NodeId, bool).init(),
         .method_signatures = map.HashMap(ast.NodeId, types.SignatureId).init(),
         .classes_inferred = map.HashMap(types.TypeId, bool).init(),
-        .provisional_statics = map.HashMap(ast.NodeId, bool).init(),
+        .provisional_members = map.HashMap(ast.NodeId, bool).init(),
         .static_links = .empty,
         .static_forbidden_tps = .empty,
         .stmt_class_tps = .empty,
@@ -10687,7 +10906,7 @@ fn check_program(a: Allocator, f: ast.AstStore, sink symbols: sym.SymbolStore, s
     a.free(c.inferable_decls)
     a.free(c.method_signatures)
     a.free(c.classes_inferred)
-    a.free(c.provisional_statics)
+    a.free(c.provisional_members)
     a.free(c.static_links)
     a.free(c.static_forbidden_tps)
     a.free(c.stmt_class_tps)

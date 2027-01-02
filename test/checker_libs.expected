@@ -629,3 +629,10 @@ file /vardestr2/a.ts
   semantic TS2322 /vardestr2/a.ts(226,228): Type 'boolean' is not assignable to type 'number'.
   semantic TS2322 /vardestr2/a.ts(316,318): Type 'string' is not assignable to type 'number'.
   semantic TS2322 /vardestr2/a.ts(387,389): Type 'number' is not assignable to type 'string'.
+=== /vardestr3/tsconfig.json
+file /vardestr3/a.ts
+  semantic TS2322 /vardestr3/a.ts(68,69): Type 'number' is not assignable to type 'string'.
+  semantic TS2483 /vardestr3/a.ts(104,112): The left-hand side of a 'for...of' statement cannot use a type annotation.
+  semantic TS2322 /vardestr3/a.ts(248,249): Type 'number' is not assignable to type 'string'.
+  semantic TS2322 /vardestr3/a.ts(347,349): Type 'string' is not assignable to type 'number'.
+  semantic TS2322 /vardestr3/a.ts(441,443): Type 'string | number' is not assignable to type 'string'.

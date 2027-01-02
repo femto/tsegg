@@ -6205,9 +6205,17 @@ const Checker = struct {
                         const elem_t = if (f.kind(n) == kind_gen.KIND_FOR_IN_STATEMENT) self.ts.string_type else self.get_for_of_element_type(a, f, n)
                         for (f.node_list_nodes(f.variable_declaration_list(fs.initializer).declarations)) |d| {
                             const vd = f.variable_declaration(d)
+                            // Typed by the statement, an annotation an error
+                            // (checkGrammarForInOrForOfStatement).
+                            if (vd.type_ != ast.NODE_ID_NONE) {
+                                if (f.kind(n) == kind_gen.KIND_FOR_IN_STATEMENT) {
+                                    self.error_at_node(a, f, d, dg.THE_LEFT_HAND_SIDE_OF_A_FOR_IN_STATEMENT_CANNOT_USE_A_TYPE_ANNOTATION, [_]str{ "" }[0..0])
+                                } else {
+                                    self.error_at_node(a, f, d, dg.THE_LEFT_HAND_SIDE_OF_A_FOR_OF_STATEMENT_CANNOT_USE_A_TYPE_ANNOTATION, [_]str{ "" }[0..0])
+                                }
+                            }
                             if (vd.name != ast.NODE_ID_NONE and f.kind(vd.name) == kind_gen.KIND_IDENTIFIER) {
-                                const vt = if (vd.type_ != ast.NODE_ID_NONE) self.get_type_from_type_node(a, f, vd.type_) else elem_t
-                                self.update_or_define_value(a, f.identifier(vd.name).text, vt, is_const, d)
+                                self.update_or_define_value(a, f.identifier(vd.name).text, elem_t, is_const, d)
                             } else if (vd.name != ast.NODE_ID_NONE and is_binding_pattern(f, vd.name)) {
                                 self.bind_pattern_elements(a, f, vd.name, elem_t, false, VALUE_BINDING_VARIABLE, is_const, false)
                             }
@@ -7812,7 +7820,13 @@ const Checker = struct {
                     continue
                 }
                 const ctx_prop = self.get_contextual_property_type(a, contextual_type, name, -1)
+                // A function expression's this is the contextual type
+                // (getContextualThisParameterType).
+                if (is_this_using_function_expression(a, f, pa.initializer)) {
+                    self.literal_this = self.remove_nullish(a, contextual_type)
+                }
                 const raw_val = self.check_expression_with_contextual_type(a, f, pa.initializer, ctx_prop)
+                self.literal_this = types.TYPE_ID_NONE
                 const keep_literal = ctx_prop != types.TYPE_ID_NONE and flow.some_type_has_flags(&self, a, ctx_prop, tf.TYPE_FLAGS_LITERAL)
                 a.push(&props, types.PropertyInfo{
                     .name = name,
@@ -8111,21 +8125,8 @@ const Checker = struct {
                     i = i + 1
                 }
                 const lit_t = self.new_object_literal_type(a, props[0..])
-                if (@len(deferred_fes) != 0) {
-                    const fe_start = @as(i64, self.ts.objects[self.ts.data_idx(lit_t)].props.start)
-                    var di: i64 = 0
-                    while (di < @len(deferred_fes)) {
-                        self.literal_this = lit_t
-                        const fe_t = self.check_expression(a, f, f.property_assignment(deferred_fes[di]).initializer)
-                        self.literal_this = types.TYPE_ID_NONE
-                        if (deferred_slots[di] >= 0) {
-                            self.ts.prop_pool[fe_start + deferred_slots[di]].type_id = fe_t
-                            self.relater.clear_cache(a)
-                        }
-                        di = di + 1
-                    }
-                }
                 if (@len(method_nodes) == 0) {
+                    self.check_deferred_literal_functions(a, f, lit_t, deferred_fes[0..], deferred_slots[0..])
                     return lit_t
                 }
                 const pr_start = @as(i64, self.ts.objects[self.ts.data_idx(lit_t)].props.start)
@@ -8150,6 +8151,8 @@ const Checker = struct {
                 self.current_this_type = saved_this
                 self.literal_binding_name = saved_binding
                 self.literal_binding_decl = saved_binding_decl
+                // After the methods, whose inferred returns they may call.
+                self.check_deferred_literal_functions(a, f, lit_t, deferred_fes[0..], deferred_slots[0..])
                 return lit_t
             }
             kind_gen.KIND_PREFIX_UNARY_EXPRESSION => {
@@ -8966,9 +8969,27 @@ const Checker = struct {
                                 open = true
                             }
                         }
-                        if (idx < @len(tels)) {
+                        // Past the leading fixed elements, the union of the
+                        // rest (getTupleElementTypeOutOfStartCount).
+                        var fixed: i64 = 0
+                        const efls = self.ts.elem_flags_of(self.ts.tuples[self.ts.data_idx(t)].element_flags)
+                        while (fixed < @len(efls) and (efls[fixed] & (tf.ELEMENT_FLAGS_REST | tf.ELEMENT_FLAGS_VARIADIC)) == 0) {
+                            fixed = fixed + 1
+                        }
+                        if (idx < fixed) {
                             et = tels[idx]
-                        } else if (!open) {
+                        } else if (open) {
+                            var outs: Buf(types.TypeId) = .empty
+                            defer a.free(outs)
+                            var oi = fixed
+                            while (oi < @len(tels)) {
+                                a.push(&outs, tels[oi])
+                                oi = oi + 1
+                            }
+                            et = self.ts.get_union_type(a, outs[0..])
+                        } else if (idx < @len(tels)) {
+                            et = tels[idx]
+                        } else {
                             var len_buf: Buf(u8) = .empty
                             defer a.free(len_buf)
                             a.append_int(&len_buf, @len(tels))
@@ -9040,6 +9061,26 @@ const Checker = struct {
             p = f.parent(p)
         }
         return false
+    }
+
+    // An object literal's deferred function-expression properties, checked
+    // with this the literal, each member set in place.
+    fn check_deferred_literal_functions(inout self: Checker, a: Allocator, f: ast.AstStore, lit_t: types.TypeId, fes: []ast.NodeId, slots: []i64) void {
+        if (@len(fes) == 0) {
+            return
+        }
+        const fe_start = @as(i64, self.ts.objects[self.ts.data_idx(lit_t)].props.start)
+        var di: i64 = 0
+        while (di < @len(fes)) {
+            self.literal_this = lit_t
+            const fe_t = self.check_expression(a, f, f.property_assignment(fes[di]).initializer)
+            self.literal_this = types.TYPE_ID_NONE
+            if (slots[di] >= 0) {
+                self.ts.prop_pool[fe_start + slots[di]].type_id = fe_t
+                self.relater.clear_cache(a)
+            }
+            di = di + 1
+        }
     }
 
     // A var's binding pattern names, any until the declaration is checked.
